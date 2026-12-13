@@ -1,16 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowRight, Loader2, Plus, X } from "lucide-react";
+import { AppHeader } from "./components/AppHeader";
 import { EvalDashboard } from "./components/EvalDashboard";
 import { EvidenceGraphView } from "./components/EvidenceGraphView";
+import { HistoryView } from "./components/HistoryView";
+import { HomeView } from "./components/HomeView";
 import { ReportViewer } from "./components/ReportViewer";
+import { ResearchForm, type ResearchOptions } from "./components/ResearchForm";
+import { RunProgress, type LiveConflict, type LivePhase } from "./components/RunProgress";
 import { SourceDrawer } from "./components/SourceDrawer";
 import { StepInspector } from "./components/StepInspector";
-import { api, subscribeResearchStream } from "./lib/api";
-import {
-  ACCENT_OPTIONS,
-  formatDateShort,
-  type AccentColor,
-  type ThemeMode,
-} from "./lib/labels";
+import { Button, EmptyState, Tabs } from "./components/ui";
+import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
+import { ACCENT_OPTIONS, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
+import { linkProps, runPath, useRoute } from "./lib/router";
 import type {
   BenchmarkCase,
   EvalSuiteReport,
@@ -20,869 +23,820 @@ import type {
   RunSummary,
 } from "./types";
 
-type ActiveView = "research" | "history" | "quality";
 type SideTab = "sources" | "steps" | "map";
 type MobilePane = "report" | SideTab;
 
-function getInitialTheme(): ThemeMode {
-  try {
-    const saved = localStorage.getItem("evidentia_theme");
-    if (saved === "light" || saved === "dark") return saved;
-    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
-  } catch {
-    // ignore storage errors
-  }
-  return "light";
+interface LiveRun {
+  runId: string;
+  topic: string;
+  stage: string | null;
+  message: string;
+  steps: ResearchStep[];
+  conflicts: LiveConflict[];
+  startedAt: number | null;
+  phase: LivePhase;
+  error: string | null;
+  reconnecting: boolean;
+  options: ResearchOptions;
 }
 
-function getInitialAccent(): AccentColor {
+const DEFAULT_OPTIONS: ResearchOptions = { depth: "standard", enableSkeptic: true, useCache: true };
+const EVAL_JOB_KEY = "evidentia_eval_job";
+
+function readStorage(key: string): string | null {
   try {
-    const saved = localStorage.getItem("evidentia_accent") as AccentColor | null;
-    if (saved && ACCENT_OPTIONS.some((a) => a.id === saved)) return saved;
+    return localStorage.getItem(key);
   } catch {
-    // ignore storage errors
+    return null;
   }
-  return "blue";
 }
+
+function writeStorage(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // storage unavailable (private mode): preferences just won't persist
+  }
+}
+
+function initialThemePref(): ThemePreference {
+  const saved = readStorage("evidentia_theme");
+  return saved === "light" || saved === "dark" ? saved : "system";
+}
+
+function initialAccent(): AccentColor {
+  const saved = readStorage("evidentia_accent") as AccentColor | null;
+  return saved && ACCENT_OPTIONS.some((a) => a.id === saved) ? saved : "blue";
+}
+
+function initialOptions(): ResearchOptions {
+  try {
+    const parsed = JSON.parse(readStorage("evidentia_options") || "null");
+    if (parsed && ["quick", "standard", "deep"].includes(parsed.depth)) {
+      return {
+        depth: parsed.depth,
+        enableSkeptic: parsed.enableSkeptic !== false,
+        useCache: parsed.useCache !== false,
+      };
+    }
+  } catch {
+    // fall through
+  }
+  return DEFAULT_OPTIONS;
+}
+
+const isDesktop = () => window.matchMedia("(min-width: 1024px)").matches;
 
 export default function App() {
-  const [view, setView] = useState<ActiveView>("research");
-  const [sideTab, setSideTab] = useState<SideTab>("sources");
-  const [mobilePane, setMobilePane] = useState<MobilePane>("report");
+  const [route, nav] = useRoute();
 
-  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
-  const [accent, setAccent] = useState<AccentColor>(getInitialAccent);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const menuBtnRef = useRef<HTMLButtonElement | null>(null);
+  // ---------- Appearance ----------
+  const [themePref, setThemePref] = useState<ThemePreference>(initialThemePref);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const [accent, setAccent] = useState<AccentColor>(initialAccent);
+  const theme: ThemeMode = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
 
-  const [topic, setTopic] = useState("");
-  const [depth, setDepth] = useState<"quick" | "standard" | "deep">("standard");
-  const [useCache, setUseCache] = useState(true);
-  const [enableSkeptic, setEnableSkeptic] = useState(true);
-
-  const [health, setHealth] = useState<HealthStatus | null>(null);
-  const [report, setReport] = useState<ResearchReport | null>(null);
-  const [liveSteps, setLiveSteps] = useState<ResearchStep[]>([]);
-  const [liveStage, setLiveStage] = useState<string | null>(null);
-  const [liveMessage, setLiveMessage] = useState("");
-  const [liveTopic, setLiveTopic] = useState("");
-  const [isRunning, setIsRunning] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
-  const [highlightClaimId, setHighlightClaimId] = useState<string | null>(null);
-
-  const [savedRuns, setSavedRuns] = useState<RunSummary[]>([]);
-  const [benchmarks, setBenchmarks] = useState<BenchmarkCase[]>([]);
-  const [evalRuns, setEvalRuns] = useState<EvalSuiteReport[]>([]);
-  const [isRunningEval, setIsRunningEval] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.setAttribute("data-accent", accent);
-    try {
-      localStorage.setItem("evidentia_theme", theme);
-      localStorage.setItem("evidentia_accent", accent);
-    } catch {
-      // ignore storage errors
-    }
-  }, [theme, accent]);
+    writeStorage("evidentia_theme", themePref);
+    writeStorage("evidentia_accent", accent);
+  }, [theme, themePref, accent]);
 
-  useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (
-        menuOpen &&
-        menuRef.current &&
-        !menuRef.current.contains(e.target as Node) &&
-        menuBtnRef.current &&
-        !menuBtnRef.current.contains(e.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && menuOpen) {
-        setMenuOpen(false);
-        menuBtnRef.current?.focus();
-      }
-    };
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [menuOpen]);
+  // ---------- App data ----------
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [healthError, setHealthError] = useState(false);
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [runsLoading, setRunsLoading] = useState(true);
+  const [benchmarks, setBenchmarks] = useState<BenchmarkCase[]>([]);
+  const [evalRuns, setEvalRuns] = useState<EvalSuiteReport[]>([]);
 
-  const refreshMetadata = async () => {
-    try {
-      const [h, r, b, e] = await Promise.all([
-        api.health(),
-        api.listRuns(),
-        api.getBenchmarks(),
-        api.listEvals(),
-      ]);
-      setHealth(h);
-      setSavedRuns(r);
-      setBenchmarks(b);
-      setEvalRuns(e);
-    } catch {
-      // Backend might be offline
+  const refreshMetadata = useCallback(async () => {
+    const [h, r, b, e] = await Promise.allSettled([api.health(), api.listRuns(), api.getBenchmarks(), api.listEvals()]);
+    if (h.status === "fulfilled") {
+      setHealth(h.value);
+      setHealthError(false);
+    } else {
+      setHealthError(true);
     }
-  };
+    if (r.status === "fulfilled") setRuns(r.value);
+    if (b.status === "fulfilled") setBenchmarks(b.value);
+    if (e.status === "fulfilled") setEvalRuns(e.value);
+    setRunsLoading(false);
+  }, []);
 
   useEffect(() => {
     refreshMetadata();
+  }, [refreshMetadata]);
+
+  // ---------- Feedback ----------
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
+  const showToast = useCallback((message: string) => setToast({ id: Date.now(), message }), []);
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  // ---------- Research form ----------
+  const [topic, setTopic] = useState("");
+  const [options, setOptions] = useState<ResearchOptions>(initialOptions);
+  const [starting, setStarting] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    writeStorage("evidentia_options", JSON.stringify(options));
+  }, [options]);
+
+  // ---------- Report + live run ----------
+  const [report, setReport] = useState<ResearchReport | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [live, setLive] = useState<LiveRun | null>(null);
+  const streamCleanup = useRef<(() => void) | null>(null);
+  const liveRef = useRef<LiveRun | null>(null);
+  liveRef.current = live;
+
+  const [sideTab, setSideTab] = useState<SideTab>("sources");
+  const [mobilePane, setMobilePane] = useState<MobilePane>("report");
+  const [selection, setSelection] = useState<{ sourceId: string | null; claimId: string | null }>({
+    sourceId: null,
+    claimId: null,
+  });
+  const [showMobileBar, setShowMobileBar] = useState(false);
+  const asideBodyRef = useRef<HTMLDivElement | null>(null);
+
+  const updateLive = useCallback((runId: string, patch: (prev: LiveRun) => LiveRun) => {
+    setLive((prev) => (prev && prev.runId === runId ? patch(prev) : prev));
   }, []);
 
+  const loadReport = useCallback(
+    async (runId: string) => {
+      const full = await api.getRun(runId);
+      setReport(full);
+      setReportError(null);
+      setSelection({ sourceId: null, claimId: null });
+      setSideTab("sources");
+      setMobilePane("report");
+      return full;
+    },
+    []
+  );
+
+  const attachStream = useCallback(
+    (runId: string, runTopic: string, runOptions: ResearchOptions, startedAt: number | null) => {
+      streamCleanup.current?.();
+      setLive({
+        runId,
+        topic: runTopic,
+        stage: "planner",
+        message: "",
+        steps: [],
+        conflicts: [],
+        startedAt,
+        phase: "running",
+        error: null,
+        reconnecting: false,
+        options: runOptions,
+      });
+      setSideTab("steps");
+
+      let retriedAfterLoss = false;
+      const subscribe = () =>
+        subscribeResearchStream(runId, {
+          onEvent: (ev) => {
+            updateLive(runId, (prev) => {
+              const next: LiveRun = { ...prev };
+              if (ev.stage && ev.stage !== "complete" && ev.stage !== "error" && ev.stage !== "cancelled") next.stage = ev.stage;
+              if (ev.message) next.message = ev.message;
+              if (ev.event_type === "step_logged" && ev.step) {
+                if (!prev.steps.some((s) => s.step_index === ev.step!.step_index)) next.steps = [...prev.steps, ev.step];
+                if (next.startedAt === null) next.startedAt = new Date(ev.step.timestamp).getTime() - ev.step.duration_ms;
+              }
+              if (ev.event_type === "conflict_found" && ev.payload) {
+                const k = ev.payload as unknown as LiveConflict;
+                next.conflicts = [...prev.conflicts.filter((c) => c.conflict_id !== k.conflict_id), k];
+              }
+              return next;
+            });
+          },
+          onComplete: async () => {
+            try {
+              await loadReport(runId);
+              setLive((prev) => (prev?.runId === runId ? null : prev));
+              showToast("Report ready");
+            } catch (err) {
+              updateLive(runId, (prev) => ({
+                ...prev,
+                phase: "failed",
+                error: err instanceof Error ? err.message : "Could not load the finished report.",
+              }));
+            }
+            refreshMetadata();
+          },
+          onError: (msg) => {
+            updateLive(runId, (prev) => ({ ...prev, phase: "failed", error: msg, reconnecting: false }));
+            refreshMetadata();
+          },
+          onCancelled: () => {
+            updateLive(runId, (prev) => ({ ...prev, phase: "cancelled", reconnecting: false }));
+            refreshMetadata();
+          },
+          onLost: async () => {
+            try {
+              const status = await api.researchStatus(runId);
+              if (status.status === "running" && !retriedAfterLoss) {
+                retriedAfterLoss = true;
+                streamCleanup.current = subscribe();
+                return;
+              }
+              if (status.status === "completed") {
+                await loadReport(runId);
+                setLive((prev) => (prev?.runId === runId ? null : prev));
+                refreshMetadata();
+                return;
+              }
+              updateLive(runId, (prev) => ({
+                ...prev,
+                phase: status.status === "cancelled" ? "cancelled" : status.status === "failed" ? "failed" : "lost",
+                error: status.error,
+                reconnecting: false,
+              }));
+            } catch {
+              updateLive(runId, (prev) => ({ ...prev, phase: "lost", reconnecting: false }));
+            }
+          },
+          onConnectionChange: (reconnecting) => updateLive(runId, (prev) => ({ ...prev, reconnecting })),
+        });
+      streamCleanup.current = subscribe();
+    },
+    [loadReport, refreshMetadata, showToast, updateLive]
+  );
+
+  useEffect(() => () => streamCleanup.current?.(), []);
+
+  const startResearch = useCallback(
+    async (topicOverride?: string, optionOverride?: Partial<ResearchOptions>) => {
+      const clean = (topicOverride ?? topic).trim();
+      if (clean.length < 3) {
+        setErrorMsg("Enter a question of at least 3 characters to start researching.");
+        return;
+      }
+      const runOptions = { ...options, ...optionOverride };
+      setErrorMsg(null);
+      setStarting(true);
+      try {
+        const { run_id } = await api.startResearch({
+          topic: clean,
+          depth: runOptions.depth,
+          use_cache: runOptions.useCache,
+          enable_skeptic: runOptions.enableSkeptic,
+        });
+        setReport(null);
+        setReportError(null);
+        setTopic(clean);
+        setShowMobileBar(false);
+        setMobilePane("report");
+        attachStream(run_id, clean, runOptions, Date.now());
+        nav(runPath(run_id));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Could not start research.");
+      } finally {
+        setStarting(false);
+      }
+    },
+    [topic, options, attachStream, nav]
+  );
+
+  // Load whatever run the URL points at (works after refresh and for shared links)
+  const routeRunId = route.name === "run" ? route.runId : null;
+  useEffect(() => {
+    if (!routeRunId) return;
+    if (liveRef.current?.runId === routeRunId) return;
+    if (report?.run_id === routeRunId) return;
+    let cancelled = false;
+    setReportLoading(true);
+    setReportError(null);
+    (async () => {
+      try {
+        const full = await loadReport(routeRunId);
+        if (!cancelled) setTopic(full.topic);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          try {
+            const status = await api.researchStatus(routeRunId);
+            if (cancelled) return;
+            if (status.status === "running") {
+              setReport(null);
+              attachStream(routeRunId, status.topic || "", options, null);
+            } else if (status.status === "completed") {
+              await loadReport(routeRunId);
+            } else {
+              setReportError(
+                status.status === "cancelled"
+                  ? "This research was cancelled before it finished, so no report was saved."
+                  : `This research failed before finishing${status.error ? `: ${status.error}` : "."}`
+              );
+            }
+          } catch {
+            if (!cancelled) setReportError("This report doesn't exist. It may have been deleted.");
+          }
+        } else {
+          setReportError(err instanceof Error ? err.message : "Could not open this report.");
+        }
+      } finally {
+        if (!cancelled) setReportLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeRunId]);
+
+  // Page title
+  useEffect(() => {
+    const base = "Evidentia";
+    let title = `${base} | Source-Checked Research`;
+    if (route.name === "history") title = `History · ${base}`;
+    else if (route.name === "quality") title = `Quality checks · ${base}`;
+    else if (route.name === "run") {
+      const t = live?.runId === route.runId ? live.topic : report?.run_id === route.runId ? report.topic : "";
+      if (t) title = `${live?.runId === route.runId && live.phase === "running" ? "Researching: " : ""}${t} · ${base}`;
+    }
+    document.title = title;
+  }, [route, live?.runId, live?.topic, live?.phase, report?.run_id, report?.topic]);
+
+  // "/" focuses the research box from anywhere
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      e.preventDefault();
+      if (route.name !== "home" && route.name !== "run") nav("/");
+      if (route.name === "run") setShowMobileBar(true);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [route.name, nav]);
+
+  // ---------- Actions ----------
   const handleLoadDemo = async () => {
     setErrorMsg(null);
     try {
       const res = await api.seedDemo();
+      streamCleanup.current?.();
+      setLive((prev) => (prev && prev.phase === "running" ? prev : null));
       setReport(res.report);
       setTopic(res.report.topic);
-      setLiveSteps(res.report.steps);
-      setSelectedSourceId(res.report.sources[0]?.source_id || null);
-      setHighlightClaimId(null);
-      setMobilePane("report");
+      setSelection({ sourceId: null, claimId: null });
       setSideTab("sources");
-      setView("research");
-      await refreshMetadata();
+      setMobilePane("report");
+      nav(runPath(res.run_id));
+      refreshMetadata();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not open the example report.");
     }
   };
 
-  const handleStartResearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = topic.trim();
-    if (!clean) {
-      setErrorMsg("Enter a question first to start researching.");
-      return;
-    }
-    if (isRunning) return;
-
-    setErrorMsg(null);
-    setIsRunning(true);
-    setView("research");
-    setSideTab("steps");
-    setMobilePane("report");
-    setLiveSteps([]);
-    setLiveTopic(clean);
-    setLiveStage("starting");
-    setLiveMessage("Breaking down your question into search steps...");
-
-    try {
-      const { run_id } = await api.startResearch({
-        topic: clean,
-        depth,
-        use_cache: useCache,
-        enable_skeptic: enableSkeptic,
-      });
-
-      subscribeResearchStream(run_id, {
-        onEvent: (ev) => {
-          if (ev.stage) setLiveStage(ev.stage);
-          if (ev.message) setLiveMessage(ev.message);
-          if (ev.event_type === "step_logged" && ev.step) {
-            setLiveSteps((prev) => [...prev, ev.step!]);
-          }
-        },
-        onComplete: async () => {
-          setIsRunning(false);
-          setLiveStage(null);
-          try {
-            const full = await api.getRun(run_id);
-            setReport(full);
-            setLiveSteps(full.steps);
-            setSelectedSourceId(full.sources[0]?.source_id || null);
-            setHighlightClaimId(null);
-            setSideTab("sources");
-            setMobilePane("report");
-            await refreshMetadata();
-          } catch (err) {
-            setErrorMsg(err instanceof Error ? err.message : "Could not load the finished report.");
-          }
-        },
-        onError: (msg) => {
-          setIsRunning(false);
-          setLiveStage(null);
-          setErrorMsg(msg);
-        },
-      });
-    } catch (err) {
-      setIsRunning(false);
-      setLiveStage(null);
-      setErrorMsg(err instanceof Error ? err.message : "Could not start research.");
-    }
-  };
-
-  const handleOpenSavedRun = async (runId: string) => {
-    setErrorMsg(null);
-    try {
-      const full = await api.getRun(runId);
-      setReport(full);
-      setTopic(full.topic);
-      setLiveSteps(full.steps);
-      setSelectedSourceId(full.sources[0]?.source_id || null);
-      setHighlightClaimId(null);
-      setSideTab("sources");
-      setMobilePane("report");
-      setView("research");
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Could not open saved report.");
-    }
-  };
-
-  const handleSelectSource = (sourceId: string, claimId?: string) => {
-    setSelectedSourceId(sourceId);
-    setHighlightClaimId(claimId || null);
+  const handleOpenSource = useCallback((sourceId: string, claimId?: string) => {
+    setSelection({ sourceId, claimId: claimId || null });
     setSideTab("sources");
-    setMobilePane("sources");
+    if (!isDesktop()) {
+      setMobilePane("sources");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, []);
+
+  const handleCancel = async () => {
+    if (!live) return;
+    updateLive(live.runId, (prev) => ({ ...prev, phase: "cancelling" }));
+    try {
+      await api.cancelResearch(live.runId);
+    } catch (err) {
+      updateLive(live.runId, (prev) => ({ ...prev, phase: "running" }));
+      setErrorMsg(err instanceof Error ? err.message : "Could not stop the research.");
+    }
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    try {
+      await api.deleteRun(runId);
+      setRuns((prev) => prev.filter((r) => r.run_id !== runId));
+      if (report?.run_id === runId) setReport(null);
+      showToast("Report deleted");
+      refreshMetadata();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not delete the report.");
+    }
+  };
+
+  const handleClearCache = async () => {
+    try {
+      const res = await api.clearCache();
+      showToast(`Cleared ${res.deleted_search_entries} saved searches and ${res.deleted_page_entries} pages`);
+      refreshMetadata();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not clear saved results.");
+    }
+  };
+
+  // ---------- Quality checks (background job, survives navigation and refresh) ----------
+  const [evalJobId, setEvalJobId] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(EVAL_JOB_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  const setEvalJob = (id: string | null) => {
+    setEvalJobId(id);
+    try {
+      if (id) sessionStorage.setItem(EVAL_JOB_KEY, id);
+      else sessionStorage.removeItem(EVAL_JOB_KEY);
+    } catch {
+      // ignore
+    }
   };
 
   const handleRunEval = async (limit: number) => {
     setErrorMsg(null);
-    setIsRunningEval(true);
     try {
-      const { job_id } = await api.runEvals({ limit, depth: "quick", use_cache: useCache });
-      while (true) {
-        await new Promise((r) => setTimeout(r, 2000));
-        const job = await api.getEvalJob(job_id);
-        if (job.status === "completed") {
-          await refreshMetadata();
-          break;
-        }
-        if (job.status === "failed") {
-          throw new Error(job.error || "Quality check failed.");
-        }
-      }
+      const { job_id } = await api.runEvals({ limit, depth: "quick", use_cache: options.useCache });
+      setEvalJob(job_id);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Quality check failed.");
-    } finally {
-      setIsRunningEval(false);
+      setErrorMsg(err instanceof Error ? err.message : "Could not start quality checks.");
     }
   };
 
-  const showWorkspace = isRunning || Boolean(report);
-  const activeSteps = isRunning ? liveSteps : report?.steps || liveSteps;
+  useEffect(() => {
+    if (!evalJobId) return;
+    let stopped = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const job = await api.getEvalJob(evalJobId);
+        if (stopped) return;
+        if (job.status === "completed") {
+          setEvalJob(null);
+          showToast("Quality checks finished");
+          refreshMetadata();
+          return;
+        }
+        if (job.status === "failed") {
+          setEvalJob(null);
+          setErrorMsg(job.error || "Quality checks failed.");
+          return;
+        }
+      } catch (err) {
+        if (stopped) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setEvalJob(null); // server restarted; the job is gone
+          return;
+        }
+      }
+      timer = window.setTimeout(poll, 3000);
+    };
+    timer = window.setTimeout(poll, 1500);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [evalJobId]);
+
+  // ---------- Render helpers ----------
+  const liveForRoute = live && routeRunId === live.runId ? live : null;
+  const reportForRoute = report && routeRunId === report.run_id ? report : null;
+  const canResearch = Boolean(health && health.configured_llm_providers.length > 0);
+  const showRunningPill = live && live.phase === "running" && routeRunId !== live.runId;
+
+  const sideItems = [
+    { id: "sources" as const, label: "Sources", count: reportForRoute?.sources.length },
+    {
+      id: "steps" as const,
+      label: "Steps",
+      count: (liveForRoute ? liveForRoute.steps : reportForRoute?.steps || []).length || undefined,
+    },
+    { id: "map" as const, label: "Map" },
+  ];
+
+  const panel = (
+    <>
+      {sideTab === "sources" && (
+        <SourceDrawer
+          report={reportForRoute}
+          selectedSourceId={selection.sourceId}
+          selectedClaimId={selection.claimId}
+          onSelect={(sourceId, claimId) => {
+            setSelection({ sourceId, claimId: claimId || null });
+            if (!sourceId) asideBodyRef.current?.scrollTo({ top: 0 });
+          }}
+        />
+      )}
+      {sideTab === "steps" && (
+        <StepInspector
+          steps={liveForRoute ? liveForRoute.steps : reportForRoute?.steps || []}
+          liveMessage={liveForRoute && liveForRoute.phase === "running" ? liveForRoute.message : null}
+        />
+      )}
+      {sideTab === "map" && (
+        <EvidenceGraphView report={reportForRoute} theme={theme} accent={accent} onSelectSource={handleOpenSource} />
+      )}
+    </>
+  );
+
+  const renderWorkspace = () => {
+    let main: ReactNode;
+    let unavailable = false;
+    if (liveForRoute) {
+      main = (
+        <RunProgress
+          topic={liveForRoute.topic}
+          stage={liveForRoute.stage}
+          message={liveForRoute.message}
+          steps={liveForRoute.steps}
+          conflicts={liveForRoute.conflicts}
+          startedAt={liveForRoute.startedAt}
+          phase={liveForRoute.phase}
+          error={liveForRoute.error}
+          reconnecting={liveForRoute.reconnecting}
+          onCancel={handleCancel}
+          onRetry={() => startResearch(liveForRoute.topic, liveForRoute.options)}
+          onEdit={() => {
+            setTopic(liveForRoute.topic);
+            setLive(null);
+            nav("/");
+          }}
+        />
+      );
+    } else if (reportForRoute) {
+      main = (
+        <ReportViewer
+          report={reportForRoute}
+          selectedSourceId={selection.sourceId}
+          onOpenSource={handleOpenSource}
+          onToast={showToast}
+          onRerun={(t, depth) => {
+            setTopic(t);
+            showToast("Researching again with fresh searches");
+            startResearch(t, { depth: depth as Depth, useCache: false });
+          }}
+        />
+      );
+    } else if (reportError) {
+      unavailable = true;
+      main = (
+        <EmptyState
+          title="Report unavailable"
+          action={
+            <>
+              <Button variant="primary" onClick={() => nav("/")}>
+                New research
+              </Button>
+              <Button onClick={() => nav("/history")}>Open history</Button>
+            </>
+          }
+        >
+          {reportError}
+        </EmptyState>
+      );
+    } else {
+      main = (
+        <div className="max-w-[72ch] space-y-4" aria-busy={reportLoading} aria-label="Loading report">
+          <div className="h-9 w-3/4 rounded-lg skel-shimmer" />
+          <div className="h-20 rounded-xl skel-shimmer" />
+          <div className="h-40 rounded-xl skel-shimmer" />
+        </div>
+      );
+    }
+
+    return (
+      <section key="workspace" className="anim-view">
+        <div className="print-hidden border-b px-4 sm:px-5 py-3" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+          <div className="max-w-7xl mx-auto">
+            <div className={showMobileBar ? "block" : "hidden md:block"}>
+              <ResearchForm
+                ref={inputRef}
+                variant="compact"
+                topic={topic}
+                onTopicChange={setTopic}
+                options={options}
+                onOptionsChange={setOptions}
+                onSubmit={() => startResearch()}
+                busy={starting}
+                disabledReason={canResearch ? null : "Add an API key to research"}
+              />
+            </div>
+            {!showMobileBar && (
+              <Button
+                className="md:hidden w-full"
+                icon={<Plus size={16} aria-hidden="true" />}
+                onClick={() => {
+                  setShowMobileBar(true);
+                  requestAnimationFrame(() => inputRef.current?.focus());
+                }}
+              >
+                New question
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {!unavailable && (
+        <div
+          className="print-hidden lg:hidden sticky z-20 px-4 py-2 border-b overflow-x-auto no-scrollbar"
+          style={{ top: "var(--header-h)", background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <Tabs
+            idPrefix="mobile"
+            label="Report views"
+            value={mobilePane}
+            onChange={(id) => {
+              setMobilePane(id);
+              if (id !== "report") setSideTab(id);
+            }}
+            items={[{ id: "report" as const, label: liveForRoute ? "Progress" : "Report" }, ...sideItems]}
+          />
+        </div>
+        )}
+
+        <div
+          className={`print-full max-w-7xl mx-auto px-4 sm:px-5 py-6 grid grid-cols-1 gap-8 items-start ${
+            unavailable ? "" : "lg:grid-cols-[minmax(0,1.75fr)_minmax(340px,1fr)]"
+          }`}
+        >
+          <div
+            id="mobile-panel-report"
+            role="tabpanel"
+            aria-labelledby="mobile-tab-report"
+            className={unavailable || mobilePane === "report" ? "block" : "hidden lg:block"}
+          >
+            {main}
+          </div>
+
+          {!unavailable && (
+          <aside
+            aria-label="Supporting details"
+            className={`print-hidden rounded-xl border lg:sticky lg:top-[calc(var(--header-h)+16px)] lg:max-h-[calc(100dvh-var(--header-h)-32px)] flex-col overflow-hidden ${
+              mobilePane !== "report" ? "flex" : "hidden lg:flex"
+            }`}
+            style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+          >
+            <div className="hidden lg:block p-2 border-b shrink-0" style={{ background: "var(--surface-2)", borderColor: "var(--border)" }}>
+              <Tabs idPrefix="side" label="Supporting details" value={sideTab} onChange={setSideTab} items={sideItems} stretch />
+            </div>
+            <div
+              ref={asideBodyRef}
+              id={`side-panel-${sideTab}`}
+              role="tabpanel"
+              aria-labelledby={`side-tab-${sideTab}`}
+              className="p-4 overflow-y-auto flex-1"
+            >
+              {panel}
+            </div>
+          </aside>
+          )}
+        </div>
+      </section>
+    );
+  };
 
   return (
     <div className="min-h-[100dvh] flex flex-col" style={{ background: "var(--bg)", color: "var(--text)" }}>
-      {/* Top Navigation */}
-      <header
-        className="sticky top-0 z-30 border-b surface-morph"
-        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-      >
-        <div className="max-w-7xl mx-auto px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              if (!isRunning) setReport(null);
-              setView("research");
-            }}
-            className="min-h-[44px] inline-flex items-center gap-2 text-lg font-bold tracking-tight btn-press"
-            style={{ color: "var(--text)" }}
-          >
-            <span
-              className="w-2.5 h-2.5 rounded-[3px] inline-block shrink-0 transition-colors duration-200"
-              style={{ background: "var(--accent)" }}
-              aria-hidden="true"
-            />
-            <span>Evidentia</span>
-          </button>
+      <a href="#main" className="skip-link print-hidden">
+        Skip to content
+      </a>
 
-          <nav aria-label="Main navigation" className="flex items-center gap-1 order-3 sm:order-2 w-full sm:w-auto border-t sm:border-t-0 pt-2 sm:pt-0" style={{ borderColor: "var(--border)" }}>
-            {(
-              [
-                ["research", "Research"],
-                ["history", `History (${savedRuns.length})`],
-                ["quality", "Quality"],
-              ] as const
-            ).map(([id, label]) => {
-              const active = view === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setView(id)}
-                  aria-current={active ? "page" : undefined}
-                  className="flex-1 sm:flex-none min-h-[44px] px-3.5 py-2 rounded-lg text-sm font-medium border btn-press"
-                  style={
-                    active
-                      ? {
-                          background: "var(--accent-soft)",
-                          color: "var(--accent-soft-text)",
-                          borderColor: "var(--accent-border)",
-                          fontWeight: 600,
-                        }
-                      : {
-                          background: "transparent",
-                          color: "var(--text-muted)",
-                          borderColor: "transparent",
-                        }
-                  }
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </nav>
+      <AppHeader
+        route={route}
+        historyCount={health?.saved_runs_count ?? runs.length}
+        themePref={themePref}
+        onThemePref={setThemePref}
+        accent={accent}
+        onAccent={setAccent}
+        health={health}
+        healthError={healthError}
+        onClearCache={handleClearCache}
+      />
 
-          <div className="relative order-2 sm:order-3">
-            <button
-              ref={menuBtnRef}
-              type="button"
-              onClick={() => setMenuOpen((o) => !o)}
-              aria-expanded={menuOpen}
-              aria-controls="appearance-dialog"
-              aria-label="Change theme and accent color"
-              className="min-h-[44px] px-3.5 py-2 rounded-lg border text-sm font-semibold inline-flex items-center gap-2 btn-press"
-              style={{
-                background: "var(--surface)",
-                borderColor: "var(--border-strong)",
-                color: "var(--text)",
-              }}
-            >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                aria-hidden="true"
-                className="transition-transform duration-300"
-                style={{ transform: menuOpen ? "rotate(45deg)" : "rotate(0deg)" }}
-              >
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-              </svg>
-              <span>Theme</span>
-            </button>
-
-            <div
-              ref={menuRef}
-              id="appearance-dialog"
-              role="dialog"
-              aria-label="Appearance settings"
-              aria-hidden={!menuOpen}
-              className={`popover-menu surface-morph absolute right-0 mt-2 w-64 rounded-xl border p-4 z-50 space-y-4 ${
-                menuOpen ? "is-open" : ""
-              }`}
-              style={{
-                background: "var(--surface)",
-                borderColor: "var(--border-strong)",
-                boxShadow: "var(--shadow-pop)",
-              }}
-            >
-              <div>
-                <p className="text-xs font-semibold mb-2" style={{ color: "var(--text-muted)" }}>
-                  Display mode
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {(["light", "dark"] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      tabIndex={menuOpen ? 0 : -1}
-                      aria-pressed={theme === m}
-                      onClick={() => setTheme(m)}
-                      className="min-h-[44px] rounded-lg border text-sm font-medium capitalize btn-press"
-                      style={
-                        theme === m
-                          ? {
-                              background: "var(--accent-soft)",
-                              color: "var(--accent-soft-text)",
-                              borderColor: "var(--accent)",
-                              fontWeight: 600,
-                            }
-                          : {
-                              background: "var(--bg)",
-                              color: "var(--text)",
-                              borderColor: "var(--border)",
-                            }
-                      }
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="pt-4 border-t" style={{ borderColor: "var(--border)" }}>
-                <p className="text-xs font-semibold mb-2" style={{ color: "var(--text-muted)" }}>
-                  Accent color
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {ACCENT_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      tabIndex={menuOpen ? 0 : -1}
-                      aria-pressed={accent === opt.id}
-                      onClick={() => setAccent(opt.id)}
-                      className="min-h-[44px] px-2.5 rounded-lg border text-sm font-medium inline-flex items-center gap-2 btn-press"
-                      style={
-                        accent === opt.id
-                          ? {
-                              background: "var(--accent-soft)",
-                              color: "var(--accent-soft-text)",
-                              borderColor: "var(--accent)",
-                              fontWeight: 600,
-                            }
-                          : {
-                              background: "var(--bg)",
-                              color: "var(--text)",
-                              borderColor: "var(--border)",
-                            }
-                      }
-                    >
-                      <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/15 transition-transform duration-200"
-                        style={{
-                          background: opt.swatch,
-                          transform: accent === opt.id ? "scale(1.18)" : "scale(1)",
-                        }}
-                        aria-hidden="true"
-                      />
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </header>
-
-      {/* Smooth Collapsible Error Banner */}
-      <div
-        role="alert"
-        aria-live="assertive"
-        className={`collapse-grid ${errorMsg ? "is-open" : ""}`}
-      >
+      <div role="alert" aria-live="assertive" className={`print-hidden collapse-grid ${errorMsg ? "is-open" : ""}`}>
         <div className="overflow-hidden">
-          <div
-            className="border-b px-4 py-3 text-sm"
-            style={{
-              background: "var(--warn-bg)",
-              color: "var(--warn-text)",
-              borderColor: "var(--warn-border)",
-            }}
-          >
-            <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
-              <span>{errorMsg}</span>
-              <button
-                type="button"
-                onClick={() => setErrorMsg(null)}
-                className="min-h-[44px] px-3 rounded-lg border text-sm font-semibold btn-press"
-                style={{
-                  background: "var(--surface)",
-                  borderColor: "var(--border-strong)",
-                  color: "var(--text)",
-                }}
-              >
-                Dismiss
-              </button>
+          {errorMsg && (
+            <div className="border-b px-4 py-2.5 text-sm" style={{ background: "var(--danger-bg)", color: "var(--danger-text)", borderColor: "var(--danger-border)" }}>
+              <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
+                <span className="break-words">{errorMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorMsg(null)}
+                  aria-label="Dismiss message"
+                  className="shrink-0 w-9 h-9 inline-flex items-center justify-center rounded-lg btn-press"
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
-      {/* Main Content */}
-      <main className="flex-1 w-full">
-        {view === "research" && !showWorkspace && (
-          <section key="home-view" className="anim-view max-w-2xl mx-auto px-5 py-14 sm:py-20">
-            <h1 className="text-3xl sm:text-4xl font-bold tracking-tight leading-tight">
-              Research a topic, check every source
-            </h1>
-            <p className="mt-3 text-base" style={{ color: "var(--text-muted)" }}>
-              Ask a question to gather sources, confirm quotes against original pages, and spot where sources disagree.
-            </p>
+      {showRunningPill && live && (
+        <div className="print-hidden border-b px-4 py-2 text-sm" style={{ background: "var(--accent-soft)", borderColor: "var(--accent-border)", color: "var(--accent-soft-text)" }}>
+          <div className="max-w-7xl mx-auto flex items-center gap-3">
+            <Loader2 size={15} className="anim-spin shrink-0" aria-hidden="true" />
+            <span className="min-w-0 truncate">
+              Researching <strong>{live.topic}</strong>
+            </span>
+            <a {...linkProps(runPath(live.runId))} className="ml-auto inline-flex items-center gap-1 font-semibold shrink-0">
+              View progress <ArrowRight size={14} aria-hidden="true" />
+            </a>
+          </div>
+        </div>
+      )}
 
-            <form onSubmit={handleStartResearch} className="mt-7" noValidate>
-              <div
-                className="rounded-xl border p-2 flex flex-wrap items-center gap-2"
-                style={{ background: "var(--surface)", borderColor: "var(--border-strong)" }}
-              >
-                <label htmlFor="home-topic" className="sr-only">
-                  Research question
-                </label>
-                <input
-                  id="home-topic"
-                  type="text"
-                  value={topic}
-                  onChange={(e) => setTopic(e.target.value)}
-                  placeholder="Ask a question, for example: Are solid-state EV batteries ready?"
-                  className="flex-1 min-w-[200px] min-h-[44px] px-3 bg-transparent text-base outline-none"
-                  style={{ color: "var(--text)" }}
-                />
-                <button
-                  type="submit"
-                  disabled={isRunning}
-                  className="w-full sm:w-auto min-h-[44px] px-5 rounded-lg text-sm font-semibold"
-                  style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                >
-                  Research
-                </button>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm" style={{ color: "var(--text-muted)" }}>
-                <label htmlFor="home-depth" className="min-h-[44px] inline-flex items-center gap-2">
-                  <span>Detail</span>
-                  <select
-                    id="home-depth"
-                    value={depth}
-                    onChange={(e) => setDepth(e.target.value as "quick" | "standard" | "deep")}
-                    className="min-h-[38px] px-2.5 rounded-lg border text-sm"
-                    style={{
-                      background: "var(--surface)",
-                      borderColor: "var(--border-strong)",
-                      color: "var(--text)",
-                    }}
-                  >
-                    <option value="quick">Brief</option>
-                    <option value="standard">Balanced</option>
-                    <option value="deep">Thorough</option>
-                  </select>
-                </label>
-
-                <label htmlFor="home-skeptic" className="min-h-[44px] inline-flex items-center gap-2">
-                  <input
-                    id="home-skeptic"
-                    type="checkbox"
-                    checked={enableSkeptic}
-                    onChange={(e) => setEnableSkeptic(e.target.checked)}
-                    className="w-4 h-4"
-                    style={{ accentColor: "var(--accent)" }}
-                  />
-                  <span>Check opposing views</span>
-                </label>
-
-                <label htmlFor="home-cache" className="min-h-[44px] inline-flex items-center gap-2">
-                  <input
-                    id="home-cache"
-                    type="checkbox"
-                    checked={useCache}
-                    onChange={(e) => setUseCache(e.target.checked)}
-                    className="w-4 h-4"
-                    style={{ accentColor: "var(--accent)" }}
-                  />
-                  <span>Reuse saved searches</span>
-                </label>
-              </div>
-            </form>
-
-            <div className="mt-8 pt-6 border-t flex flex-wrap items-center gap-2.5" style={{ borderColor: "var(--border)" }}>
-              <span className="text-sm mr-1" style={{ color: "var(--text-muted)" }}>
-                Or try:
-              </span>
-              <button
-                type="button"
-                onClick={handleLoadDemo}
-                className="min-h-[44px] px-3.5 rounded-lg border text-sm font-medium"
-                style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
-              >
-                Open example report
-              </button>
-              <button
-                type="button"
-                onClick={() => setTopic("What is the CAP theorem?")}
-                className="min-h-[44px] px-3.5 rounded-lg border text-sm font-medium"
-                style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
-              >
-                What is the CAP theorem?
-              </button>
-              <button
-                type="button"
-                onClick={() => setTopic("Does coffee improve or harm heart health?")}
-                className="min-h-[44px] px-3.5 rounded-lg border text-sm font-medium"
-                style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
-              >
-                Coffee and heart health
-              </button>
-            </div>
-          </section>
+      <main id="main" tabIndex={-1} className="flex-1 w-full outline-none">
+        {route.name === "home" && (
+          <HomeView
+            inputRef={inputRef}
+            health={health}
+            healthError={healthError}
+            topic={topic}
+            onTopicChange={setTopic}
+            options={options}
+            onOptionsChange={setOptions}
+            onSubmit={() => startResearch()}
+            starting={starting}
+            onLoadDemo={handleLoadDemo}
+            recentRuns={runs}
+          />
         )}
-
-        {view === "research" && showWorkspace && (
-          <section key="workspace-view" className="anim-view">
-            {/* Compact Search Bar */}
-            <div className="border-b px-4 sm:px-5 py-3" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-              <form onSubmit={handleStartResearch} className="max-w-7xl mx-auto flex flex-wrap items-center gap-2.5" noValidate>
-                <div
-                  className="flex-1 min-w-[240px] rounded-xl border p-1 flex items-center gap-2"
-                  style={{ background: "var(--surface)", borderColor: "var(--border-strong)" }}
-                >
-                  <label htmlFor="bar-topic" className="sr-only">
-                    Ask another question
-                  </label>
-                  <input
-                    id="bar-topic"
-                    type="text"
-                    value={topic}
-                    onChange={(e) => setTopic(e.target.value)}
-                    placeholder="Ask another question..."
-                    className="flex-1 min-w-0 min-h-[40px] px-3 bg-transparent text-sm outline-none"
-                    style={{ color: "var(--text)" }}
-                  />
-                  <button
-                    type="submit"
-                    disabled={isRunning}
-                    className="min-h-[40px] px-4 rounded-lg text-sm font-semibold shrink-0"
-                    style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                  >
-                    {isRunning ? "Working..." : "Research"}
-                  </button>
-                </div>
-
-                <label htmlFor="bar-depth" className="sr-only">
-                  Detail level
-                </label>
-                <select
-                  id="bar-depth"
-                  value={depth}
-                  onChange={(e) => setDepth(e.target.value as "quick" | "standard" | "deep")}
-                  className="min-h-[44px] px-3 rounded-lg border text-sm"
-                  style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
-                >
-                  <option value="quick">Brief</option>
-                  <option value="standard">Balanced</option>
-                  <option value="deep">Thorough</option>
-                </select>
-
-                <button
-                  type="button"
-                  disabled={isRunning}
-                  onClick={() => {
-                    setReport(null);
-                    setTopic("");
-                  }}
-                  className="min-h-[44px] px-4 rounded-lg border text-sm font-semibold"
-                  style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
-                >
-                  New
-                </button>
-              </form>
-            </div>
-
-            {/* Mobile/Tablet Pane Switcher */}
-            <div
-              role="tablist"
-              aria-label="Report views"
-              className="flex lg:hidden gap-1.5 px-4 py-2 border-b overflow-x-auto"
-              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-            >
-              {(
-                [
-                  ["report", "Report"],
-                  ["sources", "Sources"],
-                  ["steps", "Steps"],
-                  ["map", "Map"],
-                ] as const
-              ).map(([id, label]) => {
-                const selected = mobilePane === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => {
-                      setMobilePane(id);
-                      if (id !== "report") setSideTab(id);
-                    }}
-                    className="min-h-[44px] px-3.5 rounded-lg text-sm font-medium border whitespace-nowrap"
-                    style={
-                      selected
-                        ? {
-                            background: "var(--accent-soft)",
-                            color: "var(--accent-soft-text)",
-                            borderColor: "var(--accent-border)",
-                            fontWeight: 600,
-                          }
-                        : { background: "transparent", color: "var(--text-muted)", borderColor: "transparent" }
-                    }
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Two-Column Editorial Workspace */}
-            <div className="max-w-7xl mx-auto px-4 sm:px-5 py-6 grid grid-cols-1 lg:grid-cols-[minmax(0,1.75fr)_minmax(320px,1fr)] gap-8 items-start">
-              <div className={mobilePane === "report" ? "block" : "hidden lg:block"}>
-                <ReportViewer
-                  report={report}
-                  selectedSourceId={selectedSourceId}
-                  onSelectSource={handleSelectSource}
-                  isRunning={isRunning}
-                  liveTopic={liveTopic}
-                  liveStage={liveStage}
-                  liveMessage={liveMessage}
-                  liveStepCount={liveSteps.length}
-                />
-              </div>
-
-              <aside
-                aria-label="Supporting details"
-                className={`rounded-xl border lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] flex flex-col overflow-hidden ${
-                  mobilePane !== "report" ? "flex" : "hidden lg:flex"
-                }`}
-                style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-              >
-                <div
-                  role="tablist"
-                  aria-label="Supporting detail tabs"
-                  className="hidden lg:flex gap-1 p-2 border-b shrink-0"
-                  style={{ background: "var(--surface-2)", borderColor: "var(--border)" }}
-                >
-                  {(
-                    [
-                      ["sources", "Sources"],
-                      ["steps", "Steps"],
-                      ["map", "Map"],
-                    ] as const
-                  ).map(([id, label]) => {
-                    const selected = sideTab === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        aria-selected={selected}
-                        onClick={() => {
-                          setSideTab(id);
-                          setMobilePane(id);
-                        }}
-                        className="flex-1 min-h-[40px] rounded-lg text-sm font-medium border transition-colors"
-                        style={
-                          selected
-                            ? {
-                                background: "var(--accent-soft)",
-                                color: "var(--accent-soft-text)",
-                                borderColor: "var(--accent-border)",
-                                fontWeight: 600,
-                              }
-                            : { background: "transparent", color: "var(--text-muted)", borderColor: "transparent" }
-                        }
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="p-4 overflow-y-auto flex-1">
-                  {sideTab === "sources" && (
-                    <SourceDrawer
-                      report={report}
-                      selectedSourceId={selectedSourceId}
-                      highlightClaimId={highlightClaimId}
-                      onSelectSource={(sid) => setSelectedSourceId(sid)}
-                    />
-                  )}
-                  {sideTab === "steps" && (
-                    <StepInspector steps={activeSteps} liveMessage={isRunning ? liveMessage : null} />
-                  )}
-                  {sideTab === "map" && (
-                    <EvidenceGraphView report={report} theme={theme} accent={accent} onSelectSource={handleSelectSource} />
-                  )}
-                </div>
-              </aside>
-            </div>
-          </section>
+        {route.name === "run" && renderWorkspace()}
+        {route.name === "history" && (
+          <HistoryView runs={runs} loading={runsLoading} onDelete={handleDeleteRun} onLoadDemo={handleLoadDemo} />
         )}
-
-        {view === "history" && (
-          <section key="history-view" className="anim-view max-w-4xl mx-auto px-5 py-8 space-y-4">
-            <div>
-              <h1 className="text-2xl font-bold tracking-tight">History</h1>
-              <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-                Open any past report offline without making new searches.
-              </p>
-            </div>
-
-            {savedRuns.length === 0 ? (
-              <div
-                className="rounded-xl border p-8 text-center space-y-4 anim-panel"
-                style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-              >
-                <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-                  No saved reports yet.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleLoadDemo}
-                  className="min-h-[44px] px-4 rounded-lg text-sm font-semibold btn-press"
-                  style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                >
-                  Open example report
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {savedRuns.map((run, idx) => (
-                  <button
-                    key={run.run_id}
-                    type="button"
-                    onClick={() => handleOpenSavedRun(run.run_id)}
-                    className="w-full text-left card-lift-target anim-item"
-                    style={{ animationDelay: `${Math.min(200, idx * 35)}ms` }}
-                  >
-                    <span
-                      className="card-lift-surface rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3"
-                      style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
-                    >
-                      <span>
-                        <span className="block text-base font-semibold">{run.topic}</span>
-                        <span className="block text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-                          {formatDateShort(run.created_at)}
-                        </span>
-                      </span>
-                      <span className="flex items-center gap-3 text-sm tabular-nums" style={{ color: "var(--text-muted)" }}>
-                        <span>
-                          <strong style={{ color: "var(--text)" }}>{Math.round(run.overall_consensus * 100)}%</strong> agreement
-                        </span>
-                        <span>{run.sources_count} sources</span>
-                        {run.conflicts_count > 0 && (
-                          <span>
-                            {run.conflicts_count} {run.conflicts_count === 1 ? "disagreement" : "disagreements"}
-                          </span>
-                        )}
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {view === "quality" && (
+        {route.name === "quality" && (
           <EvalDashboard
             benchmarks={benchmarks}
             evalRuns={evalRuns}
-            running={isRunningEval}
+            running={Boolean(evalJobId)}
+            canRun={canResearch}
             onRunEval={handleRunEval}
           />
         )}
+        {route.name === "notfound" && (
+          <div className="max-w-xl mx-auto px-5 py-16">
+            <EmptyState
+              title="Page not found"
+              action={
+                <Button variant="primary" onClick={() => nav("/")}>
+                  Go to research
+                </Button>
+              }
+            >
+              This address doesn't match any page in Evidentia.
+            </EmptyState>
+          </div>
+        )}
       </main>
 
-      {/* Quiet Footer */}
-      <footer className="border-t px-5 py-3 text-xs" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
+      <footer className="print-hidden border-t px-5 py-3 text-xs" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
           <span>
-            {health?.configured_llm_providers.length
-              ? "Ready to research"
-              : "Example mode ready (add an API key in .env to run live searches)"}
+            {healthError
+              ? "Server unreachable"
+              : !health
+              ? "Connecting…"
+              : canResearch
+              ? `Ready · ${health.configured_llm_providers.join(", ")}`
+              : "Example mode · add an API key in .env to run live research"}
           </span>
-          <span>Saved searches reused: {health?.cache_stats.total_calls_saved ?? 0}</span>
+          {health && <span>{health.cache_stats.total_calls_saved} API calls saved by reusing results</span>}
         </div>
       </footer>
+
+      <div className="print-hidden fixed bottom-4 inset-x-0 z-50 flex justify-center pointer-events-none" aria-live="polite">
+        {toast && (
+          <div
+            key={toast.id}
+            className="toast pointer-events-auto rounded-lg px-4 py-2.5 text-sm font-medium shadow-lg"
+            style={{ background: "var(--text)", color: "var(--bg)", boxShadow: "var(--shadow-pop)" }}
+          >
+            {toast.message}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
