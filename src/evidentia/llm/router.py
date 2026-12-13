@@ -1,0 +1,258 @@
+"""Resilient Multi-Provider LLM Router with role routing, pacing, failover & JSON self-healing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+from typing import TypeVar
+from pydantic import BaseModel, ValidationError
+
+from evidentia.config import Settings
+from evidentia.llm.base import (
+    BaseLLMProvider,
+    LLMProviderError,
+    LLMResponse,
+    TaskRole,
+    parse_structured_output,
+)
+from evidentia.llm.providers import GeminiProvider, OpenAICompatibleProvider
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class LLMRouter:
+    """Routes requests across free-tier LLM providers with automatic fallback and schema retries.
+
+    Key AI Engineering patterns implemented here:
+    1. Role-based routing (fast extractor vs. deep long-context reasoner).
+    2. Cooperative rate-limit pacing (prevents free-tier 429 bursts).
+    3. Automatic provider failover (e.g., Groq -> Gemini -> OpenRouter).
+    4. Structured-output validation loop (feeds Pydantic error back to the LLM to self-correct).
+    """
+
+    def __init__(
+        self,
+        fast_providers: list[BaseLLMProvider] | None = None,
+        deep_providers: list[BaseLLMProvider] | None = None,
+        min_interval_seconds: float = 0.5,
+        max_retries_per_provider: int = 3,
+        retry_base_delay: float = 1.2,
+    ) -> None:
+        self.fast_providers = fast_providers or []
+        self.deep_providers = deep_providers or []
+        self.min_interval_seconds = min_interval_seconds
+        self.max_retries_per_provider = max(1, max_retries_per_provider)
+        self.retry_base_delay = max(0.0, retry_base_delay)
+        self._last_call_ts: dict[str, float] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+        # Cumulative usage counters for run observability
+        self.call_count = 0
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.providers_used: set[str] = set()
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "LLMRouter":
+        """Build a configured $0 provider pool from `.env` settings."""
+        gemini_deep = (
+            GeminiProvider(settings.gemini_api_key, settings.gemini_model, name="gemini-flash")
+            if settings.gemini_api_key.strip()
+            else None
+        )
+        gemini_fast = (
+            GeminiProvider(settings.gemini_api_key, settings.gemini_fast_model, name="gemini-lite")
+            if settings.gemini_api_key.strip() and settings.gemini_fast_model != settings.gemini_model
+            else None
+        )
+        groq = (
+            OpenAICompatibleProvider(
+                name="groq",
+                api_key=settings.groq_api_key,
+                base_url="https://api.groq.com/openai/v1",
+                model=settings.groq_model,
+            )
+            if settings.groq_api_key.strip()
+            else None
+        )
+        openrouter = (
+            OpenAICompatibleProvider(
+                name="openrouter",
+                api_key=settings.openrouter_api_key,
+                base_url="https://openrouter.ai/api/v1",
+                model=settings.openrouter_model,
+                extra_headers={"HTTP-Referer": "https://github.com/evidentia-ai", "X-Title": "EVIDENTIA"},
+            )
+            if settings.openrouter_api_key.strip()
+            else None
+        )
+        ollama = (
+            OpenAICompatibleProvider(
+                name="ollama",
+                api_key="ollama",
+                base_url=settings.ollama_base_url,
+                model=settings.ollama_model,
+            )
+            if settings.ollama_base_url.strip()
+            else None
+        )
+
+        # Fast extraction prefers Groq speed, then Gemini Lite, Gemini Deep, OpenRouter, Ollama
+        fast_pool = [p for p in (groq, gemini_fast, gemini_deep, openrouter, ollama) if p is not None]
+        # Deep reasoning prefers Gemini Deep, with automatic fallback to Gemini Fast, Groq, OpenRouter, Ollama
+        deep_pool = [p for p in (gemini_deep, gemini_fast, groq, openrouter, ollama) if p is not None]
+
+        return cls(fast_providers=fast_pool, deep_providers=deep_pool)
+
+    def has_providers(self) -> bool:
+        return bool(self.fast_providers or self.deep_providers)
+
+    def reset_stats(self) -> None:
+        self.call_count = 0
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.providers_used.clear()
+
+    def _pool_for(
+        self,
+        role: TaskRole,
+        *,
+        prefer_different_from: set[str] | None = None,
+    ) -> list[BaseLLMProvider]:
+        pool = list(self.fast_providers if role == TaskRole.FAST_EXTRACT else self.deep_providers)
+        if not pool:
+            pool = list(self.deep_providers or self.fast_providers)
+        if not pool:
+            raise LLMProviderError(
+                "router",
+                "No LLM API keys configured! Copy `.env.example` to `.env` and add a free "
+                "GEMINI_API_KEY (https://aistudio.google.com/apikey) or GROQ_API_KEY.",
+                retryable=False,
+            )
+        if prefer_different_from:
+            preferred = [
+                p for p in pool if f"{p.name}:{p.model}" not in prefer_different_from and p.name not in prefer_different_from
+            ]
+            fallback = [p for p in pool if p not in preferred]
+            if preferred:
+                return preferred + fallback
+        return pool
+
+    def _compute_retry_delay(self, attempt: int, error_message: str) -> float:
+        if self.retry_base_delay <= 0:
+            return 0.0
+        hint_match = re.search(r"retry(?:\s+after|\s+in)?\s+(\d+(?:\.\d+)?)\s*s", error_message, flags=re.IGNORECASE)
+        if hint_match:
+            return min(10.0, max(0.5, float(hint_match.group(1))))
+        backoff = self.retry_base_delay * (2 ** attempt)
+        return min(10.0, backoff + random.uniform(0.0, 0.35))
+
+    async def _pace(self, provider_name: str) -> None:
+        if self.min_interval_seconds <= 0:
+            return
+        lock = self._locks.setdefault(provider_name, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            last = self._last_call_ts.get(provider_name, 0.0)
+            wait = self.min_interval_seconds - (now - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_call_ts[provider_name] = time.monotonic()
+
+    async def generate_text(
+        self,
+        *,
+        role: TaskRole,
+        system_prompt: str,
+        user_prompt: str,
+        json_mode: bool = False,
+        temperature: float = 0.2,
+        prefer_different_from: set[str] | None = None,
+    ) -> LLMResponse:
+        """Execute a call with automatic exponential backoff + failover across providers."""
+        pool = self._pool_for(role, prefer_different_from=prefer_different_from)
+        errors: list[str] = []
+
+        for provider in pool:
+            for attempt in range(self.max_retries_per_provider):
+                await self._pace(provider.name)
+                try:
+                    resp = await provider.generate(
+                        system_prompt,
+                        user_prompt,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                    )
+                    self.call_count += 1
+                    self.total_input_tokens += resp.input_tokens
+                    self.total_output_tokens += resp.output_tokens
+                    self.providers_used.add(f"{resp.provider}:{resp.model}")
+                    return resp
+                except LLMProviderError as exc:
+                    errors.append(str(exc))
+                    if not exc.retryable or attempt >= self.max_retries_per_provider - 1:
+                        break
+                    delay = self._compute_retry_delay(attempt, str(exc))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+        raise LLMProviderError(
+            "router",
+            "All configured LLM providers failed:\n" + "\n".join(errors),
+            retryable=False,
+        )
+
+    async def generate_structured(
+        self,
+        *,
+        role: TaskRole,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[T],
+        temperature: float = 0.15,
+        max_validation_retries: int = 2,
+        prefer_different_from: set[str] | None = None,
+    ) -> tuple[T, LLMResponse]:
+        """Generate and validate strict Pydantic structured output with automatic self-healing."""
+        schema_json = json.dumps(schema.model_json_schema(), indent=2)
+        enriched_system = (
+            f"{system_prompt}\n\n"
+            "CRITICAL OUTPUT CONTRACT:\n"
+            "Respond with ONLY a valid JSON object matching this exact JSON Schema (no markdown commentary):\n"
+            f"{schema_json}"
+        )
+
+        current_prompt = user_prompt
+        last_error: Exception | None = None
+
+        for attempt in range(max_validation_retries + 1):
+            resp = await self.generate_text(
+                role=role,
+                system_prompt=enriched_system,
+                user_prompt=current_prompt,
+                json_mode=True,
+                temperature=temperature,
+                prefer_different_from=prefer_different_from,
+            )
+            try:
+                parsed = parse_structured_output(resp.text, schema)
+                return parsed, resp
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_error = exc
+                if attempt >= max_validation_retries:
+                    break
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    "Your previous JSON response failed schema validation with this error:\n"
+                    f"{exc}\n\n"
+                    "Return ONLY a corrected JSON object that strictly satisfies the schema."
+                )
+
+        raise LLMProviderError(
+            "router",
+            f"Structured output validation failed after retries for {schema.__name__}: {last_error}",
+            retryable=False,
+        )
