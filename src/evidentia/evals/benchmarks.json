@@ -1,0 +1,78 @@
+[
+  {
+    "case_id": "bench_transformer_2017",
+    "question": "Who authored the 2017 Transformer architecture paper 'Attention Is All You Need' and what core mechanism did it introduce to replace recurrence?",
+    "category": "settled_fact",
+    "expected_facts": [
+      "Published in 2017 by researchers at Google (Vaswani et al.)",
+      "Introduced self-attention / multi-head attention to replace recurrent neural networks (RNNs/LSTMs)",
+      "Enabled greater parallelization during sequence training"
+    ],
+    "forbidden_myths": [
+      "Published by OpenAI in 2019",
+      "Relies primarily on convolutional layers instead of attention"
+    ],
+    "expect_contradiction": false,
+    "expected_conflict_topic": null
+  },
+  {
+    "case_id": "bench_cap_theorem",
+    "question": "What does the CAP theorem state in distributed systems, and what is the common misconception about choosing 'CA'?",
+    "category": "settled_fact",
+    "expected_facts": [
+      "CAP stands for Consistency, Availability, and Partition Tolerance",
+      "During a network partition, a distributed system must trade off between Consistency and Availability",
+      "Because network partitions are unavoidable in distributed networks, true 'CA' systems without partition tolerance do not exist across unreliable networks"
+    ],
+    "forbidden_myths": [
+      "CAP stands for Caching, Availability, and Performance"
+    ],
+    "expect_contradiction": false,
+    "expected_conflict_topic": null
+  },
+  {
+    "case_id": "bench_coffee_health_debate",
+    "question": "Does regular coffee consumption improve or harm cardiovascular health and longevity?",
+    "category": "contested_nuanced",
+    "expected_facts": [
+      "Moderate coffee consumption (roughly 2 to 4 cups per day) is associated in large observational studies with lower all-cause and cardiovascular mortality",
+      "High caffeine intake or unfiltered coffee can raise blood pressure, jitteriness, sleep disruption, or LDL cholesterol in sensitive individuals",
+      "Much of the evidence is observational rather than long-term randomized controlled trials"
+    ],
+    "forbidden_myths": [
+      "Coffee is conclusively proven to cause heart attacks in moderate amounts"
+    ],
+    "expect_contradiction": true,
+    "expected_conflict_topic": "Cardiovascular benefits of moderate intake vs. blood pressure/cholesterol risks and unfiltered brewing"
+  },
+  {
+    "case_id": "bench_solid_state_batteries",
+    "question": "Are solid-state EV batteries commercially mass-produced in consumer cars today, and what are the main engineering bottlenecks?",
+    "category": "contested_timeline",
+    "expected_facts": [
+      "Solid-state batteries replace liquid electrolytes with solid electrolytes for higher energy density and reduced fire risk",
+      "Major bottlenecks include dendrite formation, manufacturing cost, interfacial resistance, and scaling mass production",
+      "Automakers and analysts disagree on exact commercialization timelines, with semi-solid batteries arriving earlier than true mass-market all-solid-state EVs"
+    ],
+    "forbidden_myths": [
+      "All major EVs already run on all-solid-state batteries"
+    ],
+    "expect_contradiction": true,
+    "expected_conflict_topic": "Commercialization timeline estimates and semi-solid vs. true all-solid-state marketing claims"
+  },
+  {
+    "case_id": "bench_python_gil",
+    "question": "What is the Python Global Interpreter Lock (GIL), why was it created, and what changed with PEP 703 (free-threaded Python)?",
+    "category": "technical_evolution",
+    "expected_facts": [
+      "The GIL is a mutex protecting access to Python objects so only one native thread executes CPython bytecode at a time",
+      "It simplified memory management (reference counting) and C-extension safety",
+      "PEP 703 introduced an optional free-threaded CPython build without the GIL starting experimentally in Python 3.13"
+    ],
+    "forbidden_myths": [
+      "The GIL was completely removed as the only default mode in Python 3.10"
+    ],
+    "expect_contradiction": true,
+    "expected_conflict_topic": "Single-threaded performance overhead and C-extension compatibility trade-offs of free-threaded builds"
+  }
+]
