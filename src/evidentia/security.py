@@ -19,6 +19,8 @@ import socket
 from urllib.parse import urlparse
 
 MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap to prevent memory exhaustion
+MAX_PDF_FETCH_BYTES = 8 * 1024 * 1024  # PDFs (papers, reports) are larger; still hard-capped
+MAX_PDF_PAGES = 25  # Bound parsing work on untrusted PDFs
 MAX_REDIRECT_HOPS = 3
 
 _BLOCKED_HOSTNAMES = frozenset({
