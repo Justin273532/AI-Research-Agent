@@ -1,6 +1,6 @@
 # AI Research Agent - Adversarial Evidence-Graph AI Research Engine
 
-A **$0-cost, no-credit-card** AI research assistant in an interactive 3-Pane **Investigative Workbench GUI**.
+A **$0-cost, no-credit-card** AI research assistant with a CLI and an interactive **web workbench** for reading cited, cross-checked reports.
 
 ## What Makes This Agent Different
 - **Atomic Claim Decomposition + Verbatim Receipt Verification**: Extracts granular claims with exact quotes and programmatically checks quotes against cached source text so the model cannot fabricate what a source said.
@@ -35,9 +35,29 @@ A **$0-cost, no-credit-card** AI research assistant in an interactive 3-Pane **I
    ```bash
    evidentia eval --limit 3
    ```
-6. **Launch the 3-Pane Investigative Workbench GUI (1 single command!)**:
+6. **Launch the web workbench (one command)**:
    ```bash
    evidentia serve
    ```
-   Then open `http://127.0.0.1:8000` in your browser and click **Load Demo** (works even before adding API keys!) or run a live investigation.
-   *(A standalone React + TypeScript + React Flow frontend is also included in `web/` for separate frontend deployments.)*
+   Then open `http://127.0.0.1:8000` and click **Open the example report** (works before you add any API key) or ask a live question.
+
+## Using the Web Workbench
+- **Cited reports**: every `[S#]` citation is a clickable chip that shows the exact supporting quote and whether it was confirmed on the page; **Read in source** opens the retrieved text with every quote highlighted.
+- **Disagreements side by side**: each conflict shows both views, the sources behind them, why they differ, and whether it was resolved.
+- **Live progress you can leave**: runs have their own URL (`/runs/<id>`). Refreshing or reconnecting resumes the progress stream, and **Stop** cancels a run.
+- **Export and share**: download Markdown, print or save as PDF, or copy a link to the report.
+- **History and Quality**: reopen or delete saved reports offline, and run the benchmark checks from the browser.
+- **Light, dark, or system theme** with four accent colours, keyboard shortcuts (`/` focuses the question box), and a mobile layout.
+
+## Developing the Frontend
+The React + TypeScript source lives in `web/`. A production build is written into `src/evidentia/api/static/` and ships inside the Python package, so `evidentia serve` needs no Node.js at runtime.
+```bash
+npm --prefix web install
+npm --prefix web run dev     # hot-reload UI on :5173, proxies /api to evidentia serve on :8000
+npm --prefix web run build   # rebuild the bundled UI after changing web/src
+```
+
+## Retrieval Notes
+- Long pages are reduced to the passages most relevant to your question (BM25) before claims are extracted, instead of being cut off at a fixed length.
+- PDFs (for example arXiv papers) are read with `pypdf`, and publication dates are taken from page metadata when available.
+- Numbers in a claim must appear in its quote or source text, or the claim is flagged with a note explaining why.

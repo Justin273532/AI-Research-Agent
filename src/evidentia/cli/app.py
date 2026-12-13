@@ -410,11 +410,11 @@ def serve(
     host: str = typer.Option("127.0.0.1", help="Host address to bind."),
     port: int = typer.Option(8000, help="Port to serve the FastAPI backend."),
 ) -> None:
-    """Start the FastAPI backend for the 3-Pane Investigative Workbench GUI."""
+    """Start the FastAPI backend and the Evidentia web workbench."""
     import uvicorn
 
     console.print(f"[bold green]Starting EVIDENTIA Investigative Workbench at http://{host}:{port}[/bold green]")
-    console.print("[dim]Open that URL in your browser (click 'Load Demo' or enter a topic to investigate!).[/dim]")
+    console.print("[dim]Open that URL in your browser and click 'Open the example report' or ask a question.[/dim]")
     uvicorn.run("evidentia.api.server:app", host=host, port=port, reload=False)
 
 
