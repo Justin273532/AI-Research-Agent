@@ -1,258 +1,359 @@
 import { useState } from "react";
 import {
+  CheckCircle2,
+  ChevronRight,
+  Download,
+  Info,
+  Link2,
+  Printer,
+  RotateCcw,
+  TriangleAlert,
+} from "lucide-react";
+import {
+  EVIDENCE_HELP,
+  conflictSideSources,
+  overallEvidence,
+  sectionEvidence,
+} from "../lib/evidence";
+import {
+  CONFLICT_HELP,
   CONFLICT_LABELS,
-  STAGE_LABELS,
   TIER_LABELS,
-  agreementLabel,
+  depthLabel,
+  formatDateShort,
+  formatDuration,
+  pluralize,
   sourceNumber,
 } from "../lib/labels";
-import type { ResearchReport, SourceDocument } from "../types";
+import type { ConflictDossier, ResearchReport, SourceDocument } from "../types";
+import { CitedMarkdown } from "./CitedMarkdown";
+import { Badge, Button, Card } from "./ui";
 
 interface ReportViewerProps {
-  report: ResearchReport | null;
+  report: ResearchReport;
   selectedSourceId: string | null;
-  onSelectSource: (sourceId: string, highlightClaimId?: string) => void;
-  isRunning?: boolean;
-  liveTopic?: string;
-  liveStage?: string | null;
-  liveMessage?: string;
-  liveStepCount?: number;
+  onOpenSource: (sourceId: string, claimId?: string) => void;
+  onRerun: (topic: string, depth: string) => void;
+  onToast: (message: string) => void;
 }
 
-function renderProseWithSources(
-  text: string,
-  onSelectSource: (sourceId: string) => void
-) {
-  const parts = text.split(/(\[[^\]]+\])/g);
-  return parts.map((part, idx) => {
-    const bracketMatch = part.match(/^\[([^\]]+)\]$/);
-    if (bracketMatch) {
-      const inner = bracketMatch[1];
-      const sMatches = inner.match(/S\d+/g);
-      if (sMatches && sMatches.length > 0) {
-        return (
-          <span key={idx}>
-            {sMatches.map((sid, si) => (
-              <button
-                key={`${idx}-${si}`}
-                type="button"
-                onClick={() => onSelectSource(sid)}
-                aria-label={`View source ${sourceNumber(sid)}`}
-                className="inline-flex items-center justify-center min-w-[24px] h-[22px] px-1.5 mx-0.5 rounded text-xs font-bold border align-baseline tabular-nums"
-                style={{
-                  background: "var(--accent-soft)",
-                  color: "var(--accent-soft-text)",
-                  borderColor: "var(--accent-border)",
-                }}
-              >
-                {sourceNumber(sid)}
-              </button>
-            ))}
-          </span>
-        );
-      }
-      if (/^\s*C\d+(\s*,\s*C\d+)*\s*$/.test(inner)) {
-        return null;
-      }
-    }
+function slugify(text: string): string {
+  return (
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || "report"
+  );
+}
 
-    const boldParts = part.split(/(\*\*[^*]+\*\*)/g);
-    return (
-      <span key={idx}>
-        {boldParts.map((bp, bi) =>
-          bp.startsWith("**") && bp.endsWith("**") ? (
-            <strong key={bi} className="font-semibold">
-              {bp.slice(2, -2)}
-            </strong>
-          ) : (
-            <span key={bi}>{bp}</span>
-          )
-        )}
-      </span>
-    );
+function downloadMarkdown(report: ResearchReport) {
+  const blob = new Blob([report.markdown || `# ${report.topic}\n\n${report.executive_summary}\n`], {
+    type: "text/markdown;charset=utf-8",
   });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${slugify(report.topic)}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function ReportViewer({
-  report,
-  selectedSourceId,
-  onSelectSource,
-  isRunning,
-  liveTopic,
-  liveStage,
-  liveMessage,
-  liveStepCount = 0,
-}: ReportViewerProps) {
-  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
-
-  const toggleSectionSources = (sectionId: string) => {
-    setOpenSections((prev) => ({ ...prev, [sectionId]: !prev[sectionId] }));
-  };
-
-  if (isRunning) {
-    const stageText = (liveStage && STAGE_LABELS[liveStage]) || "Researching";
-    return (
-      <article
-        aria-live="polite"
-        className="anim-view relative overflow-hidden max-w-[72ch] rounded-xl border p-6 space-y-3 surface-morph"
-        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-      >
-        <div
-          className="absolute top-0 left-0 right-0 h-[3px] overflow-hidden"
-          style={{ background: "var(--surface-2)" }}
-          aria-hidden="true"
-        >
-          <div className="progress-sweep" />
-        </div>
-        <span
-          key={stageText}
-          className="anim-panel inline-flex items-center text-xs font-semibold px-2.5 py-1 rounded-md border"
-          style={{
-            background: "var(--surface-2)",
-            color: "var(--text-muted)",
-            borderColor: "var(--border)",
-          }}
-        >
-          {stageText}
-        </span>
-        <h1 className="text-2xl font-bold tracking-tight leading-snug">{liveTopic}</h1>
-        <p key={liveMessage} className="anim-panel text-base" style={{ color: "var(--text-muted)" }}>
-          {liveMessage || "Gathering sources and checking quotes..."}
-        </p>
-        <p className="text-sm tabular-nums" style={{ color: "var(--text-muted)" }}>
-          {liveStepCount} {liveStepCount === 1 ? "step" : "steps"} completed so far
-        </p>
-        <div className="pt-2 space-y-3">
-          <div className="h-3.5 rounded-md w-11/12 skel-shimmer" />
-          <div className="h-3.5 rounded-md w-5/6 skel-shimmer" />
-          <div className="h-3.5 rounded-md w-2/3 skel-shimmer" />
-        </div>
-      </article>
-    );
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  if (!report) return null;
+function SourceButton({
+  source,
+  active,
+  onClick,
+  focusable = true,
+}: {
+  source: SourceDocument;
+  active: boolean;
+  onClick: () => void;
+  focusable?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      tabIndex={focusable ? 0 : -1}
+      aria-pressed={active}
+      onClick={onClick}
+      className="text-left min-h-[44px] px-3 py-2 rounded-lg border text-sm btn-press max-w-full"
+      style={
+        active
+          ? { background: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
+          : { background: "var(--surface)", color: "var(--text)", borderColor: "var(--border)" }
+      }
+    >
+      <span className="block line-clamp-1">
+        <strong className="tabular-nums">[{sourceNumber(source.source_id)}]</strong> {source.title}
+      </span>
+      <span className="block text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+        {source.domain} · {TIER_LABELS[source.authority_tier] || "Web article"}
+        {source.published_date ? ` · ${formatDateShort(source.published_date)}` : ""}
+      </span>
+    </button>
+  );
+}
 
-  const sourceMap = new Map<string, SourceDocument>(report.sources.map((s) => [s.source_id, s]));
-  const consensusPct = Math.round(report.overall_consensus * 100);
-  const conflicts = report.evidence_graph.conflicts || [];
+function ConflictCard({
+  report,
+  conflict,
+  onOpenSource,
+}: {
+  report: ResearchReport;
+  conflict: ConflictDossier;
+  onOpenSource: (sourceId: string, claimId?: string) => void;
+}) {
+  const sides = [
+    { label: "One view", summary: conflict.side_a_summary, claimIds: conflict.claim_a_ids },
+    { label: "Another view", summary: conflict.side_b_summary, claimIds: conflict.claim_b_ids },
+  ];
+  const claimsById = new Map(report.evidence_graph.claims.map((c) => [c.claim_id, c]));
 
   return (
-    <article key={report.run_id} className="max-w-[72ch] space-y-7">
-      <header className="anim-item" style={{ animationDelay: "0ms" }}>
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight">{report.topic}</h1>
-        <div
-          className="mt-3 pb-4 border-b flex flex-wrap gap-x-5 gap-y-1.5 text-sm tabular-nums"
-          style={{ color: "var(--text-muted)", borderColor: "var(--border)" }}
-        >
-          <span>
-            <strong style={{ color: "var(--text)" }}>{consensusPct}%</strong> {agreementLabel(consensusPct)}
-          </span>
-          <span>
-            <strong style={{ color: "var(--text)" }}>{report.sources.length}</strong> sources
-          </span>
-          <span>
-            <strong style={{ color: "var(--text)" }}>
-              {report.metrics.claims_quote_verified}/{report.metrics.claims_extracted}
-            </strong>{" "}
-            quotes confirmed
-          </span>
-          <span>
-            <strong style={{ color: "var(--text)" }}>{conflicts.length}</strong>{" "}
-            {conflicts.length === 1 ? "disagreement" : "disagreements"}
-          </span>
+    <div
+      className="surface-morph rounded-xl border p-5 space-y-4 print-break-avoid"
+      style={{
+        background: "var(--surface)",
+        borderColor: conflict.resolved ? "var(--border)" : "var(--caution-border)",
+        borderLeftWidth: 4,
+        borderLeftColor: conflict.resolved ? "var(--ok-border)" : "var(--caution-border)",
+      }}
+    >
+      <div className="space-y-2">
+        <div className="flex flex-wrap gap-1.5">
+          {conflict.resolved ? (
+            <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+              Resolved
+            </Badge>
+          ) : (
+            <Badge tone="caution" icon={<TriangleAlert size={12} aria-hidden="true" />}>
+              Still open
+            </Badge>
+          )}
+          <Badge tone="neutral" title={CONFLICT_HELP[conflict.conflict_type]}>
+            {CONFLICT_LABELS[conflict.conflict_type] || "Disagreement"}
+          </Badge>
         </div>
-      </header>
+        <h3 className="text-base font-semibold leading-snug">{conflict.topic}</h3>
+      </div>
 
-      {/* Summary */}
-      <section
-        className="anim-item surface-morph rounded-xl border p-5 space-y-2"
-        style={{ background: "var(--surface)", borderColor: "var(--border)", animationDelay: "45ms" }}
-      >
-        <h2 className="text-base font-bold">Summary</h2>
-        <p className="text-base leading-relaxed whitespace-pre-line">
-          {renderProseWithSources(report.executive_summary, onSelectSource)}
-        </p>
-      </section>
-
-      {/* Where sources disagree */}
-      {conflicts.length > 0 && (
-        <section
-          className="anim-item space-y-3"
-          style={{ animationDelay: "90ms" }}
-          aria-labelledby="disagree-heading"
-        >
-          <h2 id="disagree-heading" className="text-xl font-bold tracking-tight">
-            Where sources disagree
-          </h2>
-          {conflicts.map((conflict) => (
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+        {sides.map((side) => {
+          const sourceIds = conflictSideSources(report, side.claimIds);
+          return (
             <div
-              key={conflict.conflict_id}
-              className="surface-morph rounded-xl border p-5 space-y-3"
-              style={{ background: "var(--surface)", borderColor: "var(--warn-border)" }}
+              key={side.label}
+              className="rounded-lg border p-3 flex flex-col gap-2"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-semibold">{conflict.topic}</h3>
-                <div className="flex flex-wrap gap-1.5">
-                  <span
-                    className="text-xs font-semibold px-2.5 py-0.5 rounded-md border"
-                    style={{
-                      background: "var(--surface-2)",
-                      color: "var(--text-muted)",
-                      borderColor: "var(--border)",
-                    }}
-                  >
-                    {CONFLICT_LABELS[conflict.conflict_type] || "Disagreement"}
-                  </span>
-                  <span
-                    className="text-xs font-semibold px-2.5 py-0.5 rounded-md border"
-                    style={
-                      conflict.resolved
-                        ? { background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }
-                        : { background: "var(--warn-bg)", color: "var(--warn-text)", borderColor: "var(--warn-border)" }
-                    }
-                  >
-                    {conflict.resolved ? "Resolved" : "Still open"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-                <div className="rounded-lg border p-3" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-                  <p className="text-xs font-semibold mb-1" style={{ color: "var(--text-muted)" }}>
-                    One view
-                  </p>
-                  <p>{conflict.side_a_summary}</p>
-                </div>
-                <div className="rounded-lg border p-3" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-                  <p className="text-xs font-semibold mb-1" style={{ color: "var(--text-muted)" }}>
-                    Another view
-                  </p>
-                  <p>{conflict.side_b_summary}</p>
-                </div>
-              </div>
-
-              <p className="text-sm leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                {conflict.explanation}
+              <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+                {side.label}
               </p>
-
-              {conflict.resolution_verdict && (
-                <div
-                  className="rounded-lg border px-3.5 py-2.5 text-sm"
-                  style={{ background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }}
-                >
-                  <strong>Takeaway:</strong> {conflict.resolution_verdict}
+              <p className="leading-relaxed">{side.summary}</p>
+              {sourceIds.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-auto pt-1">
+                  {sourceIds.map((sid) => {
+                    const claimId = side.claimIds.find((cid) => claimsById.get(cid)?.source_id === sid);
+                    const src = report.sources.find((s) => s.source_id === sid);
+                    return (
+                      <button
+                        key={sid}
+                        type="button"
+                        onClick={() => onOpenSource(sid, claimId)}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border text-xs font-semibold btn-press"
+                        style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
+                        title={src?.title}
+                      >
+                        Source {sourceNumber(sid)}
+                        {src && (
+                          <span className="font-normal" style={{ color: "var(--text-muted)" }}>
+                            · {src.domain}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
+          );
+        })}
+      </div>
+
+      {conflict.explanation && (
+        <p className="text-sm leading-relaxed" style={{ color: "var(--text-muted)" }}>
+          <strong style={{ color: "var(--text)" }}>Why they differ: </strong>
+          {conflict.explanation}
+        </p>
+      )}
+
+      {conflict.resolution_verdict && (
+        <div
+          className="rounded-lg border px-3.5 py-2.5 text-sm"
+          style={{ background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }}
+        >
+          <strong>Takeaway:</strong> {conflict.resolution_verdict}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, onToast }: ReportViewerProps) {
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  const sourceMap = new Map<string, SourceDocument>(report.sources.map((s) => [s.source_id, s]));
+  const conflicts = report.evidence_graph.conflicts || [];
+  const openConflicts = conflicts.filter((k) => !k.resolved).length;
+  const overall = overallEvidence(report);
+  const m = report.metrics;
+
+  return (
+    <article key={report.run_id} className="max-w-[72ch] space-y-8" aria-labelledby="report-title">
+      <header className="anim-item space-y-4">
+        <p className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-subtle)" }}>
+          Research report · {formatDateShort(report.created_at)} · {depthLabel(report.depth)}
+        </p>
+        <h1 id="report-title" className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight">
+          {report.topic}
+        </h1>
+
+        <div
+          className="rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5"
+          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <div className="space-y-1 min-w-0">
+            <Badge tone={overall.tone} className="text-sm px-2.5 py-1">
+              {overall.label}
+            </Badge>
+            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              {overall.reason}
+            </p>
+          </div>
+          <dl className="grid grid-cols-3 gap-4 text-sm sm:ml-auto shrink-0 tabular-nums">
+            <div>
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Sources</dt>
+              <dd className="font-bold text-base">{report.sources.length}</dd>
+            </div>
+            <div>
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Quotes confirmed</dt>
+              <dd className="font-bold text-base">
+                {m.claims_quote_verified}/{m.claims_extracted}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Disagreements</dt>
+              <dd className="font-bold text-base">
+                {conflicts.length}
+                {conflicts.length > 0 && (
+                  <span className="text-xs font-normal ml-1" style={{ color: "var(--text-muted)" }}>
+                    ({openConflicts} open)
+                  </span>
+                )}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="print-hidden flex flex-wrap items-center gap-2">
+          <Button size="sm" icon={<Download size={15} aria-hidden="true" />} onClick={() => downloadMarkdown(report)}>
+            Markdown
+          </Button>
+          <Button size="sm" icon={<Printer size={15} aria-hidden="true" />} onClick={() => window.print()}>
+            Print / PDF
+          </Button>
+          <Button
+            size="sm"
+            icon={<Link2 size={15} aria-hidden="true" />}
+            onClick={async () => onToast((await copyText(window.location.href)) ? "Link copied" : "Couldn't copy the link")}
+          >
+            Copy link
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RotateCcw size={15} aria-hidden="true" />}
+            onClick={() => onRerun(report.topic, report.depth)}
+          >
+            Research again
+          </Button>
+        </div>
+
+        <details className="print-hidden group text-sm">
+          <summary
+            className="inline-flex items-center gap-1.5 min-h-[36px] font-medium list-none [&::-webkit-details-marker]:hidden"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <Info size={15} aria-hidden="true" />
+            How to read this report
+            <ChevronRight size={14} className="transition-transform group-open:rotate-90" aria-hidden="true" />
+          </summary>
+          <div
+            className="mt-2 rounded-xl border p-4 space-y-3 anim-panel"
+            style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+          >
+            <p style={{ color: "var(--text-muted)" }}>
+              Numbered chips like <span className="cite-chip" aria-hidden="true">1</span> are citations. Select one to see
+              the exact quote behind the sentence and whether that quote was found on the original page.
+            </p>
+            <ul className="grid sm:grid-cols-2 gap-2">
+              {EVIDENCE_HELP.map((h) => (
+                <li key={h.label} className="flex items-start gap-2">
+                  <Badge tone={h.tone}>{h.label}</Badge>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    {h.text}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      </header>
+
+      {/* Summary */}
+      <Card as="section" className="anim-item p-5 space-y-2 print-break-avoid">
+        <h2 className="text-base font-bold">Summary</h2>
+        <CitedMarkdown
+          text={report.executive_summary}
+          report={report}
+          blockKey="summary"
+          onOpenSource={onOpenSource}
+        />
+      </Card>
+
+      {/* Disagreements */}
+      {conflicts.length > 0 && (
+        <section className="anim-item space-y-3" aria-labelledby="disagree-heading">
+          <div>
+            <h2 id="disagree-heading" className="text-xl font-bold tracking-tight">
+              Where sources disagree
+            </h2>
+            <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
+              {openConflicts > 0
+                ? `${pluralize(openConflicts, "question")} still open. Both sides are shown with their sources.`
+                : "These disagreements were checked and resolved with additional sources."}
+            </p>
+          </div>
+          {conflicts.map((conflict) => (
+            <ConflictCard key={conflict.conflict_id} report={report} conflict={conflict} onOpenSource={onOpenSource} />
           ))}
         </section>
       )}
 
-      {/* Report Sections */}
-      <div className="space-y-8">
+      {/* Sections */}
+      <div className="space-y-10">
         {report.sections.map((sec, idx) => {
-          const secPct = Math.round(sec.consensus_score * 100);
+          const evidence = sectionEvidence(report, sec);
           const validSources = sec.source_ids
             .map((sid) => sourceMap.get(sid))
             .filter((s): s is SourceDocument => Boolean(s));
@@ -262,81 +363,59 @@ export function ReportViewer({
             <section
               key={sec.section_id}
               className="anim-item space-y-3"
-              style={{ animationDelay: `${Math.min(220, 120 + idx * 45)}ms` }}
+              style={{ animationDelay: `${Math.min(220, 60 + idx * 45)}ms` }}
+              aria-labelledby={`${sec.section_id}-heading`}
             >
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="text-xl font-bold tracking-tight">{sec.heading}</h2>
-                <span
-                  className="text-xs font-semibold px-2.5 py-0.5 rounded-md border"
-                  style={
-                    sec.contested
-                      ? { background: "var(--warn-bg)", color: "var(--warn-text)", borderColor: "var(--warn-border)" }
-                      : { background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }
-                  }
-                >
-                  {sec.contested ? "Mixed views" : `${secPct}% agreement`}
-                </span>
+              <div className="space-y-1.5">
+                <h2 id={`${sec.section_id}-heading`} className="text-xl font-bold tracking-tight leading-snug">
+                  {sec.heading}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={evidence.tone}>{evidence.label}</Badge>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    {evidence.reason}
+                  </span>
+                </div>
               </div>
 
-              <p className="text-base leading-relaxed whitespace-pre-line">
-                {renderProseWithSources(sec.content_markdown, onSelectSource)}
-              </p>
+              <CitedMarkdown
+                text={sec.content_markdown}
+                report={report}
+                blockKey={sec.section_id}
+                sectionClaimIds={sec.claim_ids}
+                onOpenSource={onOpenSource}
+              />
 
               {validSources.length > 0 && (
-                <div className="pt-2 border-t" style={{ borderColor: "var(--border)" }}>
+                <div className="pt-2 border-t print-hidden" style={{ borderColor: "var(--border)" }}>
                   <button
                     type="button"
                     aria-expanded={isOpen}
-                    onClick={() => toggleSectionSources(sec.section_id)}
+                    aria-controls={`${sec.section_id}-sources`}
+                    onClick={() => setOpenSections((prev) => ({ ...prev, [sec.section_id]: !prev[sec.section_id] }))}
                     className="min-h-[44px] inline-flex items-center gap-2 text-sm font-semibold py-1"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    <span
+                    <ChevronRight
+                      size={15}
                       aria-hidden="true"
-                      className="inline-block transition-transform duration-200"
-                      style={{ transform: isOpen ? "rotate(90deg)" : "rotate(0deg)" }}
-                    >
-                      &#9656;
-                    </span>
-                    <span>Sources used here ({validSources.length})</span>
+                      className="transition-transform duration-200"
+                      style={{ transform: isOpen ? "rotate(90deg)" : "none" }}
+                    />
+                    Sources used here ({validSources.length})
                   </button>
-
-                  <div className={`collapse-grid ${isOpen ? "is-open" : ""}`}>
+                  <div id={`${sec.section_id}-sources`} className={`collapse-grid ${isOpen ? "is-open" : ""}`}>
                     <div className="overflow-hidden">
-                      <div className="pt-2 pb-1 flex flex-wrap gap-2">
-                        {validSources.map((src) => {
-                          const active = selectedSourceId === src.source_id;
-                          return (
-                            <button
-                              key={src.source_id}
-                              type="button"
-                              tabIndex={isOpen ? 0 : -1}
-                              aria-pressed={active}
-                              onClick={() => onSelectSource(src.source_id)}
-                              className="text-left min-h-[44px] px-3 py-2 rounded-lg border text-sm btn-press"
-                              style={
-                                active
-                                  ? {
-                                      background: "var(--accent-soft)",
-                                      color: "var(--accent-soft-text)",
-                                      borderColor: "var(--accent)",
-                                    }
-                                  : {
-                                      background: "var(--surface)",
-                                      color: "var(--text)",
-                                      borderColor: "var(--border)",
-                                    }
-                              }
-                            >
-                              <div>
-                                <strong>[{sourceNumber(src.source_id)}]</strong> {src.title}
-                              </div>
-                              <div className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                                {src.domain} · {TIER_LABELS[src.authority_tier] || "Web article"}
-                              </div>
-                            </button>
-                          );
-                        })}
+                      <div className="pt-2 pb-1 flex flex-col gap-2" aria-hidden={!isOpen}>
+                        {validSources.map((src) => (
+                          <SourceButton
+                            key={src.source_id}
+                            source={src}
+                            active={selectedSourceId === src.source_id}
+                            focusable={isOpen}
+                            onClick={() => onOpenSource(src.source_id)}
+                          />
+                        ))}
                       </div>
                     </div>
                   </div>
@@ -346,6 +425,49 @@ export function ReportViewer({
           );
         })}
       </div>
+
+      {/* Sources list for print, where the side panel is hidden */}
+      <section className="hidden print:block space-y-2">
+        <h2 className="text-xl font-bold">Sources</h2>
+        <ol className="list-decimal pl-5 space-y-1 text-sm">
+          {report.sources.map((s) => (
+            <li key={s.source_id}>
+              {s.title} — {s.domain}
+              {s.published_date ? `, ${formatDateShort(s.published_date)}` : ""} <a href={s.url}>{s.url}</a>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <details className="print-hidden text-sm">
+        <summary className="min-h-[36px] inline-flex items-center font-medium" style={{ color: "var(--text-muted)" }}>
+          Run details
+        </summary>
+        <dl
+          className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-3 rounded-xl border p-4 tabular-nums"
+          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          {[
+            ["Time taken", formatDuration(m.total_duration_ms)],
+            ["AI calls", String(m.llm_calls)],
+            ["Tokens", `${(m.total_input_tokens + m.total_output_tokens).toLocaleString()}`],
+            ["Searches", `${m.search_queries_total} (${m.search_cache_hits} reused)`],
+            ["Pages reused", String(m.page_cache_hits)],
+            ["Run ID", report.run_id],
+          ].map(([k, v]) => (
+            <div key={k}>
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>{k}</dt>
+              <dd className="font-semibold break-all">{v}</dd>
+            </div>
+          ))}
+          {m.providers_used.length > 0 && (
+            <div className="col-span-2 sm:col-span-3">
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Models</dt>
+              <dd className="font-semibold break-words">{m.providers_used.join(", ")}</dd>
+            </div>
+          )}
+        </dl>
+      </details>
     </article>
   );
 }

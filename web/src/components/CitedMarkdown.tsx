@@ -1,0 +1,64 @@
+import { useMemo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { prepareCitedMarkdown } from "../lib/evidence";
+import { safeHttpUrl } from "../lib/labels";
+import type { ResearchReport } from "../types";
+import { CitationChip } from "./CitationChip";
+
+interface CitedMarkdownProps {
+  text: string;
+  report: ResearchReport;
+  /** Unique per block so citation keys never collide across sections. */
+  blockKey: string;
+  sectionClaimIds?: string[];
+  onOpenSource: (sourceId: string, claimId?: string) => void;
+}
+
+/** Renders LLM-written Markdown safely (no raw HTML) with interactive source citations. */
+export function CitedMarkdown({ text, report, blockKey, sectionClaimIds = [], onOpenSource }: CitedMarkdownProps) {
+  const { markdown, refs } = useMemo(() => {
+    const valid = new Set(report.sources.map((s) => s.source_id));
+    return prepareCitedMarkdown(text, valid, blockKey);
+  }, [text, report.sources, blockKey]);
+
+  const components = useMemo<Components>(
+    () => ({
+      a: ({ href, children }) => {
+        if (href && href.startsWith("#cite-")) {
+          const ref = refs.get(href.slice("#cite-".length));
+          if (ref) {
+            return (
+              <CitationChip
+                report={report}
+                citation={ref}
+                sectionClaimIds={sectionClaimIds}
+                onOpenSource={onOpenSource}
+              />
+            );
+          }
+        }
+        const safe = href ? safeHttpUrl(href) : null;
+        if (!safe) return <span>{children}</span>;
+        return (
+          <a href={safe} target="_blank" rel="noopener noreferrer" className="prose-link">
+            {children}
+          </a>
+        );
+      },
+      // Report sections already have headings; demote any headings inside the prose
+      h1: ({ children }) => <h3>{children}</h3>,
+      h2: ({ children }) => <h3>{children}</h3>,
+      img: () => null,
+    }),
+    [refs, report, sectionClaimIds, onOpenSource]
+  );
+
+  return (
+    <div className="prose-report">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        {markdown}
+      </ReactMarkdown>
+    </div>
+  );
+}
