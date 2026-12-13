@@ -13,11 +13,48 @@ from evidentia.retrieval.base import (
     extract_domain,
     is_safe_http_url,
 )
-from evidentia.retrieval.extractor import fetch_and_extract_url
+from evidentia.retrieval.extractor import MAX_PAGE_CHARS, fetch_and_extract_page, normalize_date
 from evidentia.retrieval.specialist import ArxivConnector, HackerNewsConnector, WikipediaConnector
 from evidentia.retrieval.web_search import DuckDuckGoConnector, TavilyConnector
 from evidentia.security import redact_secrets
 from evidentia.storage.cache import ResearchCache, canonicalize_url
+
+
+def rank_search_hits(
+    groups: list[list[SearchResult]],
+    *,
+    max_per_domain: int = 2,
+) -> list[SearchResult]:
+    """Merge per-query result lists into one ranked list, independent of network timing.
+
+    1. Round-robin across groups (each group is one query+connector, in plan order), so every
+       research angle contributes its best hits before any angle contributes its second-best.
+    2. Domain diversity: after `max_per_domain` hits from one domain, further hits from it are
+       deferred to the end so a single site cannot crowd out independent sources.
+    """
+    interleaved: list[SearchResult] = []
+    depth = 0
+    while True:
+        added = False
+        for group in groups:
+            if depth < len(group):
+                interleaved.append(group[depth])
+                added = True
+        if not added:
+            break
+        depth += 1
+
+    primary: list[SearchResult] = []
+    deferred: list[SearchResult] = []
+    per_domain: dict[str, int] = {}
+    for hit in interleaved:
+        domain = extract_domain(hit.url)
+        if per_domain.get(domain, 0) < max_per_domain:
+            primary.append(hit)
+            per_domain[domain] = per_domain.get(domain, 0) + 1
+        else:
+            deferred.append(hit)
+    return primary + deferred
 
 
 class SearchExecutionResult:
@@ -102,6 +139,8 @@ class RetrievalManager:
                 fallback = await self.search_one(
                     "duckduckgo", query, max_results=max_results, use_cache=use_cache
                 )
+                if fallback.error is None:
+                    fallback.error = None if fallback.results else "tavily failed; duckduckgo returned no hits"
                 return fallback
             return SearchExecutionResult(provider, query, [], False, elapsed, error=redact_secrets(str(exc)))
 
@@ -136,22 +175,33 @@ class RetrievalManager:
             tier = classify_authority_tier(hit.url, hit.provider)
             from_cache = False
             full_text = ""
+            published_date = normalize_date(hit.published_date) or hit.published_date
 
             if use_cache:
                 cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
                 if cached_page is not None:
                     full_text = cached_page["cleaned_text"]
+                    published_date = published_date or cached_page.get("published_date")
                     from_cache = True
                     page_cache_hits += 1
 
             if not full_text:
+                # Only cache genuinely retrieved content. A failed fetch falls back to the search
+                # snippet for this run, but must not be cached as if it were the page.
+                cacheable = False
                 if hit.raw_content and len(hit.raw_content.strip()) > 150:
                     full_text = hit.raw_content.strip()
+                    cacheable = True
                 else:
-                    fetched = await fetch_and_extract_url(hit.url, timeout=self.http_timeout)
-                    full_text = fetched if len(fetched) > len(hit.snippet) else hit.snippet
+                    page = await fetch_and_extract_page(hit.url, timeout=self.http_timeout)
+                    published_date = published_date or page.published_date
+                    if len(page.text) > len(hit.snippet):
+                        full_text = page.text
+                        cacheable = True
+                    else:
+                        full_text = hit.snippet
 
-                if use_cache and full_text:
+                if use_cache and cacheable and full_text:
                     await asyncio.to_thread(
                         self.cache.set_page,
                         url=hit.url,
@@ -159,7 +209,7 @@ class RetrievalManager:
                         domain=domain,
                         authority_tier=tier,
                         cleaned_text=full_text,
-                        published_date=hit.published_date,
+                        published_date=published_date,
                     )
 
             excerpt = (hit.snippet or full_text[:350]).strip()
@@ -170,9 +220,9 @@ class RetrievalManager:
                 domain=domain,
                 provider=hit.provider,
                 authority_tier=tier,
-                published_date=hit.published_date,
+                published_date=published_date,
                 excerpt=excerpt[:450],
-                full_text=full_text[:10000],
+                full_text=full_text[:MAX_PAGE_CHARS],
                 from_cache=from_cache,
                 word_count=len(full_text.split()),
             )
