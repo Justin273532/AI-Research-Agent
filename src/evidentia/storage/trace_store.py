@@ -90,6 +90,18 @@ class TraceStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def count_runs(self) -> int:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM research_runs").fetchone()
+        return int(row["n"])
+
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a saved run and its step traces. Returns True if a run was removed."""
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM research_steps WHERE run_id = ?", (run_id,))
+            deleted = conn.execute("DELETE FROM research_runs WHERE run_id = ?", (run_id,)).rowcount
+        return deleted > 0
+
     def get_steps(self, run_id: str) -> list[ResearchStep]:
         with self.db.connect() as conn:
             rows = conn.execute(

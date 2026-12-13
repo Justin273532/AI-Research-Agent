@@ -11,7 +11,7 @@ import uuid
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from evidentia.api.demo_data import build_demo_report
 from evidentia.config import Settings, get_settings
+from evidentia.engine.context import today_iso
 from evidentia.engine.pipeline import ResearchPipeline
 from evidentia.evals.runner import load_benchmarks, run_eval_suite
 from evidentia.models.events import ProgressEvent
@@ -44,8 +45,8 @@ app.add_middleware(
         "http://127.0.0.1:8000",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "Last-Event-ID"],
 )
 
 _CSP_HEADER = (
@@ -67,8 +68,18 @@ _RATE_MAX_WRITES_PER_WINDOW = 20
 _MAX_CONCURRENT_RESEARCH = 2
 _MAX_CONCURRENT_EVALS = 1
 _write_timestamps: dict[str, deque[float]] = {}
-_running_research_ids: set[str] = set()
 _running_eval_ids: set[str] = set()
+
+# Strong references to fire-and-forget tasks. asyncio only keeps weak references to tasks,
+# so an unreferenced background task can be garbage-collected mid-run.
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_background(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
 
 
 def _extract_host_only(host_header: str) -> str:
@@ -138,20 +149,76 @@ async def security_middleware(request: Request, call_next):
     return response
 
 
-# In-memory live event queues for active SSE research runs (with TTL cleanup to prevent leaks)
-_QUEUE_TTL_SECONDS = 300.0
-_active_queues: dict[str, tuple[asyncio.Queue[ProgressEvent | None], float]] = {}
+# Live research runs: each keeps an append-only event log so any number of SSE clients can
+# subscribe, reconnect (via Last-Event-ID), or replay a run after a page refresh.
+_FINISHED_RUN_TTL_SECONDS = 600.0
+_SSE_KEEPALIVE_SECONDS = 15.0
+
+
+class LiveRun:
+    """In-memory state of one research run started from the API."""
+
+    def __init__(self, run_id: str, topic: str) -> None:
+        self.run_id = run_id
+        self.topic = topic
+        self.status = "running"  # running | completed | failed | cancelled
+        self.error: str | None = None
+        self.events: list[dict[str, Any]] = []
+        self.task: asyncio.Task[Any] | None = None
+        self.started_at = time.time()
+        self.updated_at = time.monotonic()
+        self._changed = asyncio.Event()
+
+    @property
+    def changed(self) -> asyncio.Event:
+        return self._changed
+
+    def push(self, event: ProgressEvent) -> None:
+        self.events.append(event.model_dump())
+        self._touch()
+
+    def finish(self, status: str, error: str | None = None) -> None:
+        self.status = status
+        self.error = error
+        self._touch()
+
+    def _touch(self) -> None:
+        self.updated_at = time.monotonic()
+        # Wake every current waiter, then arm a fresh event for future waiters
+        previous, self._changed = self._changed, asyncio.Event()
+        previous.set()
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "topic": self.topic,
+            "status": self.status,
+            "error": self.error,
+            "event_count": len(self.events),
+            "started_at": self.started_at,
+        }
+
+
+_live_runs: dict[str, LiveRun] = {}
 
 # In-memory background evaluation job registry (prevents HTTP timeouts on multi-case benchmarks)
 _EVAL_JOB_TTL_SECONDS = 1800.0
 _eval_jobs: dict[str, dict[str, Any]] = {}
 
 
+def _running_research_count() -> int:
+    return sum(1 for r in _live_runs.values() if r.status == "running")
+
+
 def _cleanup_stale_state() -> None:
     now = time.monotonic()
-    stale_q = [rid for rid, (_, ts) in _active_queues.items() if now - ts > _QUEUE_TTL_SECONDS]
-    for rid in stale_q:
-        _active_queues.pop(rid, None)
+    stale_runs = [
+        rid
+        for rid, run in _live_runs.items()
+        if run.status != "running" and now - run.updated_at > _FINISHED_RUN_TTL_SECONDS
+    ]
+    for rid in stale_runs:
+        _live_runs.pop(rid, None)
 
     stale_evals = [
         jid
@@ -192,19 +259,41 @@ def _get_storage() -> tuple[ResearchCache, TraceStore]:
     )
 
 
-STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
-WEB_DIST_DIR = Path(__file__).resolve().parents[3] / "web" / "dist"
-if (WEB_DIST_DIR / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST_DIR / "assets"), name="web-assets")
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_INDEX = STATIC_DIR / "index.html"
+if (STATIC_DIR / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="web-assets")
+
+
+def _serve_spa() -> FileResponse:
+    return FileResponse(STATIC_INDEX, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/", include_in_schema=False)
 def serve_workbench_ui() -> FileResponse:
-    """Serve built React Workbench (`web/dist`) if present, else fallback to zero-build HTML UI."""
-    built_index = WEB_DIST_DIR / "index.html"
-    if built_index.is_file():
-        return FileResponse(built_index)
-    return FileResponse(STATIC_INDEX)
+    """Serve the compiled React Workbench (built from `web/` into the package's static folder)."""
+    return _serve_spa()
+
+
+@app.get("/history", include_in_schema=False)
+@app.get("/quality", include_in_schema=False)
+def serve_spa_page() -> FileResponse:
+    return _serve_spa()
+
+
+@app.get("/runs/{run_id}", include_in_schema=False)
+def serve_spa_run_page(run_id: str) -> FileResponse:
+    if not is_valid_identifier(run_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    return _serve_spa()
+
+
+def _pdf_support_available() -> bool:
+    try:
+        import pypdf  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 @app.get("/api/health")
@@ -213,11 +302,14 @@ def health() -> dict[str, Any]:
     cache, store = _get_storage()
     return {
         "status": "ok",
+        "today": today_iso(),
         "configured_llm_providers": settings.configured_llm_providers(),
         "tavily_enabled": bool(settings.tavily_api_key.strip()),
         "keyless_connectors": ["duckduckgo", "wikipedia", "arxiv", "hackernews"],
+        "pdf_support": _pdf_support_available(),
         "cache_stats": cache.stats(),
-        "saved_runs_count": len(store.list_runs(limit=100)),
+        "saved_runs_count": store.count_runs(),
+        "running_research": [r.summary() for r in _live_runs.values() if r.status == "running"],
     }
 
 
@@ -239,24 +331,26 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
             detail="No free LLM API key configured in `.env`. Add GEMINI_API_KEY or GROQ_API_KEY (or click 'Open example report').",
         )
 
-    if len(_running_research_ids) >= _MAX_CONCURRENT_RESEARCH:
+    _cleanup_stale_state()
+    if _running_research_count() >= _MAX_CONCURRENT_RESEARCH:
         raise HTTPException(
             status_code=429,
-            detail="Another research run is already in progress. Wait for it to finish before starting a new one.",
+            detail=(
+                f"{_MAX_CONCURRENT_RESEARCH} research runs are already in progress. "
+                "Wait for one to finish (or cancel it) before starting another."
+            ),
         )
 
-    _cleanup_stale_state()
     run_id = f"run_{uuid.uuid4().hex[:8]}"
-    queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue()
-    _active_queues[run_id] = (queue, time.monotonic())
-    _running_research_ids.add(run_id)
+    live = LiveRun(run_id, req.topic)
+    _live_runs[run_id] = live
     secrets = _configured_secrets(settings)
 
     async def _run_job() -> None:
         pipeline = ResearchPipeline.from_settings(settings)
 
         async def _push(ev: ProgressEvent) -> None:
-            await queue.put(ev)
+            live.push(ev)
 
         try:
             await pipeline.run(
@@ -267,53 +361,111 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
                 on_progress=_push,
                 run_id=run_id,
             )
+            live.finish("completed")
+        except asyncio.CancelledError:
+            live.push(
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="run_cancelled",
+                    stage="cancelled",
+                    message="Research was cancelled.",
+                )
+            )
+            live.finish("cancelled")
         except Exception as exc:
-            safe_err = redact_secrets(str(exc), secrets)
-            await queue.put(
+            safe_err = redact_secrets(str(exc), secrets)[:400]
+            live.push(
                 ProgressEvent(
                     run_id=run_id,
                     event_type="run_error",
                     stage="error",
-                    message=safe_err[:400],
+                    message=safe_err,
                 )
             )
-        finally:
-            _running_research_ids.discard(run_id)
-            await queue.put(None)
-            if run_id in _active_queues:
-                _active_queues[run_id] = (queue, time.monotonic())
+            live.finish("failed", safe_err)
 
-    asyncio.create_task(_run_job())
+    live.task = _spawn_background(_run_job())
     return {"run_id": run_id}
 
 
-@app.get("/api/research/{run_id}/stream")
-async def stream_research(run_id: str) -> StreamingResponse:
-    """Server-Sent Events (SSE) stream of live ResearchSteps and Conflict alerts."""
+@app.get("/api/research/{run_id}/status")
+def research_status(run_id: str) -> dict[str, Any]:
+    """Report whether a run is live, finished, failed, or cancelled (works after a page refresh)."""
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
-    entry = _active_queues.get(run_id)
-    if entry is None:
+    live = _live_runs.get(run_id)
+    if live is not None:
+        return live.summary()
+    _, store = _get_storage()
+    if store.get_report(run_id) is not None:
+        return {"run_id": run_id, "status": "completed", "error": None, "event_count": 0}
+    raise HTTPException(status_code=404, detail="Research run not found")
+
+
+@app.post("/api/research/{run_id}/cancel")
+def cancel_research(run_id: str) -> dict[str, str]:
+    if not is_valid_identifier(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id format")
+    live = _live_runs.get(run_id)
+    if live is None:
+        raise HTTPException(status_code=404, detail="No active research run with this id")
+    if live.status != "running" or live.task is None:
+        return {"run_id": run_id, "status": live.status}
+    live.task.cancel()
+    return {"run_id": run_id, "status": "cancelling"}
+
+
+@app.get("/api/research/{run_id}/stream")
+async def stream_research(
+    run_id: str,
+    request: Request,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    from_index: int = Query(default=0, ge=0, alias="from"),
+) -> StreamingResponse:
+    """Server-Sent Events stream of live ResearchSteps and conflict alerts.
+
+    Every event carries an `id:` so browsers resume automatically after a dropped connection,
+    and a reload can replay the whole run from the start.
+    """
+    if not is_valid_identifier(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id format")
+    live = _live_runs.get(run_id)
+    if live is None:
         raise HTTPException(status_code=404, detail="No active stream for this run_id")
-    queue, _ = entry
+
+    start = from_index
+    if last_event_id and last_event_id.strip().isdigit():
+        start = max(start, int(last_event_id.strip()) + 1)
 
     async def event_generator() -> AsyncIterator[str]:
-        try:
-            while True:
-                event = await queue.get()
-                if event is None:
-                    yield "event: end\ndata: {}\n\n"
-                    break
-                data = json.dumps(event.model_dump())
-                yield f"event: {event.event_type}\ndata: {data}\n\n"
-        finally:
-            _active_queues.pop(run_id, None)
+        idx = start
+        yield "retry: 2500\n\n"
+        while True:
+            waiter = live.changed  # capture before draining so no notification is missed
+            while idx < len(live.events):
+                event = live.events[idx]
+                yield f"id: {idx}\nevent: {event['event_type']}\ndata: {json.dumps(event)}\n\n"
+                idx += 1
+            if live.status != "running":
+                payload = json.dumps({"status": live.status, "error": live.error})
+                yield f"event: end\ndata: {payload}\n\n"
+                break
+            if await request.is_disconnected():
+                break
+            try:
+                await asyncio.wait_for(waiter.wait(), timeout=_SSE_KEEPALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield ": keep-alive\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/runs")
-def list_runs(limit: int = Query(default=30, ge=1, le=100)) -> list[dict[str, Any]]:
+def list_runs(limit: int = Query(default=100, ge=1, le=200)) -> list[dict[str, Any]]:
     _, store = _get_storage()
     return store.list_runs(limit=limit)
 
@@ -327,6 +479,20 @@ def get_run(run_id: str) -> dict[str, Any]:
     if report is None:
         raise HTTPException(status_code=404, detail="Research run not found")
     return report.model_dump()
+
+
+@app.delete("/api/runs/{run_id}")
+def delete_run(run_id: str) -> dict[str, Any]:
+    if not is_valid_identifier(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id format")
+    live = _live_runs.get(run_id)
+    if live is not None and live.status == "running":
+        raise HTTPException(status_code=409, detail="This run is still in progress. Cancel it first.")
+    _, store = _get_storage()
+    if not store.delete_run(run_id):
+        raise HTTPException(status_code=404, detail="Research run not found")
+    _live_runs.pop(run_id, None)
+    return {"run_id": run_id, "deleted": True}
 
 
 @app.get("/api/benchmarks")
@@ -395,7 +561,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
         finally:
             _running_eval_ids.discard(job_id)
 
-    asyncio.create_task(_run_eval_job())
+    _spawn_background(_run_eval_job())
     return {"job_id": job_id, "status": "running"}
 
 
