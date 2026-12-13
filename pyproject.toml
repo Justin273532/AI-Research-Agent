@@ -21,6 +21,7 @@ dependencies = [
     "openai>=1.50.0",
     "beautifulsoup4>=4.12.3",
     "ddgs>=7.0.0",
+    "pypdf>=4.3.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +38,10 @@ evidentia = "evidentia.cli.app:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# Ship the compiled web workbench and the benchmark suite inside wheels / non-editable installs
+evidentia = ["api/static/*.html", "api/static/assets/*", "evals/*.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
