@@ -71,6 +71,8 @@ class AtomicClaim(BaseModel):
     topic_cluster: str = "General"
     authority_tier: AuthorityTier = AuthorityTier.ESTABLISHED_MEDIA
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    # Human-readable reason when a claim could not be verified (empty when verified)
+    verification_note: str = ""
 
 
 class EdgeRelation(str, Enum):
