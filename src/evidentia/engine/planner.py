@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from evidentia.engine.context import current_date_line
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
 
@@ -47,7 +48,9 @@ async def create_research_plan(
         "that cover core facts, quantitative data/benchmarks, recent developments, and potential trade-offs. "
         "For each query, pick 1-2 connectors from: 'web', 'wikipedia', 'arxiv', 'hackernews'. "
         "Use 'arxiv' for scientific/technical/AI topics, 'wikipedia' for foundational context, "
-        "'hackernews' for real-world developer/industry debates, and 'web' for broad current coverage."
+        "'hackernews' for real-world developer/industry debates, and 'web' for broad current coverage.\n"
+        f"{current_date_line()} When the topic is time-sensitive, include the current or most recent year "
+        "in at least one query so fresh sources are found."
     )
     user_prompt = (
         f"Research Topic: {topic}\n"

@@ -10,6 +10,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from evidentia.engine.evidence_graph import select_claims_for_context
+from evidentia.engine.context import current_date_line
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
 from evidentia.models.schemas import AtomicClaim
@@ -51,7 +52,8 @@ async def generate_skeptic_queries(
         "- Opposing studies, benchmarks, or criticisms\n"
         "- Newer developments that might supersede older figures\n"
         "- Real-world failure modes, hidden caveats, or methodology disputes\n"
-        "For connectors, choose 1-2 from: 'web', 'arxiv', 'hackernews'."
+        "For connectors, choose 1-2 from: 'web', 'arxiv', 'hackernews'.\n"
+        f"{current_date_line()}"
     )
     user_prompt = (
         f"Research Topic: {topic}\n\n"
