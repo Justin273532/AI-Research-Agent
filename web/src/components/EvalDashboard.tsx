@@ -1,27 +1,102 @@
-import { useState } from "react";
-import { formatDateShort } from "../lib/labels";
-import type { BenchmarkCase, EvalSuiteReport } from "../types";
+import { useEffect, useState } from "react";
+import { ChevronRight, FlaskConical } from "lucide-react";
+import type { Tone } from "../lib/evidence";
+import { formatDateShort, pluralize } from "../lib/labels";
+import { linkProps, runPath } from "../lib/router";
+import type { BenchmarkCase, CaseEvalResult, EvalSuiteReport } from "../types";
+import { Badge, Button, Card, EmptyState } from "./ui";
 
 interface EvalDashboardProps {
   benchmarks: BenchmarkCase[];
   evalRuns: EvalSuiteReport[];
   running: boolean;
-  onRunEval: (limit: number) => Promise<void>;
+  canRun: boolean;
+  onRunEval: (limit: number) => void;
 }
 
-export function EvalDashboard({ benchmarks, evalRuns, running, onRunEval }: EvalDashboardProps) {
-  const [limit, setLimit] = useState(2);
+function scoreTone(score: number): Tone {
+  if (score >= 80) return "ok";
+  if (score >= 60) return "neutral";
+  return "caution";
+}
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+function CaseResult({ r }: { r: CaseEvalResult }) {
+  return (
+    <details className="group rounded-lg border text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+      <summary className="list-none [&::-webkit-details-marker]:hidden p-3.5 flex items-start gap-3 min-h-[44px]">
+        <ChevronRight size={16} className="mt-0.5 shrink-0 transition-transform group-open:rotate-90" style={{ color: "var(--text-subtle)" }} aria-hidden="true" />
+        <span className="flex-1 min-w-0">
+          <span className="block font-semibold leading-snug">{r.question}</span>
+          <span className="block text-xs tabular-nums mt-1" style={{ color: "var(--text-muted)" }}>
+            Facts found {pct(r.fact_recall)} · Citations valid {pct(r.deterministic.citation_integrity_rate)} · Quotes
+            confirmed {pct(r.deterministic.quote_verification_rate)} · Disagreement check{" "}
+            {r.contradiction_match ? "passed" : "missed"}
+          </span>
+        </span>
+        <Badge tone={scoreTone(r.composite_score)}>{r.composite_score}</Badge>
+      </summary>
+      <div className="px-3.5 pb-3.5 pl-10 space-y-3">
+        {r.matched_facts.length > 0 && (
+          <div>
+            <p className="text-xs font-semibold" style={{ color: "var(--ok-text)" }}>Found</p>
+            <ul className="list-disc pl-4 text-xs space-y-0.5" style={{ color: "var(--text-muted)" }}>
+              {r.matched_facts.map((f) => <li key={f}>{f}</li>)}
+            </ul>
+          </div>
+        )}
+        {r.missing_facts.length > 0 && (
+          <div>
+            <p className="text-xs font-semibold" style={{ color: "var(--caution-text)" }}>Missing</p>
+            <ul className="list-disc pl-4 text-xs space-y-0.5" style={{ color: "var(--text-muted)" }}>
+              {r.missing_facts.map((f) => <li key={f}>{f}</li>)}
+            </ul>
+          </div>
+        )}
+        {r.triggered_myths.length > 0 && (
+          <div>
+            <p className="text-xs font-semibold" style={{ color: "var(--danger-text)" }}>Repeated a known myth</p>
+            <ul className="list-disc pl-4 text-xs space-y-0.5" style={{ color: "var(--text-muted)" }}>
+              {r.triggered_myths.map((f) => <li key={f}>{f}</li>)}
+            </ul>
+          </div>
+        )}
+        {r.judge_notes && (
+          <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+            <strong>Grader notes:</strong> {r.judge_notes}
+          </p>
+        )}
+        <a {...linkProps(runPath(r.run_id))} className="inline-block text-xs font-semibold" style={{ color: "var(--accent)" }}>
+          Open this report
+        </a>
+      </div>
+    </details>
+  );
+}
+
+export function EvalDashboard({ benchmarks, evalRuns, running, canRun, onRunEval }: EvalDashboardProps) {
+  const total = benchmarks.length;
+  const [limit, setLimit] = useState(Math.min(2, Math.max(1, total)));
+
+  useEffect(() => {
+    if (total > 0 && limit > total) setLimit(total);
+  }, [total, limit]);
+
+  const countOptions = Array.from({ length: Math.max(1, total) }, (_, i) => i + 1);
 
   return (
-    <section className="anim-view max-w-4xl mx-auto px-5 py-8 space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Quality checks</h1>
+    <section className="anim-view max-w-4xl mx-auto px-5 py-8 space-y-7" aria-labelledby="quality-title">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-xl">
+          <h1 id="quality-title" className="text-2xl font-bold tracking-tight">
+            Quality checks
+          </h1>
           <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-            Test reports against questions with known answers to track accuracy.
+            Runs the researcher on questions with known answers and grades the reports: facts found, valid citations,
+            confirmed quotes, and whether real disagreements were spotted.
           </p>
         </div>
-
         <div className="flex items-center gap-2 flex-wrap">
           <label htmlFor="eval-count" className="sr-only">
             Number of test questions
@@ -29,101 +104,91 @@ export function EvalDashboard({ benchmarks, evalRuns, running, onRunEval }: Eval
           <select
             id="eval-count"
             value={limit}
+            disabled={running}
             onChange={(e) => setLimit(Number(e.target.value))}
             className="min-h-[44px] px-3 rounded-lg border text-sm"
             style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
           >
-            <option value={1}>1 question</option>
-            <option value={2}>2 questions</option>
-            <option value={3}>3 questions</option>
-            <option value={5}>All 5 questions</option>
+            {countOptions.map((n) => (
+              <option key={n} value={n}>
+                {n === total && total > 1 ? `All ${n} questions` : pluralize(n, "question")}
+              </option>
+            ))}
           </select>
-          <button
-            type="button"
-            disabled={running}
+          <Button
+            variant="primary"
+            loading={running}
+            disabled={!canRun || total === 0}
             onClick={() => onRunEval(limit)}
-            className="min-h-[44px] px-4 rounded-lg text-sm font-semibold btn-press"
-            style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
+            icon={<FlaskConical size={16} aria-hidden="true" />}
           >
-            {running ? "Running checks..." : "Run checks"}
-          </button>
+            {running ? "Running checks…" : "Run checks"}
+          </Button>
         </div>
       </div>
 
-      {evalRuns.length > 0 && (
-        <div className="space-y-3">
-          <h2 className="text-lg font-bold">Recent results</h2>
-          {evalRuns.map((suite) => (
-            <div
-              key={suite.eval_id}
-              className="rounded-xl border p-4 space-y-3"
-              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                <span style={{ color: "var(--text-muted)" }}>{formatDateShort(suite.created_at)}</span>
-                <span
-                  className="text-xs font-semibold px-2.5 py-1 rounded-md border tabular-nums"
-                  style={{ background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }}
-                >
-                  Score: {suite.average_composite_score} / 100
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {suite.results.map((r) => (
-                  <div
-                    key={r.case_id}
-                    className="rounded-lg border p-3.5 text-sm space-y-1.5"
-                    style={{ background: "var(--bg)", borderColor: "var(--border)" }}
-                  >
-                    <div className="flex items-start justify-between gap-2 font-semibold">
-                      <span>{r.question}</span>
-                      <span className="tabular-nums shrink-0">{r.composite_score}</span>
-                    </div>
-                    <div className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-                      Facts found: {Math.round(r.fact_recall * 100)}% · Sources valid:{" "}
-                      {Math.round(r.deterministic.citation_integrity_rate * 100)}% · Disagreements:{" "}
-                      {r.contradiction_match ? "Passed" : "Missed"}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
+      {!canRun && (
+        <p className="text-sm rounded-lg border p-3" style={{ background: "var(--caution-bg)", borderColor: "var(--caution-border)", color: "var(--caution-text)" }}>
+          Quality checks run real research, so they need an AI provider key in <code>.env</code>.
+        </p>
+      )}
+      {running && (
+        <p className="text-sm rounded-lg border p-3" style={{ background: "var(--accent-soft)", borderColor: "var(--accent-border)", color: "var(--accent-soft-text)" }} aria-live="polite">
+          Each question runs a full Brief research, so this takes about a minute per question. You can keep using the app;
+          results appear here when done.
+        </p>
       )}
 
       <div className="space-y-3">
-        <h2 className="text-lg font-bold">Test questions ({benchmarks.length})</h2>
+        <h2 className="text-lg font-bold">Results</h2>
+        {evalRuns.length === 0 ? (
+          <EmptyState title="No results yet">Run the checks to get a baseline score you can compare after changes.</EmptyState>
+        ) : (
+          evalRuns.map((suite) => (
+            <Card key={suite.eval_id} className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold">{formatDateShort(suite.created_at)}</p>
+                  <p className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
+                    {pluralize(suite.results.length, "question")} · Facts {pct(suite.average_fact_recall)} · Citations{" "}
+                    {pct(suite.average_citation_integrity)} · Disagreements {pct(suite.contradiction_accuracy)}
+                  </p>
+                </div>
+                <Badge tone={scoreTone(suite.average_composite_score)} className="text-sm px-2.5 py-1">
+                  Score {suite.average_composite_score} / 100
+                </Badge>
+              </div>
+              <div className="space-y-2">
+                {suite.results.map((r) => (
+                  <CaseResult key={`${suite.eval_id}-${r.case_id}`} r={r} />
+                ))}
+              </div>
+            </Card>
+          ))
+        )}
+      </div>
+
+      <details className="group space-y-3">
+        <summary className="list-none [&::-webkit-details-marker]:hidden inline-flex items-center gap-2 min-h-[44px] text-lg font-bold">
+          <ChevronRight size={18} className="transition-transform group-open:rotate-90" aria-hidden="true" />
+          Test questions ({total})
+        </summary>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {benchmarks.map((b) => (
-            <div
-              key={b.case_id}
-              className="rounded-xl border p-4 space-y-2 text-sm"
-              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-            >
-              <div>
-                <span
-                  className="inline-flex text-xs font-semibold px-2 py-0.5 rounded-md border"
-                  style={
-                    b.expect_contradiction
-                      ? { background: "var(--warn-bg)", color: "var(--warn-text)", borderColor: "var(--warn-border)" }
-                      : { background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }
-                  }
-                >
-                  {b.expect_contradiction ? "Checks disagreements" : "Settled topic"}
-                </span>
-              </div>
+            <Card key={b.case_id} className="p-4 space-y-2 text-sm">
+              <Badge tone={b.expect_contradiction ? "caution" : "neutral"}>
+                {b.expect_contradiction ? "Should find a disagreement" : "Settled topic"}
+              </Badge>
               <p className="font-semibold">{b.question}</p>
               <ul className="list-disc pl-4 space-y-1 text-xs" style={{ color: "var(--text-muted)" }}>
                 {b.expected_facts.map((f, i) => (
                   <li key={i}>{f}</li>
                 ))}
               </ul>
-            </div>
+            </Card>
           ))}
         </div>
-      </div>
+      </details>
     </section>
   );
 }
