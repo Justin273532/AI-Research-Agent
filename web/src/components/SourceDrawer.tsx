@@ -1,223 +1,333 @@
-import { useEffect, useRef } from "react";
-import { TIER_LABELS, safeHttpUrl, sourceNumber } from "../lib/labels";
-import type { ResearchReport } from "../types";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, TriangleAlert } from "lucide-react";
+import { locateQuotes } from "../lib/evidence";
+import {
+  TIER_LABELS,
+  TIER_ORDER,
+  formatDateShort,
+  pluralize,
+  safeHttpUrl,
+  sourceNumber,
+} from "../lib/labels";
+import type { AtomicClaim, ResearchReport, SourceDocument } from "../types";
+import { Badge, Button } from "./ui";
 
 interface SourceDrawerProps {
   report: ResearchReport | null;
   selectedSourceId: string | null;
-  highlightClaimId?: string | null;
-  onSelectSource: (sourceId: string) => void;
+  selectedClaimId: string | null;
+  onSelect: (sourceId: string | null, claimId?: string | null) => void;
 }
 
-function findNormalizedQuoteSpan(fullText: string, quote: string): [number, number] | null {
-  if (!quote || quote.length < 12) return null;
-  const directIdx = fullText.toLowerCase().indexOf(quote.toLowerCase());
-  if (directIdx !== -1) {
-    return [directIdx, directIdx + quote.length];
-  }
-
-  const normalizeTokens = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[\u2018\u2019\u201c\u201d"'`]/g, "")
-      .replace(/[^\w\s]/g, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-
-  const qTokens = normalizeTokens(quote);
-  if (qTokens.length < 4) return null;
-
-  const tokenSpans: Array<{ word: string; start: number; end: number }> = [];
-  const wordRe = /[\w\u2018\u2019\u201c\u201d"'`]+/g;
-  let m: RegExpExecArray | null;
-  while ((m = wordRe.exec(fullText)) !== null) {
-    const cleaned = m[0].toLowerCase().replace(/[\u2018\u2019\u201c\u201d"'`]/g, "");
-    if (cleaned) {
-      tokenSpans.push({ word: cleaned, start: m.index, end: m.index + m[0].length });
-    }
-  }
-
-  for (let i = 0; i <= tokenSpans.length - qTokens.length; i++) {
-    let matched = true;
-    for (let j = 0; j < qTokens.length; j++) {
-      if (tokenSpans[i + j].word !== qTokens[j]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) {
-      return [tokenSpans[i].start, tokenSpans[i + qTokens.length - 1].end];
-    }
-  }
-  return null;
+function claimStats(report: ResearchReport, sourceId: string) {
+  const claims = report.evidence_graph.claims.filter((c) => c.source_id === sourceId);
+  return { total: claims.length, verified: claims.filter((c) => c.quote_verified).length };
 }
 
-function renderHighlightedText(fullText: string, quotes: string[]) {
-  let span: [number, number] | null = null;
-  for (const q of quotes) {
-    span = findNormalizedQuoteSpan(fullText, q);
-    if (span) break;
-  }
-  if (!span) {
-    return <span>{fullText}</span>;
-  }
-  const [start, end] = span;
+function SourceList({
+  report,
+  onSelect,
+}: {
+  report: ResearchReport;
+  onSelect: (sourceId: string) => void;
+}) {
+  const tiersPresent = TIER_ORDER.filter((t) => report.sources.some((s) => s.authority_tier === t));
+  const [tier, setTier] = useState<string>("all");
+  const visible = tier === "all" ? report.sources : report.sources.filter((s) => s.authority_tier === tier);
+
   return (
-    <>
-      <span>{fullText.slice(0, start)}</span>
-      <mark
-        className="receipt-mark px-1 rounded border"
-        style={{
-          background: "var(--accent-soft)",
-          color: "var(--accent-soft-text)",
-          borderColor: "var(--accent-border)",
-        }}
-      >
-        {fullText.slice(start, end)}
-      </mark>
-      <span>{fullText.slice(end)}</span>
-    </>
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">{pluralize(report.sources.length, "source")}</h2>
+        {tiersPresent.length > 1 && (
+          <label className="text-xs inline-flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
+            <span className="sr-only sm:not-sr-only">Show</span>
+            <select
+              value={tier}
+              onChange={(e) => setTier(e.target.value)}
+              className="min-h-[34px] px-2 rounded-lg border text-xs"
+              style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
+            >
+              <option value="all">All types</option>
+              {tiersPresent.map((t) => (
+                <option key={t} value={t}>
+                  {TIER_LABELS[t]}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <ul className="space-y-2">
+        {visible.map((s) => {
+          const stats = claimStats(report, s.source_id);
+          return (
+            <li key={s.source_id}>
+              <button
+                type="button"
+                onClick={() => onSelect(s.source_id)}
+                className="w-full text-left rounded-lg border p-3 flex gap-3 card-lift-target btn-press"
+                style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+              >
+                <span
+                  className="shrink-0 w-7 h-7 rounded-md inline-flex items-center justify-center text-xs font-bold tabular-nums"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
+                  aria-hidden="true"
+                >
+                  {sourceNumber(s.source_id)}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-semibold leading-snug line-clamp-2">{s.title}</span>
+                  <span className="block text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                    {s.domain} · {TIER_LABELS[s.authority_tier] || "Web article"}
+                    {s.published_date ? ` · ${formatDateShort(s.published_date)}` : ""}
+                  </span>
+                  <span className="block text-xs mt-1" style={{ color: stats.total ? "var(--text-muted)" : "var(--text-subtle)" }}>
+                    {stats.total
+                      ? `${pluralize(stats.total, "point")} · ${stats.verified} confirmed`
+                      : "No points extracted"}
+                  </span>
+                </span>
+                <ChevronRight size={16} className="shrink-0 self-center" style={{ color: "var(--text-subtle)" }} aria-hidden="true" />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
-export function SourceDrawer({
+function HighlightedText({
+  text,
+  claims,
+  activeClaimId,
+  onSelectClaim,
+}: {
+  text: string;
+  claims: AtomicClaim[];
+  activeClaimId: string | null;
+  onSelectClaim: (claimId: string) => void;
+}) {
+  const highlights = useMemo(() => locateQuotes(text, claims), [text, claims]);
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  highlights.forEach((h, i) => {
+    if (h.start > cursor) parts.push(<span key={`t${i}`}>{text.slice(cursor, h.start)}</span>);
+    parts.push(
+      <mark
+        key={`m${i}`}
+        data-claim-id={h.claimId}
+        className={`quote-mark ${h.verified ? "" : "is-unverified"} ${h.claimId === activeClaimId ? "is-active" : ""}`}
+        onClick={() => onSelectClaim(h.claimId)}
+      >
+        {text.slice(h.start, h.end)}
+      </mark>
+    );
+    cursor = h.end;
+  });
+  if (cursor < text.length) parts.push(<span key="tail">{text.slice(cursor)}</span>);
+  return <>{parts}</>;
+}
+
+function SourceReader({
   report,
-  selectedSourceId,
-  highlightClaimId,
-  onSelectSource,
-}: SourceDrawerProps) {
-  const excerptRef = useRef<HTMLDivElement | null>(null);
+  source,
+  selectedClaimId,
+  onSelect,
+}: {
+  report: ResearchReport;
+  source: SourceDocument;
+  selectedClaimId: string | null;
+  onSelect: (sourceId: string | null, claimId?: string | null) => void;
+}) {
+  const textRef = useRef<HTMLDivElement | null>(null);
+  const topRef = useRef<HTMLDivElement | null>(null);
+  const claims = useMemo(
+    () => report.evidence_graph.claims.filter((c) => c.source_id === source.source_id),
+    [report, source.source_id]
+  );
+  const href = safeHttpUrl(source.url);
+  const idx = report.sources.findIndex((s) => s.source_id === source.source_id);
+  const prev = idx > 0 ? report.sources[idx - 1] : null;
+  const next = idx < report.sources.length - 1 ? report.sources[idx + 1] : null;
+  const fullText = source.full_text || source.excerpt || "";
 
+  // Bring the selected quote into view; otherwise start at the top of the source
   useEffect(() => {
-    const mark = excerptRef.current?.querySelector("mark");
-    if (mark) {
-      mark.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [selectedSourceId, highlightClaimId, report?.run_id]);
+    const target = selectedClaimId
+      ? textRef.current?.querySelector(`mark[data-claim-id="${CSS.escape(selectedClaimId)}"]`)
+      : null;
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    else topRef.current?.scrollIntoView({ block: "nearest" });
+  }, [source.source_id, selectedClaimId]);
 
-  if (!report) {
-    return (
-      <div className="rounded-xl border p-6 text-center text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
-        Sources and confirmed quotes will appear here once a report loads.
-      </div>
-    );
-  }
-
-  const source = report.sources.find((s) => s.source_id === selectedSourceId) || report.sources[0];
-  if (!source) {
-    return (
-      <div className="rounded-xl border p-6 text-center text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
-        No sources were saved for this report.
-      </div>
-    );
-  }
-
-  const claims = report.evidence_graph.claims.filter((c) => c.source_id === source.source_id);
-  const prioritizedQuotes = [
-    ...claims.filter((c) => c.claim_id === highlightClaimId).map((c) => c.verbatim_quote),
-    ...claims.map((c) => c.verbatim_quote),
-  ];
-  const validHref = safeHttpUrl(source.url);
+  const located = useMemo(() => new Set(locateQuotes(fullText, claims).map((h) => h.claimId)), [fullText, claims]);
 
   return (
-    <div className="space-y-4">
-      <div role="group" aria-label="Choose a source" className="flex flex-wrap gap-1.5">
-        {report.sources.map((s) => {
-          const active = s.source_id === source.source_id;
-          return (
-            <button
-              key={s.source_id}
-              type="button"
-              aria-pressed={active}
-              onClick={() => onSelectSource(s.source_id)}
-              className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg border text-sm font-semibold tabular-nums"
-              style={
-                active
-                  ? { background: "var(--accent)", color: "var(--accent-fg)", borderColor: "var(--accent)" }
-                  : { background: "var(--bg)", color: "var(--text)", borderColor: "var(--border)" }
-              }
-            >
-              {sourceNumber(s.source_id)}
-            </button>
-          );
-        })}
+    <div className="space-y-4 anim-panel" ref={topRef}>
+      <div className="flex items-center justify-between gap-2">
+        <Button size="sm" variant="ghost" icon={<ArrowLeft size={15} aria-hidden="true" />} onClick={() => onSelect(null)}>
+          All sources
+        </Button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={!prev}
+            onClick={() => prev && onSelect(prev.source_id)}
+            aria-label="Previous source"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
+            style={{ borderColor: "var(--border)", color: "var(--text)" }}
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <span className="text-xs tabular-nums px-1" style={{ color: "var(--text-muted)" }}>
+            {idx + 1} / {report.sources.length}
+          </span>
+          <button
+            type="button"
+            disabled={!next}
+            onClick={() => next && onSelect(next.source_id)}
+            aria-label="Next source"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
+            style={{ borderColor: "var(--border)", color: "var(--text)" }}
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
       </div>
 
-      <div key={`${source.source_id}-${highlightClaimId || "none"}`} className="anim-panel space-y-4">
-        <div className="rounded-xl border p-4 space-y-1.5 surface-morph" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-          {validHref ? (
-            <a
-              href={validHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-sm font-semibold underline underline-offset-4 break-words"
-              style={{ color: "var(--accent)" }}
-            >
-              {source.title}
-            </a>
-          ) : (
-            <div className="text-sm font-semibold">{source.title}</div>
-          )}
-          <div className="flex flex-wrap gap-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
-            <span>{source.domain}</span>
-            <span>· {TIER_LABELS[source.authority_tier] || "Web article"}</span>
-            {source.from_cache && <span>· Saved copy</span>}
-          </div>
+      <div className="rounded-xl border p-4 space-y-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+        <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+          Source {sourceNumber(source.source_id)}
+        </p>
+        <h2 className="text-base font-semibold leading-snug">{source.title}</h2>
+        <div className="flex flex-wrap gap-1.5">
+          <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
+          {source.published_date && <Badge tone="neutral">{formatDateShort(source.published_date)}</Badge>}
+          {source.from_cache && <Badge tone="neutral">Saved copy</Badge>}
         </div>
+        <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+          {source.domain} · {source.word_count.toLocaleString()} words · via {source.provider}
+        </p>
+        {href && (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="no-print-url inline-flex items-center gap-1.5 text-sm font-semibold underline underline-offset-4"
+            style={{ color: "var(--accent)" }}
+          >
+            Open original page <ExternalLink size={14} aria-hidden="true" />
+          </a>
+        )}
+      </div>
 
-        {claims.length > 0 && (
-          <div className="space-y-2">
-            <h3 className="text-sm font-semibold">Key points from this source</h3>
+      {claims.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="text-sm font-semibold">Key points from this source</h3>
+          <ul className="space-y-2">
             {claims.map((claim) => {
-              const isHighlighted = claim.claim_id === highlightClaimId;
+              const active = claim.claim_id === selectedClaimId;
               return (
-                <div
-                  key={claim.claim_id}
-                  className="rounded-lg border p-3 text-sm space-y-1.5 surface-morph"
-                  style={
-                    isHighlighted
-                      ? { background: "var(--accent-soft)", borderColor: "var(--accent)" }
-                      : { background: "var(--bg)", borderColor: "var(--border)" }
-                  }
-                >
-                  <div>
-                    <span
-                      className="inline-flex text-xs font-semibold px-2 py-0.5 rounded border"
-                      style={
-                        claim.quote_verified
-                          ? { background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }
-                          : { background: "var(--warn-bg)", color: "var(--warn-text)", borderColor: "var(--warn-border)" }
-                      }
-                    >
-                      {claim.quote_verified ? "Quote confirmed" : "Needs check"}
+                <li key={claim.claim_id}>
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onSelect(source.source_id, active ? null : claim.claim_id)}
+                    className="w-full text-left rounded-lg border p-3 text-sm space-y-1.5 btn-press"
+                    style={
+                      active
+                        ? { background: "var(--accent-soft)", borderColor: "var(--accent)" }
+                        : { background: "var(--bg)", borderColor: "var(--border)" }
+                    }
+                  >
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      {claim.quote_verified ? (
+                        <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                          Quote confirmed
+                        </Badge>
+                      ) : (
+                        <Badge tone="caution" icon={<TriangleAlert size={12} aria-hidden="true" />}>
+                          Needs checking
+                        </Badge>
+                      )}
+                      {located.has(claim.claim_id) && (
+                        <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
+                          Highlighted below
+                        </span>
+                      )}
                     </span>
-                  </div>
-                  <p className="leading-relaxed">{claim.statement}</p>
-                  {claim.verbatim_quote && (
-                    <blockquote
-                      className="text-xs rounded-md border px-2.5 py-1.5"
-                      style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text-muted)" }}
-                    >
-                      "{claim.verbatim_quote}"
-                    </blockquote>
-                  )}
-                </div>
+                    <span className="block leading-relaxed" style={{ color: "var(--text)" }}>
+                      {claim.statement}
+                    </span>
+                    {!claim.quote_verified && claim.verification_note && (
+                      <span className="block text-xs" style={{ color: "var(--caution-text)" }}>
+                        {claim.verification_note}
+                      </span>
+                    )}
+                  </button>
+                </li>
               );
             })}
-          </div>
-        )}
+          </ul>
+        </div>
+      )}
 
-        <div className="space-y-1.5">
-          <h3 className="text-sm font-semibold">Original text</h3>
-          <div
-            ref={excerptRef}
-            className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words max-h-72 overflow-y-auto"
-            style={{ background: "var(--bg)", borderColor: "var(--border)" }}
-          >
-            {renderHighlightedText(source.full_text || source.excerpt || "No text saved.", prioritizedQuotes)}
-          </div>
+      <div className="space-y-1.5">
+        <h3 className="text-sm font-semibold">Text retrieved from the page</h3>
+        <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
+          Highlighted passages are the exact quotes used. Select one to focus its point above.
+        </p>
+        <div
+          ref={textRef}
+          className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
+          style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+        >
+          {fullText ? (
+            <HighlightedText
+              text={fullText}
+              claims={claims}
+              activeClaimId={selectedClaimId}
+              onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+            />
+          ) : (
+            <span style={{ color: "var(--text-muted)" }}>No text was saved for this source.</span>
+          )}
         </div>
       </div>
     </div>
   );
+}
+
+export function SourceDrawer({ report, selectedSourceId, selectedClaimId, onSelect }: SourceDrawerProps) {
+  if (!report) {
+    return (
+      <p className="rounded-xl border p-6 text-center text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
+        Sources appear here as soon as they are read.
+      </p>
+    );
+  }
+  if (report.sources.length === 0) {
+    return (
+      <p className="rounded-xl border p-6 text-center text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
+        No sources were saved for this report.
+      </p>
+    );
+  }
+
+  // Never fall back to another source: an unknown id must not show the wrong evidence.
+  const source = selectedSourceId ? report.sources.find((s) => s.source_id === selectedSourceId) : null;
+  if (selectedSourceId && !source) {
+    return (
+      <div className="space-y-3">
+        <p className="rounded-xl border p-4 text-sm" style={{ background: "var(--caution-bg)", borderColor: "var(--caution-border)", color: "var(--caution-text)" }}>
+          Source {sourceNumber(selectedSourceId)} isn't part of this report.
+        </p>
+        <SourceList report={report} onSelect={(sid) => onSelect(sid)} />
+      </div>
+    );
+  }
+  if (!source) return <SourceList report={report} onSelect={(sid) => onSelect(sid)} />;
+  return <SourceReader report={report} source={source} selectedClaimId={selectedClaimId} onSelect={onSelect} />;
 }
