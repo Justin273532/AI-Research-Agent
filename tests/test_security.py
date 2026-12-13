@@ -147,9 +147,12 @@ def test_sqlite_queries_resist_sql_injection(tmp_path: Path) -> None:
 
 
 def test_builtin_html_contains_zero_inline_event_attributes() -> None:
-    html = (Path(__file__).resolve().parents[1] / "src/evidentia/api/static/index.html").read_text(encoding="utf-8")
+    static_dir = Path(__file__).resolve().parents[1] / "src/evidentia/api/static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
     assert re.search(r'\bon(?:click|error|load|mouseover|focus)\s*=\s*["\']', html, flags=re.IGNORECASE) is None
-    assert "noopener noreferrer" in html
+    # External links opened from the compiled workbench must not leak the opener or referrer
+    bundles = "".join(p.read_text(encoding="utf-8") for p in (static_dir / "assets").glob("*.js"))
+    assert "noopener noreferrer" in bundles
 
 
 def test_fastapi_rate_limiting_blocks_write_flood(tmp_path: Path, monkeypatch) -> None:
