@@ -37,6 +37,8 @@ export interface AtomicClaim {
   topic_cluster: string;
   authority_tier: AuthorityTier;
   confidence: number;
+  /** Why a claim could not be verified (empty or missing when verified). */
+  verification_note?: string;
 }
 
 export interface EvidenceEdge {
@@ -183,8 +185,21 @@ export interface EvalSuiteReport {
   results: CaseEvalResult[];
 }
 
+export type RunStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface RunStatusInfo {
+  run_id: string;
+  topic?: string;
+  status: RunStatus;
+  error: string | null;
+  event_count: number;
+}
+
 export interface HealthStatus {
   status: string;
+  today?: string;
+  pdf_support?: boolean;
+  running_research?: RunStatusInfo[];
   configured_llm_providers: string[];
   tavily_enabled: boolean;
   keyless_connectors: string[];

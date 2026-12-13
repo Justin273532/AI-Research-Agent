@@ -2,18 +2,20 @@
 <html lang="en" data-theme="light" data-accent="blue">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="application-name" content="EVIDENTIA" />
+    <meta name="description" content="Evidentia researches a question across many sources, confirms every quote against the original page, and shows where sources disagree." />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231D4ED8'/%3E%3Cpath d='M10 16.5l4 4 8-9' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
     <title>Evidentia | Source-Checked Research</title>
     <script>
       (function () {
         try {
-          var savedTheme = localStorage.getItem("evidentia_theme");
-          var theme = savedTheme === "dark" || savedTheme === "light"
-            ? savedTheme
-            : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+          var pref = localStorage.getItem("evidentia_theme");
+          var systemDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var theme = pref === "dark" || pref === "light" ? pref : systemDark ? "dark" : "light";
           var savedAccent = localStorage.getItem("evidentia_accent");
-          var accent = ["blue", "green", "amber", "plum"].indexOf(savedAccent) !== -1 ? savedAccent : "blue";
+          var accent = ["blue", "ocean", "plum", "ink"].indexOf(savedAccent) !== -1 ? savedAccent : "blue";
           document.documentElement.setAttribute("data-theme", theme);
           document.documentElement.setAttribute("data-accent", accent);
         } catch (e) {}
@@ -21,6 +23,7 @@
     </script>
   </head>
   <body>
+    <noscript>Evidentia needs JavaScript enabled to show research reports.</noscript>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

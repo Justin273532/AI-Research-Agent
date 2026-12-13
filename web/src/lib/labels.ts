@@ -1,11 +1,12 @@
+export type ThemePreference = "light" | "dark" | "system";
 export type ThemeMode = "light" | "dark";
-export type AccentColor = "blue" | "green" | "amber" | "plum";
+export type AccentColor = "blue" | "ocean" | "plum" | "ink";
 
 export const ACCENT_OPTIONS: Array<{ id: AccentColor; label: string; swatch: string }> = [
   { id: "blue", label: "Blue", swatch: "#1D4ED8" },
-  { id: "green", label: "Green", swatch: "#15803D" },
-  { id: "amber", label: "Amber", swatch: "#B45309" },
+  { id: "ocean", label: "Ocean", swatch: "#0E7490" },
   { id: "plum", label: "Plum", swatch: "#6D28D9" },
+  { id: "ink", label: "Ink", swatch: "#27272A" },
 ];
 
 export const TIER_LABELS: Record<string, string> = {
@@ -13,44 +14,93 @@ export const TIER_LABELS: Record<string, string> = {
   official_primary: "Official source",
   established_media: "Major outlet",
   general_web: "Web article",
-  community_opinion: "Community",
+  community_opinion: "Community discussion",
 };
 
+export const TIER_ORDER = [
+  "primary_academic",
+  "official_primary",
+  "established_media",
+  "general_web",
+  "community_opinion",
+] as const;
+
 export const CONFLICT_LABELS: Record<string, string> = {
-  temporal_shift: "Newer update",
+  temporal_shift: "Newer data",
   methodology_diff: "Different methods",
   source_quality_gap: "Source reliability",
-  unresolved_debate: "Still debated",
+  unresolved_debate: "Genuine debate",
+};
+
+export const CONFLICT_HELP: Record<string, string> = {
+  temporal_shift: "A newer source updates or replaces an older figure.",
+  methodology_diff: "Sources measure different things or use different methods.",
+  source_quality_gap: "A weaker source disagrees with a stronger, more primary one.",
+  unresolved_debate: "Credible sources genuinely disagree.",
 };
 
 export const STAGE_LABELS: Record<string, string> = {
-  starting: "Starting research",
-  planner: "Planning questions",
+  starting: "Starting",
+  planner: "Planning the research",
   search: "Searching sources",
   extract: "Reading pages",
   claims: "Checking quotes",
-  skeptic: "Checking opposing views",
+  skeptic: "Looking for opposing evidence",
   graph: "Comparing sources",
-  synthesize: "Writing report",
+  synthesize: "Writing the report",
   complete: "Finished",
 };
+
+/** Pipeline stages in execution order (used for the live progress stepper). */
+export const STAGE_ORDER = ["planner", "search", "extract", "claims", "skeptic", "graph", "synthesize"] as const;
+
+export const DEPTH_OPTIONS: Array<{ id: "quick" | "standard" | "deep"; label: string; hint: string }> = [
+  { id: "quick", label: "Brief", hint: "~5 sources · about 1 min" },
+  { id: "standard", label: "Balanced", hint: "~10 sources · 2–3 min" },
+  { id: "deep", label: "Thorough", hint: "~14 sources · 3–5 min" },
+];
+
+export function depthLabel(depth: string): string {
+  return DEPTH_OPTIONS.find((d) => d.id === depth)?.label || depth;
+}
 
 export function sourceNumber(sid: string): string {
   const m = String(sid || "").match(/^S(\d+)$/);
   return m ? m[1] : String(sid || "");
 }
 
-export function agreementLabel(pct: number): string {
-  if (pct >= 80) return "Strong agreement";
-  if (pct >= 60) return "Mixed views";
-  return "Disputed";
-}
-
-export function formatDateShort(iso: string): string {
+export function formatDateShort(iso: string | null | undefined): string {
   if (!iso) return "";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+  // Date-only strings (YYYY-MM-DD / YYYY-MM) should not shift with the local timezone
+  if (/^\d{4}-\d{2}(-\d{2})?$/.test(iso)) {
+    const [y, m, day] = iso.split("-").map(Number);
+    const local = new Date(y, (m || 1) - 1, day || 1);
+    return local.toLocaleDateString(undefined, day ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", year: "numeric" });
+  }
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+export function formatRelative(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diff = Date.now() - d.getTime();
+  const minutes = Math.round(diff / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  if (days < 7) return `${days} d ago`;
+  return formatDateShort(iso);
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m > 0 ? `${m}m ${s.toString().padStart(2, "0")}s` : `${s}s`;
 }
 
 export function safeHttpUrl(url: string): string | null {
@@ -60,4 +110,8 @@ export function safeHttpUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function pluralize(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
 }
