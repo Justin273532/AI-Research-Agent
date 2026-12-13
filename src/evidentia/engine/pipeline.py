@@ -1,0 +1,517 @@
+"""Main Async Research State Machine orchestrating all EVIDENTIA stages.
+
+Stages:
+1. Research Planner (topic -> orthogonal sub-queries & connectors)
+2. Multi-Source Cached Search & Parallel Content Hydration
+3. Atomic Claim Extraction + Deterministic Verbatim Quote Verification
+4. Adversarial Red-Team Skeptic (counter-queries + contrary evidence extraction)
+5. Signed Evidence Graph Construction & Contradiction Detection
+6. Primary-Source Tie-Breaker Search (if unresolved high-stakes conflicts exist)
+7. Grounded Report Compilation + Trace Persistence in SQLite
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import time
+import uuid
+
+from evidentia.config import Settings
+from evidentia.engine.claim_extractor import extract_claims_batch
+from evidentia.engine.evidence_graph import build_evidence_graph
+from evidentia.engine.planner import create_research_plan
+from evidentia.engine.skeptic import generate_skeptic_queries
+from evidentia.engine.synthesizer import render_report_markdown, synthesize_report_sections
+from evidentia.llm.router import LLMRouter
+from evidentia.models.events import ProgressCallback, ProgressEvent
+from evidentia.models.schemas import (
+    ConflictType,
+    EvidenceGraph,
+    ResearchReport,
+    ResearchStep,
+    RunMetrics,
+    SearchResult,
+    SourceDocument,
+)
+from evidentia.retrieval.manager import RetrievalManager
+from evidentia.storage.cache import ResearchCache, canonicalize_url
+from evidentia.storage.database import Database
+from evidentia.storage.trace_store import TraceStore
+
+DEPTH_MAX_SOURCES = {
+    "quick": 5,
+    "standard": 10,
+    "deep": 14,
+}
+
+
+class ResearchPipeline:
+    """End-to-end Evidence-Graph research engine shared by both CLI and FastAPI GUI."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        router: LLMRouter,
+        retrieval: RetrievalManager,
+        trace_store: TraceStore,
+    ) -> None:
+        self.settings = settings
+        self.router = router
+        self.retrieval = retrieval
+        self.trace_store = trace_store
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "ResearchPipeline":
+        db = Database(settings.db_path)
+        cache = ResearchCache(db, ttl_hours=settings.evidentia_cache_ttl_hours)
+        trace_store = TraceStore(db)
+        router = LLMRouter.from_settings(settings)
+        retrieval = RetrievalManager.from_settings(settings, cache)
+        return cls(
+            settings=settings,
+            router=router,
+            retrieval=retrieval,
+            trace_store=trace_store,
+        )
+
+    async def _emit(self, callback: ProgressCallback | None, event: ProgressEvent) -> None:
+        if callback is None:
+            return
+        res = callback(event)
+        if inspect.isawaitable(res):
+            await res
+
+    async def run(
+        self,
+        topic: str,
+        *,
+        depth: str = "standard",
+        use_cache: bool = True,
+        enable_skeptic: bool | None = None,
+        on_progress: ProgressCallback | None = None,
+        run_id: str | None = None,
+    ) -> ResearchReport:
+        """Execute a complete auditable research run and persist it to SQLite."""
+        run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
+        t0 = time.perf_counter()
+        self.router.reset_stats()
+
+        steps: list[ResearchStep] = []
+        skeptic_enabled = (
+            self.settings.evidentia_enable_skeptic if enable_skeptic is None else enable_skeptic
+        )
+        max_sources = min(self.settings.evidentia_max_sources, DEPTH_MAX_SOURCES.get(depth, 10))
+        search_queries_total = 0
+        search_cache_hits = 0
+        page_cache_hits = 0
+
+        async def record_step(
+            stage: str,
+            action: str,
+            input_summary: str,
+            output_summary: str,
+            *,
+            provider: str = "",
+            cache_hit: bool = False,
+            duration_ms: int = 0,
+            metadata: dict | None = None,
+        ) -> ResearchStep:
+            step = ResearchStep(
+                step_index=len(steps) + 1,
+                stage=stage,
+                action=action,
+                input_summary=input_summary,
+                output_summary=output_summary,
+                provider=provider,
+                cache_hit=cache_hit,
+                duration_ms=duration_ms,
+                metadata=metadata or {},
+            )
+            steps.append(step)
+            await self._emit(
+                on_progress,
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="step_logged",
+                    stage=stage,
+                    message=f"{action}: {output_summary}",
+                    step=step,
+                ),
+            )
+            return step
+
+        # ======================================================================
+        # STAGE 1: Research Planning
+        # ======================================================================
+        await self._emit(
+            on_progress,
+            ProgressEvent(run_id=run_id, event_type="stage_start", stage="planner", message="Decomposing topic into research angles..."),
+        )
+        s_start = time.perf_counter()
+        plan, plan_resp = await create_research_plan(self.router, topic, depth=depth)
+        await record_step(
+            stage="planner",
+            action="Decompose research plan",
+            input_summary=topic,
+            output_summary=f"{len(plan.queries)} queries across {len(plan.target_clusters)} themes",
+            provider=f"{plan_resp.provider}:{plan_resp.model}",
+            duration_ms=int((time.perf_counter() - s_start) * 1000),
+            metadata={"queries": [q.model_dump() for q in plan.queries], "clusters": plan.target_clusters},
+        )
+
+        # ======================================================================
+        # STAGE 2: Parallel Multi-Source Cached Search + Hydration
+        # ======================================================================
+        await self._emit(
+            on_progress,
+            ProgressEvent(run_id=run_id, event_type="stage_start", stage="search", message="Searching multi-source connectors (with SQLite cache)..."),
+        )
+        search_tasks = []
+        primary_web = self.retrieval.primary_web_provider()
+        for pq in plan.queries:
+            for conn in pq.connectors:
+                provider = primary_web if conn == "web" else conn
+                search_tasks.append(
+                    self.retrieval.search_one(provider, pq.query, max_results=3, use_cache=use_cache)
+                )
+
+        all_hits: list[SearchResult] = []
+        for task in asyncio.as_completed(search_tasks):
+            ex = await task
+            search_queries_total += 1
+            if ex.cache_hit:
+                search_cache_hits += 1
+            all_hits.extend(ex.results)
+            await record_step(
+                stage="search",
+                action=f"Search [{ex.provider}]",
+                input_summary=ex.query,
+                output_summary=f"{len(ex.results)} hits" + (f" (err: {ex.error})" if ex.error else ""),
+                provider=ex.provider,
+                cache_hit=ex.cache_hit,
+                duration_ms=ex.duration_ms,
+            )
+
+        # Hydrate & clean top unique sources
+        h_start = time.perf_counter()
+        initial_cap = max(3, max_sources - (3 if skeptic_enabled else 0))
+        sources, p_hits = await self.retrieval.hydrate_sources(
+            all_hits, max_sources=initial_cap, use_cache=use_cache
+        )
+        page_cache_hits += p_hits
+        await record_step(
+            stage="extract",
+            action="Fetch & clean unique sources",
+            input_summary=f"{len(all_hits)} raw search hits",
+            output_summary=f"{len(sources)} clean sources ({p_hits} from page cache)",
+            cache_hit=p_hits > 0,
+            duration_ms=int((time.perf_counter() - h_start) * 1000),
+        )
+
+        # ======================================================================
+        # STAGE 3: Atomic Claim Extraction + Verbatim Quote Verification
+        # ======================================================================
+        await self._emit(
+            on_progress,
+            ProgressEvent(run_id=run_id, event_type="stage_start", stage="claims", message="Extracting atomic claims & verifying exact source quotes..."),
+        )
+        c_start = time.perf_counter()
+        claim_batch = await extract_claims_batch(
+            self.router,
+            topic,
+            sources,
+            plan.target_clusters,
+            concurrency=2,
+            max_claims_per_source=4,
+        )
+        claims = claim_batch.claims
+        verified_initial = sum(1 for c in claims if c.quote_verified)
+        err_note = f" ({len(claim_batch.errors)} sources failed)" if claim_batch.errors else ""
+        await record_step(
+            stage="claims",
+            action="Decompose atomic claims",
+            input_summary=f"{len(sources)} source documents",
+            output_summary=f"{len(claims)} claims extracted ({verified_initial} verbatim quotes verified){err_note}",
+            provider=", ".join(claim_batch.providers_used),
+            duration_ms=int((time.perf_counter() - c_start) * 1000),
+            metadata={"errors": [{"source_id": sid, "error": msg} for sid, msg in claim_batch.errors]},
+        )
+
+        # ======================================================================
+        # STAGE 4: Adversarial Red-Team Skeptic Loop
+        # ======================================================================
+        if skeptic_enabled and claims:
+            await self._emit(
+                on_progress,
+                ProgressEvent(run_id=run_id, event_type="stage_start", stage="skeptic", message="Red-Team Skeptic hunting for counter-evidence & disagreements..."),
+            )
+            sk_start = time.perf_counter()
+            skeptic_plan, sk_resp = await generate_skeptic_queries(
+                self.router, topic, claims, max_queries=2
+            )
+            await record_step(
+                stage="skeptic",
+                action="Generate adversarial counter-queries",
+                input_summary=f"Challenging {len(claims)} initial claims",
+                output_summary=f"{len(skeptic_plan.counter_queries)} counter-queries: {skeptic_plan.vulnerabilities_noticed[:120]}",
+                provider=f"{sk_resp.provider}:{sk_resp.model}" if sk_resp else "",
+                duration_ms=int((time.perf_counter() - sk_start) * 1000),
+            )
+
+            if skeptic_plan.counter_queries:
+                sk_tasks = []
+                for sq in skeptic_plan.counter_queries:
+                    for conn in sq.connectors:
+                        provider = primary_web if conn == "web" else conn
+                        sk_tasks.append(
+                            self.retrieval.search_one(provider, sq.query, max_results=2, use_cache=use_cache)
+                        )
+                sk_execs = await asyncio.gather(*sk_tasks)
+                sk_hits: list[SearchResult] = []
+                for ex in sk_execs:
+                    search_queries_total += 1
+                    if ex.cache_hit:
+                        search_cache_hits += 1
+                    sk_hits.extend(ex.results)
+                    await record_step(
+                        stage="skeptic",
+                        action=f"Counter-search [{ex.provider}]",
+                        input_summary=ex.query,
+                        output_summary=f"{len(ex.results)} counter-hits" + (f" (err: {ex.error})" if ex.error else ""),
+                        provider=ex.provider,
+                        cache_hit=ex.cache_hit,
+                        duration_ms=ex.duration_ms,
+                    )
+
+                existing_urls = {canonicalize_url(s.url) for s in sources}
+                remaining_slots = max(2, max_sources - len(sources))
+                new_sources, sk_p_hits = await self.retrieval.hydrate_sources(
+                    sk_hits,
+                    max_sources=remaining_slots,
+                    use_cache=use_cache,
+                    existing_urls=existing_urls,
+                    start_index=len(sources) + 1,
+                )
+                page_cache_hits += sk_p_hits
+                if new_sources:
+                    sources.extend(new_sources)
+                    sk_c_start = time.perf_counter()
+                    sk_batch = await extract_claims_batch(
+                        self.router,
+                        topic,
+                        new_sources,
+                        plan.target_clusters,
+                        concurrency=2,
+                        max_claims_per_source=3,
+                    )
+                    new_claims = sk_batch.claims
+                    # Re-index newly added claims cleanly
+                    start_cid = len(claims) + 1
+                    for offset, nc in enumerate(new_claims):
+                        nc.claim_id = f"C{start_cid + offset}"
+                    claims.extend(new_claims)
+                    sk_err_note = f" ({len(sk_batch.errors)} failed)" if sk_batch.errors else ""
+                    await record_step(
+                        stage="skeptic",
+                        action="Extract counter-evidence claims",
+                        input_summary=f"{len(new_sources)} new skeptical sources",
+                        output_summary=f"+{len(new_claims)} counter-claims added to evidence pool{sk_err_note}",
+                        provider=", ".join(sk_batch.providers_used),
+                        duration_ms=int((time.perf_counter() - sk_c_start) * 1000),
+                        metadata={"errors": [{"source_id": sid, "error": msg} for sid, msg in sk_batch.errors]},
+                    )
+
+        # ======================================================================
+        # STAGE 5: Signed Evidence Graph & Contradiction Arbitration
+        # ======================================================================
+        await self._emit(
+            on_progress,
+            ProgressEvent(run_id=run_id, event_type="stage_start", stage="graph", message="Building Signed Evidence Graph & detecting contradictions..."),
+        )
+        g_start = time.perf_counter()
+        graph: EvidenceGraph
+        graph, g_resp = await build_evidence_graph(self.router, topic, claims, sources)
+        await record_step(
+            stage="graph",
+            action="Build Evidence Graph & detect conflicts",
+            input_summary=f"{len(claims)} claims across {len(sources)} sources",
+            output_summary=f"{len(graph.edges)} edges, {len(graph.conflicts)} source disagreements detected",
+            provider=f"{g_resp.provider}:{g_resp.model}" if g_resp else "",
+            duration_ms=int((time.perf_counter() - g_start) * 1000),
+        )
+
+        for conflict in graph.conflicts:
+            await self._emit(
+                on_progress,
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="conflict_found",
+                    stage="graph",
+                    message=f"Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
+                    payload=conflict.model_dump(),
+                ),
+            )
+
+        # ======================================================================
+        # STAGE 6: Targeted Tie-Breaker Search for Unresolved Conflicts
+        # ======================================================================
+        unresolved_with_query = [c for c in graph.conflicts if not c.resolved and c.tie_breaker_query]
+        max_tie_breakers = 1 if depth == "quick" else 2
+        if unresolved_with_query:
+            tb_hits: list[SearchResult] = []
+            for target_conflict in unresolved_with_query[:max_tie_breakers]:
+                tb_query = target_conflict.tie_breaker_query or target_conflict.topic
+                tb_providers = [primary_web]
+                if (
+                    target_conflict.conflict_type in {ConflictType.METHODOLOGY_DIFF, ConflictType.SOURCE_QUALITY_GAP}
+                    and "arxiv" in self.retrieval.connectors
+                ):
+                    tb_providers.append("arxiv")
+                elif "wikipedia" in self.retrieval.connectors:
+                    tb_providers.append("wikipedia")
+
+                tb_execs = await asyncio.gather(
+                    *[
+                        self.retrieval.search_one(prov, tb_query, max_results=2, use_cache=use_cache)
+                        for prov in tb_providers
+                    ]
+                )
+                for tb_ex in tb_execs:
+                    search_queries_total += 1
+                    if tb_ex.cache_hit:
+                        search_cache_hits += 1
+                    tb_hits.extend(tb_ex.results)
+                    await record_step(
+                        stage="graph",
+                        action=f"Tie-breaker search [{tb_ex.provider}]",
+                        input_summary=tb_query,
+                        output_summary=(
+                            f"{len(tb_ex.results)} tie-breaker hits for {target_conflict.conflict_id}"
+                            + (f" (err: {tb_ex.error})" if tb_ex.error else "")
+                        ),
+                        provider=tb_ex.provider,
+                        cache_hit=tb_ex.cache_hit,
+                        duration_ms=tb_ex.duration_ms,
+                    )
+
+            existing_urls = {canonicalize_url(s.url) for s in sources}
+            tb_sources, tb_p_hits = await self.retrieval.hydrate_sources(
+                tb_hits,
+                max_sources=3,
+                use_cache=use_cache,
+                existing_urls=existing_urls,
+                start_index=len(sources) + 1,
+            )
+            page_cache_hits += tb_p_hits
+            if tb_sources:
+                sources.extend(tb_sources)
+                tb_c_start = time.perf_counter()
+                tb_batch = await extract_claims_batch(
+                    self.router, topic, tb_sources, plan.target_clusters, concurrency=2, max_claims_per_source=2
+                )
+                tb_claims = tb_batch.claims
+                start_cid = len(claims) + 1
+                for offset, tc in enumerate(tb_claims):
+                    tc.claim_id = f"C{start_cid + offset}"
+                claims.extend(tb_claims)
+                tb_err_note = f" ({len(tb_batch.errors)} failed)" if tb_batch.errors else ""
+                await record_step(
+                    stage="graph",
+                    action="Extract tie-breaker claims",
+                    input_summary=f"{len(tb_sources)} tie-breaker sources",
+                    output_summary=f"+{len(tb_claims)} tie-breaker claims added{tb_err_note}",
+                    provider=", ".join(tb_batch.providers_used),
+                    duration_ms=int((time.perf_counter() - tb_c_start) * 1000),
+                    metadata={"errors": [{"source_id": sid, "error": msg} for sid, msg in tb_batch.errors]},
+                )
+
+                # Re-run graph arbitration explicitly passing prior conflicts for resolution
+                g2_start = time.perf_counter()
+                prior_conflicts = list(graph.conflicts)
+                graph, g2_resp = await build_evidence_graph(
+                    self.router, topic, claims, sources, prior_conflicts=prior_conflicts
+                )
+                resolved_now = sum(1 for c in graph.conflicts if c.resolved)
+                await record_step(
+                    stage="graph",
+                    action="Re-arbitrate Evidence Graph with tie-breakers",
+                    input_summary=f"{len(claims)} claims, {len(prior_conflicts)} prior conflicts",
+                    output_summary=f"{len(graph.edges)} edges, {len(graph.conflicts)} conflicts ({resolved_now} resolved)",
+                    provider=f"{g2_resp.provider}:{g2_resp.model}" if g2_resp else "",
+                    duration_ms=int((time.perf_counter() - g2_start) * 1000),
+                )
+                for conflict in graph.conflicts:
+                    await self._emit(
+                        on_progress,
+                        ProgressEvent(
+                            run_id=run_id,
+                            event_type="conflict_found",
+                            stage="graph",
+                            message=f"Updated Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
+                            payload=conflict.model_dump(),
+                        ),
+                    )
+
+        # ======================================================================
+        # STAGE 7: Grounded Report Synthesis & SQLite Persistence
+        # ======================================================================
+        await self._emit(
+            on_progress,
+            ProgressEvent(run_id=run_id, event_type="stage_start", stage="synthesize", message="Compiling grounded report with section-level sources..."),
+        )
+        w_start = time.perf_counter()
+        summary, sections, overall_consensus, w_resp = await synthesize_report_sections(
+            self.router, topic, sources, graph
+        )
+        await record_step(
+            stage="synthesize",
+            action="Compile grounded report",
+            input_summary=f"{len(graph.claims)} claims, {len(graph.conflicts)} conflicts",
+            output_summary=f"{len(sections)} sections compiled (consensus={int(overall_consensus * 100)}%)",
+            provider=f"{w_resp.provider}:{w_resp.model}",
+            duration_ms=int((time.perf_counter() - w_start) * 1000),
+        )
+
+        metrics = RunMetrics(
+            total_duration_ms=int((time.perf_counter() - t0) * 1000),
+            llm_calls=self.router.call_count,
+            total_input_tokens=self.router.total_input_tokens,
+            total_output_tokens=self.router.total_output_tokens,
+            search_queries_total=search_queries_total,
+            search_cache_hits=search_cache_hits,
+            page_cache_hits=page_cache_hits,
+            sources_collected=len(sources),
+            claims_extracted=len(graph.claims),
+            claims_quote_verified=sum(1 for c in graph.claims if c.quote_verified),
+            conflicts_detected=len(graph.conflicts),
+            providers_used=sorted(self.router.providers_used),
+        )
+
+        report = ResearchReport(
+            run_id=run_id,
+            topic=topic,
+            depth=depth,
+            executive_summary=summary,
+            overall_consensus=overall_consensus,
+            sections=sections,
+            sources=sources,
+            evidence_graph=graph,
+            steps=steps,
+            metrics=metrics,
+        )
+        report.markdown = render_report_markdown(report)
+        await asyncio.to_thread(self.trace_store.save_report, report)
+
+        await self._emit(
+            on_progress,
+            ProgressEvent(
+                run_id=run_id,
+                event_type="run_complete",
+                stage="complete",
+                message=f"Research complete ({report.run_id})",
+                payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
+            ),
+        )
+        return report
