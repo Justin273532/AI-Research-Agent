@@ -1,0 +1,183 @@
+"""Multi-source RetrievalManager unifying search connectors, SQLite caching, and page extraction."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+from evidentia.config import Settings
+from evidentia.models.schemas import SearchResult, SourceDocument
+from evidentia.retrieval.base import (
+    BaseSearchConnector,
+    classify_authority_tier,
+    extract_domain,
+    is_safe_http_url,
+)
+from evidentia.retrieval.extractor import fetch_and_extract_url
+from evidentia.retrieval.specialist import ArxivConnector, HackerNewsConnector, WikipediaConnector
+from evidentia.retrieval.web_search import DuckDuckGoConnector, TavilyConnector
+from evidentia.security import redact_secrets
+from evidentia.storage.cache import ResearchCache, canonicalize_url
+
+
+class SearchExecutionResult:
+    """Result bundle from executing one cached-or-live search query."""
+
+    def __init__(
+        self,
+        provider: str,
+        query: str,
+        results: list[SearchResult],
+        cache_hit: bool,
+        duration_ms: int,
+        error: str | None = None,
+    ) -> None:
+        self.provider = provider
+        self.query = query
+        self.results = results
+        self.cache_hit = cache_hit
+        self.duration_ms = duration_ms
+        self.error = error
+
+
+class RetrievalManager:
+    """Coordinates parallel cached searches across Web, Wikipedia, arXiv, and Hacker News."""
+
+    def __init__(
+        self,
+        cache: ResearchCache,
+        connectors: dict[str, BaseSearchConnector],
+        http_timeout: float = 12.0,
+    ) -> None:
+        self.cache = cache
+        self.connectors = connectors
+        self.http_timeout = http_timeout
+
+    @classmethod
+    def from_settings(cls, settings: Settings, cache: ResearchCache) -> "RetrievalManager":
+        connectors: dict[str, BaseSearchConnector] = {
+            "duckduckgo": DuckDuckGoConnector(timeout=settings.evidentia_http_timeout),
+            "wikipedia": WikipediaConnector(timeout=settings.evidentia_http_timeout),
+            "arxiv": ArxivConnector(timeout=settings.evidentia_http_timeout),
+            "hackernews": HackerNewsConnector(timeout=settings.evidentia_http_timeout),
+        }
+        if settings.tavily_api_key.strip():
+            connectors["tavily"] = TavilyConnector(
+                settings.tavily_api_key, timeout=settings.evidentia_http_timeout
+            )
+        return cls(cache=cache, connectors=connectors, http_timeout=settings.evidentia_http_timeout)
+
+    def primary_web_provider(self) -> str:
+        return "tavily" if "tavily" in self.connectors else "duckduckgo"
+
+    async def search_one(
+        self,
+        provider: str,
+        query: str,
+        *,
+        max_results: int = 4,
+        use_cache: bool = True,
+    ) -> SearchExecutionResult:
+        start = time.perf_counter()
+        connector = self.connectors.get(provider)
+        if connector is None:
+            return SearchExecutionResult(provider, query, [], False, 0, error=f"Unknown provider: {provider}")
+
+        if use_cache:
+            cached = await asyncio.to_thread(self.cache.get_search, provider, query, max_results)
+            if cached is not None:
+                elapsed = int((time.perf_counter() - start) * 1000)
+                return SearchExecutionResult(provider, query, cached, True, elapsed)
+
+        try:
+            results = await connector.search(query, max_results=max_results)
+            if use_cache and results:
+                await asyncio.to_thread(self.cache.set_search, provider, query, max_results, results)
+            elapsed = int((time.perf_counter() - start) * 1000)
+            return SearchExecutionResult(provider, query, results, False, elapsed)
+        except Exception as exc:
+            elapsed = int((time.perf_counter() - start) * 1000)
+            # Automatic web fallback: if Tavily fails, gracefully try DuckDuckGo!
+            if provider == "tavily" and "duckduckgo" in self.connectors:
+                fallback = await self.search_one(
+                    "duckduckgo", query, max_results=max_results, use_cache=use_cache
+                )
+                return fallback
+            return SearchExecutionResult(provider, query, [], False, elapsed, error=redact_secrets(str(exc)))
+
+    async def hydrate_sources(
+        self,
+        search_results: list[SearchResult],
+        *,
+        max_sources: int = 10,
+        use_cache: bool = True,
+        existing_urls: set[str] | None = None,
+        start_index: int = 1,
+    ) -> tuple[list[SourceDocument], int]:
+        """Deduplicate URLs, fetch/clean full article text in parallel, and cache pages."""
+        seen = set(existing_urls or set())
+        unique_hits: list[SearchResult] = []
+        for hit in search_results:
+            if not is_safe_http_url(hit.url):
+                continue
+            canon = canonicalize_url(hit.url)
+            if canon in seen:
+                continue
+            seen.add(canon)
+            unique_hits.append(hit)
+            if len(unique_hits) >= max_sources:
+                break
+
+        page_cache_hits = 0
+
+        async def _hydrate_one(idx: int, hit: SearchResult) -> SourceDocument:
+            nonlocal page_cache_hits
+            domain = extract_domain(hit.url)
+            tier = classify_authority_tier(hit.url, hit.provider)
+            from_cache = False
+            full_text = ""
+
+            if use_cache:
+                cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
+                if cached_page is not None:
+                    full_text = cached_page["cleaned_text"]
+                    from_cache = True
+                    page_cache_hits += 1
+
+            if not full_text:
+                if hit.raw_content and len(hit.raw_content.strip()) > 150:
+                    full_text = hit.raw_content.strip()
+                else:
+                    fetched = await fetch_and_extract_url(hit.url, timeout=self.http_timeout)
+                    full_text = fetched if len(fetched) > len(hit.snippet) else hit.snippet
+
+                if use_cache and full_text:
+                    await asyncio.to_thread(
+                        self.cache.set_page,
+                        url=hit.url,
+                        title=hit.title,
+                        domain=domain,
+                        authority_tier=tier,
+                        cleaned_text=full_text,
+                        published_date=hit.published_date,
+                    )
+
+            excerpt = (hit.snippet or full_text[:350]).strip()
+            return SourceDocument(
+                source_id=f"S{idx}",
+                url=hit.url,
+                title=hit.title,
+                domain=domain,
+                provider=hit.provider,
+                authority_tier=tier,
+                published_date=hit.published_date,
+                excerpt=excerpt[:450],
+                full_text=full_text[:10000],
+                from_cache=from_cache,
+                word_count=len(full_text.split()),
+            )
+
+        docs = await asyncio.gather(
+            *[_hydrate_one(start_index + i, hit) for i, hit in enumerate(unique_hits)]
+        )
+        return list(docs), page_cache_hits
