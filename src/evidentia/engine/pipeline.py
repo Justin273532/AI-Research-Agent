@@ -34,7 +34,7 @@ from evidentia.models.schemas import (
     SearchResult,
     SourceDocument,
 )
-from evidentia.retrieval.manager import RetrievalManager
+from evidentia.retrieval.manager import RetrievalManager, SearchExecutionResult, rank_search_hits
 from evidentia.storage.cache import ResearchCache, canonicalize_url
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
@@ -168,22 +168,25 @@ class ResearchPipeline:
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="search", message="Searching multi-source connectors (with SQLite cache)..."),
         )
-        search_tasks = []
         primary_web = self.retrieval.primary_web_provider()
+
+        async def _indexed_search(idx: int, provider: str, query: str) -> tuple[int, SearchExecutionResult]:
+            return idx, await self.retrieval.search_one(provider, query, max_results=3, use_cache=use_cache)
+
+        search_tasks = []
         for pq in plan.queries:
             for conn in pq.connectors:
                 provider = primary_web if conn == "web" else conn
-                search_tasks.append(
-                    self.retrieval.search_one(provider, pq.query, max_results=3, use_cache=use_cache)
-                )
+                search_tasks.append(_indexed_search(len(search_tasks), provider, pq.query))
 
-        all_hits: list[SearchResult] = []
+        # Log searches live as they finish, but rank hits by plan order (not by network latency)
+        results_by_task: dict[int, list[SearchResult]] = {}
         for task in asyncio.as_completed(search_tasks):
-            ex = await task
+            task_idx, ex = await task
             search_queries_total += 1
             if ex.cache_hit:
                 search_cache_hits += 1
-            all_hits.extend(ex.results)
+            results_by_task[task_idx] = ex.results
             await record_step(
                 stage="search",
                 action=f"Search [{ex.provider}]",
@@ -193,6 +196,8 @@ class ResearchPipeline:
                 cache_hit=ex.cache_hit,
                 duration_ms=ex.duration_ms,
             )
+
+        all_hits = rank_search_hits([results_by_task.get(i, []) for i in range(len(search_tasks))])
 
         # Hydrate & clean top unique sources
         h_start = time.perf_counter()
@@ -269,12 +274,12 @@ class ResearchPipeline:
                             self.retrieval.search_one(provider, sq.query, max_results=2, use_cache=use_cache)
                         )
                 sk_execs = await asyncio.gather(*sk_tasks)
-                sk_hits: list[SearchResult] = []
+                sk_groups: list[list[SearchResult]] = []
                 for ex in sk_execs:
                     search_queries_total += 1
                     if ex.cache_hit:
                         search_cache_hits += 1
-                    sk_hits.extend(ex.results)
+                    sk_groups.append(ex.results)
                     await record_step(
                         stage="skeptic",
                         action=f"Counter-search [{ex.provider}]",
@@ -286,15 +291,18 @@ class ResearchPipeline:
                     )
 
                 existing_urls = {canonicalize_url(s.url) for s in sources}
-                remaining_slots = max(2, max_sources - len(sources))
-                new_sources, sk_p_hits = await self.retrieval.hydrate_sources(
-                    sk_hits,
-                    max_sources=remaining_slots,
-                    use_cache=use_cache,
-                    existing_urls=existing_urls,
-                    start_index=len(sources) + 1,
-                )
-                page_cache_hits += sk_p_hits
+                # Respect the depth's source budget (slots were reserved for the skeptic above)
+                remaining_slots = max(0, max_sources - len(sources))
+                new_sources: list[SourceDocument] = []
+                if remaining_slots > 0:
+                    new_sources, sk_p_hits = await self.retrieval.hydrate_sources(
+                        rank_search_hits(sk_groups),
+                        max_sources=remaining_slots,
+                        use_cache=use_cache,
+                        existing_urls=existing_urls,
+                        start_index=len(sources) + 1,
+                    )
+                    page_cache_hits += sk_p_hits
                 if new_sources:
                     sources.extend(new_sources)
                     sk_c_start = time.perf_counter()
@@ -360,7 +368,7 @@ class ResearchPipeline:
         unresolved_with_query = [c for c in graph.conflicts if not c.resolved and c.tie_breaker_query]
         max_tie_breakers = 1 if depth == "quick" else 2
         if unresolved_with_query:
-            tb_hits: list[SearchResult] = []
+            tb_groups: list[list[SearchResult]] = []
             for target_conflict in unresolved_with_query[:max_tie_breakers]:
                 tb_query = target_conflict.tie_breaker_query or target_conflict.topic
                 tb_providers = [primary_web]
@@ -382,7 +390,7 @@ class ResearchPipeline:
                     search_queries_total += 1
                     if tb_ex.cache_hit:
                         search_cache_hits += 1
-                    tb_hits.extend(tb_ex.results)
+                    tb_groups.append(tb_ex.results)
                     await record_step(
                         stage="graph",
                         action=f"Tie-breaker search [{tb_ex.provider}]",
@@ -398,7 +406,7 @@ class ResearchPipeline:
 
             existing_urls = {canonicalize_url(s.url) for s in sources}
             tb_sources, tb_p_hits = await self.retrieval.hydrate_sources(
-                tb_hits,
+                rank_search_hits(tb_groups),
                 max_sources=3,
                 use_cache=use_cache,
                 existing_urls=existing_urls,
@@ -462,16 +470,24 @@ class ResearchPipeline:
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="synthesize", message="Compiling grounded report with section-level sources..."),
         )
         w_start = time.perf_counter()
-        summary, sections, overall_consensus, w_resp = await synthesize_report_sections(
+        summary, sections, overall_consensus, w_resp, removed_citations = await synthesize_report_sections(
             self.router, topic, sources, graph
+        )
+        removed_note = (
+            f"; removed {len(removed_citations)} citation(s) to sources that do not exist"
+            if removed_citations
+            else ""
         )
         await record_step(
             stage="synthesize",
             action="Compile grounded report",
             input_summary=f"{len(graph.claims)} claims, {len(graph.conflicts)} conflicts",
-            output_summary=f"{len(sections)} sections compiled (consensus={int(overall_consensus * 100)}%)",
+            output_summary=(
+                f"{len(sections)} sections compiled (consensus={int(overall_consensus * 100)}%){removed_note}"
+            ),
             provider=f"{w_resp.provider}:{w_resp.model}",
             duration_ms=int((time.perf_counter() - w_start) * 1000),
+            metadata={"removed_invalid_citations": sorted(set(removed_citations))},
         )
 
         metrics = RunMetrics(
