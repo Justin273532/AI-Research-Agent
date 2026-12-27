@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
-from evidentia.models.schemas import AuthorityTier
+import json
+from pathlib import Path
+
+from evidentia.engine.claim_extractor import extract_claims_for_source
+from evidentia.llm.base import BaseLLMProvider, LLMResponse
+from evidentia.llm.router import LLMRouter
+from evidentia.models.schemas import AuthorityTier, SourceDocument
 from evidentia.retrieval.base import classify_authority_tier, is_safe_http_url
-from evidentia.retrieval.extractor import extract_clean_text_from_html, verify_quote_in_text
+from evidentia.retrieval.extractor import (
+    _receipt_tokens,
+    extract_clean_text_from_html,
+    find_ungrounded_numbers,
+    verify_quote_in_text,
+)
 from evidentia.retrieval.specialist import build_arxiv_search_query
+
+_SHARED_NUMERIC_FIXTURES = Path(__file__).parent / "fixtures" / "numeric_receipt_fixtures.json"
 
 
 def test_verify_quote_exact_and_punctuation_normalized() -> None:
@@ -123,3 +136,61 @@ def test_safe_http_url_and_arxiv_query_builder() -> None:
     assert "AND" in q
     assert "all:solid-state" in q
     assert "?" not in q
+
+
+def test_shared_numeric_receipt_fixtures_backend_parity() -> None:
+    fixtures = json.loads(_SHARED_NUMERIC_FIXTURES.read_text(encoding="utf-8"))
+
+    for case in fixtures["tokenization_cases"]:
+        assert _receipt_tokens(case["text"]) == case["expected_tokens"], case["name"]
+
+    for case in fixtures["receipt_cases"]:
+        matched = verify_quote_in_text(case["quote"], case["source"])
+        assert matched is case["expected_match"], case
+        ungrounded = find_ungrounded_numbers(case["quote"], case["source"])
+        assert ungrounded == case["expected_ungrounded"], case
+
+
+async def test_claim_extractor_rejects_partial_numeric_statements_and_allows_iso_pub_year() -> None:
+    class _FixedClaimsLLM(BaseLLMProvider):
+        name = "mock-fast"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            payload = {
+                "claims": [
+                    {
+                        "statement": "The reported rate was 50.",
+                        "verbatim_quote": "The reported rate was 50–100 with a pass rate of 50/100 at $50 per unit.",
+                        "topic_cluster": "Metrics",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "statement": "In 2025, the reported rate was 50–100 at $50 per unit.",
+                        "verbatim_quote": "The reported rate was 50–100 with a pass rate of 50/100 at $50 per unit.",
+                        "topic_cluster": "Metrics",
+                        "confidence": 0.9,
+                    },
+                ]
+            }
+            return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
+
+    source = SourceDocument(
+        source_id="S1",
+        url="https://example.org/metrics",
+        title="Lab Evaluation",
+        domain="example.org",
+        provider="tavily",
+        authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
+        published_date="2025-03-04",
+        full_text="The reported rate was 50–100 with a pass rate of 50/100 at $50 per unit in benchmark trials.",
+    )
+    router = LLMRouter(fast_providers=[_FixedClaimsLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    claims, _ = await extract_claims_for_source(router, "Lab metrics", source, ["Metrics"])
+    assert len(claims) == 2
+    # Claim 1 reduces range/ratio/currency to bare 50 -> must be rejected as ungrounded
+    assert claims[0].quote_verified is False
+    assert "50" in claims[0].verification_note
+    # Claim 2 retains exact 50–100 and $50 and cites ISO publication year 2025 -> verified
+    assert claims[1].quote_verified is True
+    assert claims[1].verification_note == ""

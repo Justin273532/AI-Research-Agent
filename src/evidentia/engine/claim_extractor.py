@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import re
 from pydantic import BaseModel, Field
 
 from evidentia.llm.base import LLMResponse, TaskRole
@@ -88,13 +89,16 @@ async def extract_claims_for_source(
         quote_found = verify_quote_in_text(draft.verbatim_quote, body) or (
             bool(source.excerpt) and verify_quote_in_text(draft.verbatim_quote, source.excerpt)
         )
+        published_date = source.published_date or ""
+        published_year = published_date[:4] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", published_date) else ""
         ungrounded = (
             find_ungrounded_numbers(
                 draft.statement,
                 draft.verbatim_quote,
                 body,
                 source.title,
-                source.published_date or "",
+                published_date,
+                published_year,
             )
             if quote_found
             else []

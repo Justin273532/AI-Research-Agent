@@ -342,12 +342,47 @@ def _extract_numeric_tokens(tokens: list[str]) -> set[str]:
     return {t for t in tokens if any(ch.isdigit() for ch in t)}
 
 
-# Match numeric spans before normalizing surrounding punctuation. In particular,
-# a decimal/grouping separator, sign, or percent marker is part of the receipt.
+# Match numeric spans before normalizing surrounding punctuation. Signs, decimals,
+# grouping separators, percent/permille markers, currency symbols, ranges, and
+# ratios/fractions are retained as part of the atomic receipt token without
+# inferring equivalence across formats or units.
+_RECEIPT_HS = r"[ \t\u00a0\u202f]"
+_RECEIPT_SIGN = r"[+\-\u2212\u00b1]"
+_RECEIPT_CURR_SYM = r"[$€£¥₹₩¢₽₺₴₦₱₫฿₪₡₲₵₸\uff04\uffe0\uffe1\uffe5\uffe6]"
+_RECEIPT_CURR_PREFIX = rf"(?:(?<!\w)[a-z]{{1,3}}\$|{_RECEIPT_CURR_SYM})"
+_RECEIPT_COMPOUND_CURR = rf"(?:[a-z]{{1,3}}\$|{_RECEIPT_CURR_SYM})"
+_RECEIPT_CORE_NUM = (
+    rf"(?:\d+(?:[.,'\u2019]\d+|{_RECEIPT_HS}\d{{3}}(?!\d))*|[.,]\d+)"
+    rf"(?:[eE][+\-\u2212]?\d+)?"
+)
+_RECEIPT_NUM_SUFFIX = (
+    rf"(?:{_RECEIPT_HS}*[%\u2030\u2031\uff05\ufe6a\u066a]\+?"
+    rf"|\+(?!{_RECEIPT_HS}*(?:{_RECEIPT_COMPOUND_CURR}|\d|[.,]\d))"
+    rf"|{_RECEIPT_HS}*{_RECEIPT_CURR_SYM}(?!{_RECEIPT_HS}*{_RECEIPT_SIGN}?{_RECEIPT_HS}*(?:\d|[.,]\d))"
+    rf"|\w*)"
+)
+_RECEIPT_ATOM_PREFIX = (
+    rf"(?:(?<!\w){_RECEIPT_SIGN}{_RECEIPT_HS}*(?:{_RECEIPT_CURR_PREFIX}{_RECEIPT_HS}*)?"
+    rf"|{_RECEIPT_CURR_PREFIX}{_RECEIPT_HS}*(?:{_RECEIPT_SIGN}{_RECEIPT_HS}*)?"
+    rf"|(?<!\w))"
+)
+_RECEIPT_COMPOUND_ATOM = (
+    rf"(?:{_RECEIPT_SIGN}{_RECEIPT_HS}*(?:{_RECEIPT_COMPOUND_CURR}{_RECEIPT_HS}*)?"
+    rf"|{_RECEIPT_COMPOUND_CURR}{_RECEIPT_HS}*(?:{_RECEIPT_SIGN}{_RECEIPT_HS}*)?)?"
+    rf"{_RECEIPT_CORE_NUM}{_RECEIPT_NUM_SUFFIX}"
+)
+# Range dashes / tilde / plus-minus and slash/fraction/ratio marks accept optional
+# horizontal spaces on either side (including asymmetric 50 /100 and 50/ 100);
+# ASCII ':' requires either no spaces (50:100) or symmetric spaces (50 : 100)
+# so prose colons ("In 2025: 500") are not fused.
+_RECEIPT_COMPOUND_SEP = (
+    rf"(?:{_RECEIPT_HS}*[-\u2010\u2011\u2012\u2013\u2014\u2212~\u00b1/\u2044\u2215\uff0f\u2236]{_RECEIPT_HS}*"
+    rf"|{_RECEIPT_HS}+:{_RECEIPT_HS}+"
+    rf"|:)"
+)
 _RECEIPT_NUMBER_RE = re.compile(
-    r"(?:[+\-\u2212][ \t\u00a0\u202f]*|(?<!\w))"
-    r"(?:\d+(?:[.,'\u2019]\d+|[ \u00a0\u202f]\d{3}(?!\d))*|[.,]\d+)"
-    r"(?:[ \t\u00a0\u202f]*[%\u2030+]|\w*)"
+    rf"{_RECEIPT_ATOM_PREFIX}{_RECEIPT_CORE_NUM}{_RECEIPT_NUM_SUFFIX}"
+    rf"(?:{_RECEIPT_COMPOUND_SEP}{_RECEIPT_COMPOUND_ATOM})*"
 )
 
 

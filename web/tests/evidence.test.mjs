@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findQuoteSpan, locateQuotes, overallEvidence, evidenceFromSummary } from "../src/lib/evidence.ts";
+import { readFileSync } from "node:fs";
+import { findQuoteSpan, locateQuotes, tokenizeWithSpans, overallEvidence, evidenceFromSummary } from "../src/lib/evidence.ts";
 import { loadCurrentReport, StreamGeneration } from "../src/lib/run-state.ts";
 import { subscribeResearchStream } from "../src/lib/api.ts";
+
+const sharedNumericFixtures = JSON.parse(
+  readFileSync(new URL("../../tests/fixtures/numeric_receipt_fixtures.json", import.meta.url), "utf8")
+);
 
 test("quote highlights the actual complete occurrence, never the prefix of a number", () => {
   const source = "The rate was 500. Later the rate was 50.";
@@ -27,6 +32,27 @@ test("ordinary prose punctuation remains normalized with correct offsets", () =>
   const source = "İstanbul: the “state-of-the-art” system worked.";
   const span = findQuoteSpan(source, "the state of the art system worked");
   assert.equal(source.slice(...span), "the “state-of-the-art” system worked");
+});
+
+test("shared numeric receipt fixtures match backend tokenization and highlight spans", () => {
+  for (const tc of sharedNumericFixtures.tokenization_cases) {
+    const tokens = tokenizeWithSpans(tc.text).map((t) => t.word);
+    assert.deepEqual(tokens, tc.expected_tokens, tc.name);
+  }
+  for (const rc of sharedNumericFixtures.receipt_cases) {
+    const span = findQuoteSpan(rc.source, rc.quote);
+    if (rc.expected_match) {
+      assert.ok(span !== null, `expected match for [${rc.category}] ${rc.quote} in ${rc.source}`);
+      assert.equal(rc.source.slice(...span), rc.expected_slice, `${rc.category}: ${rc.quote}`);
+      const highlights = locateQuotes(rc.source, [
+        { claim_id: "C1", quote_verified: true, verbatim_quote: rc.quote },
+      ]);
+      assert.equal(highlights.length, 1);
+      assert.equal(rc.source.slice(highlights[0].start, highlights[0].end), rc.expected_slice);
+    } else {
+      assert.equal(span, null, `expected rejection for [${rc.category}] ${rc.quote} in ${rc.source}`);
+    }
+  }
 });
 
 function report(verified, domains, edges = true) {
