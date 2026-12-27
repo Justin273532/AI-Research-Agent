@@ -65,3 +65,49 @@ def test_research_progress_and_report_does_not_parse_markup(monkeypatch) -> None
     result = CliRunner().invoke(cli.app, ["research", "test topic"])
     assert result.exit_code == 0, result.exception
     assert "Progress [/red] update" in result.output
+
+
+@pytest.mark.parametrize("args", [
+    ["serve", "--host", "0.0.0.0"],
+    ["serve", "--host", "::"],
+    ["serve", "--host", "192.168.1.10"],
+    ["serve", "--host", "example.com"],
+    ["serve", "--host", "testserver"],
+    ["serve", "--host", "[127.0.0.1]"],
+    ["serve", "--host", ""],
+    ["serve", "--port", "0"],
+    ["serve", "--port", "65536"],
+])
+def test_cli_serve_rejects_non_local_bind_and_invalid_ports(monkeypatch, args) -> None:
+    import uvicorn
+
+    def never_run(*_a, **_kw):
+        raise AssertionError("uvicorn.run must not be invoked for disallowed bind arguments")
+
+    monkeypatch.setattr(uvicorn, "run", never_run)
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2, (args, result.output, result.exception)
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected_host", "expected_url"),
+    [
+        ("127.0.0.1", "127.0.0.1", "http://127.0.0.1:8000"),
+        ("localhost", "localhost", "http://localhost:8000"),
+        ("::1", "::1", "http://[::1]:8000"),
+        ("[::1]", "::1", "http://[::1]:8000"),
+    ],
+)
+def test_cli_serve_accepts_local_loopback_hosts(monkeypatch, raw_host: str, expected_host: str, expected_url: str) -> None:
+    import uvicorn
+
+    captured: list[tuple[str, str, int, bool]] = []
+
+    def fake_run(app_path: str, *, host: str, port: int, reload: bool) -> None:
+        captured.append((app_path, host, port, reload))
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    result = CliRunner().invoke(cli.app, ["serve", "--host", raw_host, "--port", "8000"])
+    assert result.exit_code == 0, (raw_host, result.output, result.exception)
+    assert captured == [("evidentia.api.server:app", expected_host, 8000, False)]
+    assert expected_url in result.output
