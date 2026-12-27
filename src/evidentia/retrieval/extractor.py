@@ -348,7 +348,7 @@ def _extract_numeric_tokens(tokens: list[str]) -> set[str]:
 # inferring equivalence across formats or units.
 _RECEIPT_HS = r"[ \t\u00a0\u202f]"
 _RECEIPT_SIGN = r"[+\-\u2212\u00b1]"
-_RECEIPT_CURR_SYM = r"[$€£¥₹₩¢₽₺₴₦₱₫฿₪₡₲₵₸]"
+_RECEIPT_CURR_SYM = r"[$€£¥₹₩¢₽₺₴₦₱₫฿₪₡₲₵₸\uff04\uffe0\uffe1\uffe5\uffe6]"
 _RECEIPT_CURR_PREFIX = rf"(?:(?<!\w)[a-z]{{1,3}}\$|{_RECEIPT_CURR_SYM})"
 _RECEIPT_COMPOUND_CURR = rf"(?:[a-z]{{1,3}}\$|{_RECEIPT_CURR_SYM})"
 _RECEIPT_CORE_NUM = (
@@ -356,7 +356,7 @@ _RECEIPT_CORE_NUM = (
     rf"(?:[eE][+\-\u2212]?\d+)?"
 )
 _RECEIPT_NUM_SUFFIX = (
-    rf"(?:{_RECEIPT_HS}*[%\u2030]\+?"
+    rf"(?:{_RECEIPT_HS}*[%\u2030\u2031\uff05\ufe6a\u066a]\+?"
     rf"|\+(?!{_RECEIPT_HS}*(?:{_RECEIPT_COMPOUND_CURR}|\d|[.,]\d))"
     rf"|{_RECEIPT_HS}*{_RECEIPT_CURR_SYM}(?!{_RECEIPT_HS}*{_RECEIPT_SIGN}?{_RECEIPT_HS}*(?:\d|[.,]\d))"
     rf"|\w*)"
@@ -371,13 +371,14 @@ _RECEIPT_COMPOUND_ATOM = (
     rf"|{_RECEIPT_COMPOUND_CURR}{_RECEIPT_HS}*(?:{_RECEIPT_SIGN}{_RECEIPT_HS}*)?)?"
     rf"{_RECEIPT_CORE_NUM}{_RECEIPT_NUM_SUFFIX}"
 )
-# Range dashes / tilde / plus-minus and Unicode fraction/ratio marks accept optional
-# horizontal spaces; ASCII ':' and '/' require either no spaces (50:100, 50/100) or
-# symmetric spaces (50 : 100, 50 / 100) so prose colons ("In 2025: 500") are not fused.
+# Range dashes / tilde / plus-minus and slash/fraction/ratio marks accept optional
+# horizontal spaces on either side (including asymmetric 50 /100 and 50/ 100);
+# ASCII ':' requires either no spaces (50:100) or symmetric spaces (50 : 100)
+# so prose colons ("In 2025: 500") are not fused.
 _RECEIPT_COMPOUND_SEP = (
-    rf"(?:{_RECEIPT_HS}*[-\u2010\u2011\u2012\u2013\u2014\u2212~\u00b1\u2044\u2236]{_RECEIPT_HS}*"
-    rf"|{_RECEIPT_HS}+[:/]{_RECEIPT_HS}+"
-    rf"|[:/])"
+    rf"(?:{_RECEIPT_HS}*[-\u2010\u2011\u2012\u2013\u2014\u2212~\u00b1/\u2044\u2215\uff0f\u2236]{_RECEIPT_HS}*"
+    rf"|{_RECEIPT_HS}+:{_RECEIPT_HS}+"
+    rf"|:)"
 )
 _RECEIPT_NUMBER_RE = re.compile(
     rf"{_RECEIPT_ATOM_PREFIX}{_RECEIPT_CORE_NUM}{_RECEIPT_NUM_SUFFIX}"

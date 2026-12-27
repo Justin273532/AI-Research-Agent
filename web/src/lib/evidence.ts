@@ -227,16 +227,16 @@ interface TokenSpan {
 // currency, ranges, ratios/fractions, and scientific notation) while keeping source offsets.
 const RECEIPT_HS = "[ \\t\\u00a0\\u202f]";
 const RECEIPT_SIGN = "[+\\-\\u2212\\u00b1]";
-const RECEIPT_CURR_SYM = "[$€£¥₹₩¢₽₺₴₦₱₫฿₪₡₲₵₸]";
+const RECEIPT_CURR_SYM = "[$€£¥₹₩¢₽₺₴₦₱₫฿₪₡₲₵₸\\uff04\\uffe0\\uffe1\\uffe5\\uffe6]";
 const RECEIPT_WORD_CHAR = "[\\p{L}\\p{N}_]";
 const RECEIPT_NOT_WORD = "(?<![\\p{L}\\p{N}_])";
 const RECEIPT_CURR_PREFIX = `(?:${RECEIPT_NOT_WORD}[a-z]{1,3}\\$|${RECEIPT_CURR_SYM})`;
 const RECEIPT_COMPOUND_CURR = `(?:[a-z]{1,3}\\$|${RECEIPT_CURR_SYM})`;
 const RECEIPT_CORE_NUM = `(?:\\p{Nd}+(?:[.,'\\u2019]\\p{Nd}+|${RECEIPT_HS}\\p{Nd}{3}(?!\\p{Nd}))*|[.,]\\p{Nd}+)(?:[eE][+\\-\\u2212]?\\p{Nd}+)?`;
-const RECEIPT_NUM_SUFFIX = `(?:${RECEIPT_HS}*[%\\u2030]\\+?|\\+(?!${RECEIPT_HS}*(?:${RECEIPT_COMPOUND_CURR}|\\p{Nd}|[.,]\\p{Nd}))|${RECEIPT_HS}*${RECEIPT_CURR_SYM}(?!${RECEIPT_HS}*${RECEIPT_SIGN}?${RECEIPT_HS}*(?:\\p{Nd}|[.,]\\p{Nd}))|${RECEIPT_WORD_CHAR}*)`;
+const RECEIPT_NUM_SUFFIX = `(?:${RECEIPT_HS}*[%\\u2030\\u2031\\uff05\\ufe6a\\u066a]\\+?|\\+(?!${RECEIPT_HS}*(?:${RECEIPT_COMPOUND_CURR}|\\p{Nd}|[.,]\\p{Nd}))|${RECEIPT_HS}*${RECEIPT_CURR_SYM}(?!${RECEIPT_HS}*${RECEIPT_SIGN}?${RECEIPT_HS}*(?:\\p{Nd}|[.,]\\p{Nd}))|${RECEIPT_WORD_CHAR}*)`;
 const RECEIPT_ATOM_PREFIX = `(?:${RECEIPT_NOT_WORD}${RECEIPT_SIGN}${RECEIPT_HS}*(?:${RECEIPT_CURR_PREFIX}${RECEIPT_HS}*)?|${RECEIPT_CURR_PREFIX}${RECEIPT_HS}*(?:${RECEIPT_SIGN}${RECEIPT_HS}*)?|${RECEIPT_NOT_WORD})`;
 const RECEIPT_COMPOUND_ATOM = `(?:${RECEIPT_SIGN}${RECEIPT_HS}*(?:${RECEIPT_COMPOUND_CURR}${RECEIPT_HS}*)?|${RECEIPT_COMPOUND_CURR}${RECEIPT_HS}*(?:${RECEIPT_SIGN}${RECEIPT_HS}*)?)?${RECEIPT_CORE_NUM}${RECEIPT_NUM_SUFFIX}`;
-const RECEIPT_COMPOUND_SEP = `(?:${RECEIPT_HS}*[-\\u2010\\u2011\\u2012\\u2013\\u2014\\u2212~\\u00b1\\u2044\\u2236]${RECEIPT_HS}*|${RECEIPT_HS}+[:/]${RECEIPT_HS}+|[:/])`;
+const RECEIPT_COMPOUND_SEP = `(?:${RECEIPT_HS}*[-\\u2010\\u2011\\u2012\\u2013\\u2014\\u2212~\\u00b1/\\u2044\\u2215\\uff0f\\u2236]${RECEIPT_HS}*|${RECEIPT_HS}+:${RECEIPT_HS}+|:)`;
 const RECEIPT_NUMBER_RE = new RegExp(
   `${RECEIPT_ATOM_PREFIX}${RECEIPT_CORE_NUM}${RECEIPT_NUM_SUFFIX}(?:${RECEIPT_COMPOUND_SEP}${RECEIPT_COMPOUND_ATOM})*`,
   "gu"
