@@ -356,7 +356,8 @@ _RECEIPT_CORE_NUM = (
     rf"(?:[eE][+\-\u2212]?\d+)?"
 )
 _RECEIPT_NUM_SUFFIX = (
-    rf"(?:{_RECEIPT_HS}*[%\u2030+]"
+    rf"(?:{_RECEIPT_HS}*[%\u2030]\+?"
+    rf"|\+(?!{_RECEIPT_HS}*(?:{_RECEIPT_COMPOUND_CURR}|\d|[.,]\d))"
     rf"|{_RECEIPT_HS}*{_RECEIPT_CURR_SYM}(?!{_RECEIPT_HS}*{_RECEIPT_SIGN}?{_RECEIPT_HS}*(?:\d|[.,]\d))"
     rf"|\w*)"
 )
