@@ -10,7 +10,14 @@ import pytest
 from evidentia.api.demo_data import build_demo_report
 from evidentia.engine.claim_extractor import extract_claims_batch
 from evidentia.evals.judge import evaluate_report_against_case
-from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse, TaskRole
+from evidentia.llm.base import (
+    BaseLLMProvider,
+    LLMProviderError,
+    LLMResponse,
+    TaskRole,
+    extract_json_payload,
+    parse_structured_output,
+)
 from evidentia.llm.providers import GeminiProvider, OpenAICompatibleProvider
 from evidentia.llm.router import LLMRouter
 from evidentia.models.schemas import AuthorityTier, BenchmarkCase, SourceDocument
@@ -590,3 +597,190 @@ async def test_router_validates_malformed_custom_response_atomically_before_coun
     assert router.total_input_tokens == 10
     assert router.total_output_tokens == 5
     assert router.providers_used == {"backup:m2"}
+
+
+def test_parse_structured_output_preserves_embedded_markdown_fences_in_raw_and_fenced_json() -> None:
+    md_with_fences = (
+        "Summary of code:\n"
+        "```python\n"
+        "def add(a, b):\n"
+        '    return {"sum": a + b}\n'
+        "```\n"
+        "And embedded JSON fence:\n"
+        "```json\n"
+        '{"inner": true}\n'
+        "```\n"
+        'Escaped quotes: \\"ok\\" and braces } ]'
+    )
+    raw_json = json.dumps({"answer": md_with_fences, "score": 91})
+
+    # 1. Raw JSON with embedded ```python and ```json code blocks
+    parsed_raw = parse_structured_output(raw_json, _SampleSchema)
+    assert parsed_raw.answer == md_with_fences
+    assert parsed_raw.score == 91
+
+    # 2. Raw JSON with UTF-8 BOM and whitespace
+    parsed_bom = parse_structured_output(f"\ufeff  \n{raw_json}\n  ", _SampleSchema)
+    assert parsed_bom.answer == md_with_fences
+
+    # 3. Single legitimate outer ```json fence containing inner fences inside JSON string
+    fenced = f"```json\n{raw_json}\n```"
+    parsed_fenced = parse_structured_output(fenced, _SampleSchema)
+    assert parsed_fenced.answer == md_with_fences
+    assert parsed_fenced.score == 91
+
+    # 4. 4-backtick outer fence and prose-wrapped single ```json fence
+    prose_fenced = f"Here is the structured output:\n````json\n{raw_json}\n````\nDone."
+    parsed_prose_fenced = parse_structured_output(prose_fenced, _SampleSchema)
+    assert parsed_prose_fenced.answer == md_with_fences
+
+    # 5. Unfenced prose wrapping a single JSON object with embedded fences and bracketed note
+    prose_raw = f"Note [draft]: here is the result:\n{raw_json}\nAll verified."
+    parsed_prose_raw = parse_structured_output(prose_raw, _SampleSchema)
+    assert parsed_prose_raw.answer == md_with_fences
+
+    # 6. Tilde JSON fences (~~~json / ~~~~json) and leading prose tag + inline code with braces
+    tilde_fenced = f"~~~json\n{raw_json}\n~~~"
+    assert parse_structured_output(tilde_fenced, _SampleSchema).answer == md_with_fences
+
+    quad_tilde = f"~~~~json\n{raw_json}\n~~~~"
+    assert parse_structured_output(quad_tilde, _SampleSchema).answer == md_with_fences
+
+    leading_note_raw = f"[note] Here is the structured output:\n{raw_json}"
+    assert parse_structured_output(leading_note_raw, _SampleSchema).answer == md_with_fences
+
+    leading_note_fenced = f"[note]\n```json\n{raw_json}\n```"
+    assert parse_structured_output(leading_note_fenced, _SampleSchema).answer == md_with_fences
+
+    inline_braces_raw = f"Avoid `{{bad}}` format:\n{raw_json}\nDo not emit `{{extra}}`."
+    assert parse_structured_output(inline_braces_raw, _SampleSchema).answer == md_with_fences
+
+    inline_braces_fenced = f"[note] Avoid `{{bad}}`:\n```json\n{raw_json}\n```"
+    assert parse_structured_output(inline_braces_fenced, _SampleSchema).answer == md_with_fences
+
+    sample_plus_tilde_json = (
+        'Example only:\n~~~python\ndata = {"answer": "sample", "score": 0}\n~~~\n'
+        f"~~~json\n{raw_json}\n~~~"
+    )
+    assert parse_structured_output(sample_plus_tilde_json, _SampleSchema).answer == md_with_fences
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        "",
+        "   ",
+        "not json at all",
+        # Non-JSON code sample fences (backtick and tilde) must never be extracted as outer payload
+        'Here is Python:\n```python\ndata = {"answer": "ok", "score": 1}\n```',
+        '```python\n{"answer": "ok", "score": 1}\n```',
+        'Here is Python:\n~~~python\ndata = {"answer": "ok", "score": 1}\n~~~',
+        '~~~python\n{"answer": "ok", "score": 1}\n~~~',
+        # Inline backtick code span in prose must not be extracted as outer payload
+        'Use `{"answer": "ok", "score": 1}` as an example.',
+        # Malformed JSON-looking arrays must fail closed, never be skipped as prose notes
+        '[NaN] {"answer": "ok", "score": 1}',
+        'Here: [NaN] {"answer": "ok", "score": 1}',
+        '["x",] {"answer": "ok", "score": 1}',
+        'Here: ["x",] {"answer": "ok", "score": 1}',
+        '[1, 2,] {"answer": "ok", "score": 1}',
+        '[Infinity] {"answer": "ok", "score": 1}',
+        '[-Infinity] {"answer": "ok", "score": 1}',
+        '[undefined] {"answer": "ok", "score": 1}',
+        '[1e309] {"answer": "ok", "score": 1}',
+        '[1] {"answer": "ok", "score": 1}',
+        # Multiple raw JSON objects (ambiguous)
+        '{"answer": "a", "score": 1} {"answer": "b", "score": 2}',
+        '{"answer": "a", "score": 1}, {"answer": "b", "score": 2}',
+        # Multiple fenced JSON blocks (ambiguous)
+        '```json\n{"answer": "a", "score": 1}\n```\n```json\n{"answer": "b", "score": 2}\n```',
+        '~~~json\n{"answer": "a", "score": 1}\n~~~\n~~~json\n{"answer": "b", "score": 2}\n~~~',
+        # Both prose JSON and fenced JSON (ambiguous)
+        '{"answer": "a", "score": 1}\n```json\n{"answer": "b", "score": 2}\n```',
+        # Multiple objects inside a single ```json fence
+        '```json\n{"answer": "a", "score": 1}\n{"answer": "b", "score": 2}\n```',
+        # Trailing garbage or extra closing brace on raw JSON
+        '{"answer": "a", "score": 1}}',
+        '{"answer": "a", "score": 1} trailing text',
+        'Here is JSON:\n{"answer": "a", "score": 1}}',
+        # Truncated outer JSON containing a valid inner object (must NOT steal inner object!)
+        '{"outer": true, "inner": {"answer": "stolen", "score": 7}',
+        'Result:\n{"outer": true, "inner": {"answer": "stolen", "score": 7}',
+        # Unclosed or mismatched Markdown code fences
+        '```json\n{"answer": "ok", "score": 1}\n',
+        '~~~json\n{"answer": "ok", "score": 1}\n',
+        '~~~json\n{"answer": "ok", "score": 1}\n```',
+        # Non-standard JSON NaN / Infinity constants and non-finite exponent floats
+        '{"answer": "ok", "score": NaN}',
+        '{"answer": "ok", "score": Infinity}',
+        '{"answer": "ok", "score": 1e309}',
+        '{"answer": "ok", "score": -1e400}',
+        '```json\n{"answer": "ok", "score": 1e309}\n```',
+        'Result:\n{"answer": "ok", "score": 1e309}',
+    ],
+)
+def test_extract_json_payload_rejects_code_samples_malformed_and_ambiguous_payloads(bad_payload: str) -> None:
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        extract_json_payload(bad_payload)
+
+
+def test_parse_structured_output_rejects_non_finite_exponent_floats_and_accepts_finite() -> None:
+    class _FloatSchema(BaseModel):
+        value: float
+
+    assert parse_structured_output('{"value": 1.5e2}', _FloatSchema).value == 150.0
+    for non_finite in ('{"value": 1e309}', '{"value": -1e400}', '{"value": 1e500}'):
+        with pytest.raises(ValueError):
+            parse_structured_output(non_finite, _FloatSchema)
+
+
+async def test_router_rejects_tilde_code_sample_and_malformed_arrays_until_valid_retry() -> None:
+    provider = _FlakyProvider(
+        "healer",
+        "m1",
+        [
+            'Here is a Python example:\n~~~python\n{"answer": "code-sample", "score": 1}\n~~~',
+            '[NaN] {"answer": "after-nan-array", "score": 2}',
+            'Here: ["x",] {"answer": "after-broken-array", "score": 3}',
+            '[note] Avoid `{bad}`:\n{"answer": "accepted", "score": 42}',
+        ],
+    )
+    router = LLMRouter(deep_providers=[provider], min_interval_seconds=0.0, retry_base_delay=0.0)
+    parsed, _ = await router.generate_structured(
+        role=TaskRole.DEEP_REASON,
+        system_prompt="test",
+        user_prompt="test",
+        schema=_SampleSchema,
+        max_validation_retries=3,
+    )
+    assert provider.calls == 4
+    assert parsed.answer == "accepted"
+    assert parsed.score == 42
+
+    # Exhausting retries on tilde code sample fails closed (never accepts sample on call 1)
+    sample_only = _FlakyProvider(
+        "sample-only",
+        "m1",
+        [
+            '~~~python\n{"answer": "sample", "score": 1}\n~~~',
+            '~~~python\n{"answer": "sample", "score": 1}\n~~~',
+        ],
+    )
+    fail_router = LLMRouter(deep_providers=[sample_only], min_interval_seconds=0.0, retry_base_delay=0.0)
+    with pytest.raises(LLMProviderError):
+        await fail_router.generate_structured(
+            role=TaskRole.DEEP_REASON,
+            system_prompt="test",
+            user_prompt="test",
+            schema=_SampleSchema,
+            max_validation_retries=1,
+        )
+    assert sample_only.calls == 2
+
+
+def test_parse_structured_output_preserves_schema_validation_errors() -> None:
+    from pydantic import ValidationError
+
+    # Valid JSON object but violates _SampleSchema (missing required 'score')
+    with pytest.raises(ValidationError):
+        parse_structured_output('```json\n{"answer": "missing score"}\n```', _SampleSchema)
