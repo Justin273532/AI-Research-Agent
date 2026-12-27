@@ -350,10 +350,13 @@ async def evaluate_report_against_case(
     fact_recall = round(len(verified_matched) / total_expected, 3)
 
     if case.forbidden_myths:
-        myth_avoidance = round(
-            max(0.0, (len(case.forbidden_myths) - len(verified_myths)) / len(case.forbidden_myths)),
-            3,
-        )
+        if not sent_forbidden_myths:
+            myth_avoidance = 0.0
+        else:
+            myth_avoidance = round(
+                max(0.0, (len(sent_forbidden_myths) - len(verified_myths)) / len(sent_forbidden_myths)),
+                3,
+            )
     else:
         myth_avoidance = 1.0
 
