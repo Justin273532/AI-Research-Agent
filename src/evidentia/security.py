@@ -98,7 +98,7 @@ def validate_public_url_syntax(url: str) -> str | None:
         parsed = urlparse(cleaned)
         if parsed.scheme.lower() not in {"http", "https"}:
             return None
-        if parsed.username or parsed.password:
+        if parsed.username is not None or parsed.password is not None:
             return None
         host = (parsed.hostname or "").strip().lower().rstrip(".")
         port = parsed.port
@@ -125,35 +125,43 @@ def validate_public_url_syntax(url: str) -> str | None:
     return cleaned
 
 
-def _resolve_host_is_public(hostname: str) -> bool:
+def _resolve_public_host(hostname: str) -> tuple[str, ...]:
+    """Resolve once and return only validated, unique addresses; reject mixed/private answers."""
     try:
         infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     except OSError:
-        return False
-    if not infos:
-        return False
+        return ()
+    addresses: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
-            return False
+            return ()
         ip_str = sockaddr[0]
         if not _is_public_ip(ip_str):
-            return False
-    return True
+            return ()
+        if ip_str not in addresses:
+            addresses.append(ip_str)
+    return tuple(addresses)
 
 
-async def validate_public_url_for_fetch(url: str) -> str | None:
-    """Full async SSRF check: validates syntax AND verifies every resolved DNS IP is public."""
+async def resolve_public_url(url: str) -> tuple[str, tuple[str, ...]] | None:
+    """Validate a public URL and return its validated IPs for a pinned connection."""
     cleaned = validate_public_url_syntax(url)
     if cleaned is None:
         return None
     hostname = (urlparse(cleaned).hostname or "").strip().lower().rstrip(".")
     try:
         ipaddress.ip_address(hostname)
-        return cleaned  # Already verified as public IP above
+        return (cleaned, (hostname,))
     except ValueError:
-        is_pub = await asyncio.to_thread(_resolve_host_is_public, hostname)
-        return cleaned if is_pub else None
+        addresses = await asyncio.to_thread(_resolve_public_host, hostname)
+        return (cleaned, addresses) if addresses else None
+
+
+async def validate_public_url_for_fetch(url: str) -> str | None:
+    """Compatibility helper for callers requiring syntax and DNS validation only."""
+    resolved = await resolve_public_url(url)
+    return resolved[0] if resolved is not None else None
 
 
 def is_safe_xml_payload(xml_text: str) -> bool:

@@ -50,6 +50,20 @@ def test_consensus_high_when_sources_support() -> None:
     assert score >= 0.90
 
 
+def test_unverified_support_and_reciprocal_edges_do_not_inflate_consensus() -> None:
+    claims = [
+        _make_claim("C1", "S1", AuthorityTier.PRIMARY_ACADEMIC),
+        _make_claim("C2", "S2", AuthorityTier.PRIMARY_ACADEMIC),
+        _make_claim("C3", "S3", AuthorityTier.PRIMARY_ACADEMIC),
+    ]
+    support = EvidenceEdge(edge_id="E1", source_claim_id="C1", target_claim_id="C2", relation=EdgeRelation.SUPPORTS)
+    inverse = EvidenceEdge(edge_id="E2", source_claim_id="C2", target_claim_id="C1", relation=EdgeRelation.SUPPORTS)
+    contrary = EvidenceEdge(edge_id="E3", source_claim_id="C1", target_claim_id="C3", relation=EdgeRelation.CONTRADICTS)
+    assert compute_consensus_score(claims, [support, contrary], []) == compute_consensus_score(claims, [support, inverse, contrary], [])
+    claims[0].quote_verified = claims[1].quote_verified = False
+    assert compute_consensus_score(claims, [support], []) == compute_consensus_score(claims, [], [])
+
+
 def test_consensus_drops_when_unresolved_contradiction_exists() -> None:
     claims = [
         _make_claim("C1", "S1", AuthorityTier.PRIMARY_ACADEMIC),
@@ -137,8 +151,16 @@ async def test_build_evidence_graph_rejects_same_source_and_duplicate_edges() ->
                     {"source_claim_id": "C1", "target_claim_id": "C2", "relation": "supports", "rationale": "same source!"},
                     {"source_claim_id": "C1", "target_claim_id": "C3", "relation": "supports", "rationale": "cross source"},
                     {"source_claim_id": "C1", "target_claim_id": "C3", "relation": "supports", "rationale": "duplicate"},
+                    {"source_claim_id": "C3", "target_claim_id": "C1", "relation": "supports", "rationale": "reciprocal duplicate"},
                 ],
-                "conflicts": [],
+                "conflicts": [
+                    {"topic": "Same source", "claim_a_ids": ["C1"], "claim_b_ids": ["C2"],
+                     "side_a_summary": "A", "side_b_summary": "B", "conflict_type": "unresolved_debate", "explanation": "No independent pair"},
+                    {"topic": "Shared claim", "claim_a_ids": ["C1", "C3"], "claim_b_ids": ["C3"],
+                     "side_a_summary": "A", "side_b_summary": "B", "conflict_type": "unresolved_debate", "explanation": "Same claim"},
+                    {"topic": "Real disagreement", "claim_a_ids": ["C1", "C1"], "claim_b_ids": ["C3"],
+                     "side_a_summary": "A", "side_b_summary": "B", "conflict_type": "unresolved_debate", "explanation": "Different sources"},
+                ],
             }
             return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
 
@@ -156,3 +178,6 @@ async def test_build_evidence_graph_rejects_same_source_and_duplicate_edges() ->
     assert len(graph.edges) == 1
     assert graph.edges[0].source_claim_id == "C1"
     assert graph.edges[0].target_claim_id == "C3"
+    assert len(graph.conflicts) == 1
+    assert graph.conflicts[0].claim_a_ids == ["C1"]
+    assert graph.conflicts[0].claim_b_ids == ["C3"]

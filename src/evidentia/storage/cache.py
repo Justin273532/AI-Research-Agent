@@ -32,8 +32,8 @@ TRACKING_QUERY_PARAMS = frozenset({
 
 def normalize_query(query: str) -> str:
     """Normalize search queries so minor casing/whitespace differences still hit cache."""
-    cleaned = query.strip().lower()
-    cleaned = re.sub(r"[^\w\s\-]", " ", cleaned)
+    # Keep semantic symbols and search operators (e.g. C++ and C# are different).
+    cleaned = query.strip().lower().rstrip("?!")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip()
 
@@ -53,7 +53,8 @@ def canonicalize_url(url: str) -> str:
 
 
 def _make_search_key(provider: str, normalized_query: str, max_results: int) -> str:
-    raw = f"{provider.lower()}::{normalized_query}::{max_results}"
+    # Version the key: old normalized queries could have collided across meanings.
+    raw = f"v2::{provider.lower()}::{normalized_query}::{max_results}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -175,6 +176,9 @@ class ResearchCache:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(canonical_url) DO UPDATE SET
                     title = excluded.title,
+                    domain = excluded.domain,
+                    authority_tier = excluded.authority_tier,
+                    published_date = excluded.published_date,
                     cleaned_text = excluded.cleaned_text,
                     word_count = excluded.word_count,
                     fetched_at = excluded.fetched_at,

@@ -96,3 +96,12 @@ def test_normalize_date_rejects_implausible_values() -> None:
     assert normalize_date("D:20230115093000Z") == "2023-01-15"
     assert normalize_date("1850-01-01") is None
     assert normalize_date("not a date") is None
+
+
+def test_find_ungrounded_numbers_preserves_numeric_punctuation() -> None:
+    for different_figure in ("50.1", "50,000", "50 000", "-50", "+50", "50%"):
+        assert find_ungrounded_numbers("the rate was 50", f"the rate was {different_figure}") == ["50"]
+        assert find_ungrounded_numbers(f"the rate was {different_figure}", "the rate was 50") == [different_figure]
+        assert find_ungrounded_numbers(
+            f"the rate was {different_figure}", f"the rate was {different_figure}"
+        ) == []

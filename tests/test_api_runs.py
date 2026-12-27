@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from evidentia.api import server
 from evidentia.models.events import ProgressEvent
@@ -121,3 +123,88 @@ def test_live_run_wakes_waiters_on_new_events() -> None:
         return waiter.is_set() and not live.changed.is_set()
 
     assert asyncio.run(_scenario()) is True
+
+
+async def test_pipeline_setup_failure_marks_run_failed(monkeypatch) -> None:
+    from evidentia.config import Settings
+
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "get_settings", lambda: Settings(gemini_api_key="dummy"))
+
+    def fail_setup(_settings):
+        raise RuntimeError("Mock initialization failed")
+
+    monkeypatch.setattr(server.ResearchPipeline, "from_settings", fail_setup)
+    result = await server.start_research(server.ResearchRequest(topic="Test setup"))
+    live = server._live_runs[result["run_id"]]
+    assert live.task is not None
+    await live.task
+    assert live.status == "failed"
+    assert live.error == "Mock initialization failed"
+    assert live.events[-1]["event_type"] == "run_error"
+    assert server._running_research_count() == 0
+
+
+async def test_prestart_cancellation_has_terminal_status(monkeypatch) -> None:
+    from evidentia.config import Settings
+
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "get_settings", lambda: Settings(gemini_api_key="dummy"))
+
+    def never_setup(_settings):
+        raise AssertionError("Cancelled task must not initialize providers")
+
+    monkeypatch.setattr(server.ResearchPipeline, "from_settings", never_setup)
+    result = await server.start_research(server.ResearchRequest(topic="Test cancellation"))
+    live = server._live_runs[result["run_id"]]
+    assert live.task is not None
+    cancelled = server.cancel_research(result["run_id"])
+    if inspect.isawaitable(cancelled):
+        cancelled = await cancelled
+    assert cancelled["status"] == "cancelling"
+    with pytest.raises(asyncio.CancelledError):
+        await live.task
+    await asyncio.sleep(0)
+    assert live.status == "cancelled"
+    assert [ev["event_type"] for ev in live.events] == ["run_cancelled"]
+    assert server._running_research_count() == 0
+
+
+async def test_eval_cancelled_before_start_releases_slot(monkeypatch) -> None:
+    from evidentia.config import Settings
+
+    monkeypatch.setattr(server, "_eval_jobs", {})
+    monkeypatch.setattr(server, "_running_eval_ids", set())
+    monkeypatch.setattr(server, "get_settings", lambda: Settings(gemini_api_key="dummy"))
+    tasks = []
+
+    def capture_task(coro):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(server, "_spawn_background", capture_task)
+    result = await server.trigger_eval(server.EvalRunRequest())
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    await asyncio.sleep(0)
+    job = server.get_eval_job(result["job_id"])
+    assert job["status"] == "failed"
+    assert job["error"] == "Evaluation was cancelled."
+    assert not server._running_eval_ids
+
+
+def test_malformed_origin_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    for origin in ("https://[", "http://localhost:bad", "http://user@localhost"):
+        response = client.post("/api/demo/seed", headers={"Origin": origin})
+        assert response.status_code == 403
+
+
+def test_oversized_sse_cursor_does_not_crash(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "_live_runs", {"run_cursor1": _finished_run("run_cursor1")})
+    response = client.get("/api/research/run_cursor1/stream", headers={"Last-Event-ID": "9" * 5000})
+    assert response.status_code == 200
+    assert "event 0" in response.text and "event: end" in response.text

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pytest
 from fastapi.testclient import TestClient
 
 from evidentia.api.server import app as fastapi_app
@@ -232,13 +233,19 @@ def test_fastapi_endpoints_smoke(tmp_path: Path, monkeypatch) -> None:
     assert missing_job.status_code == 404
 
 
-async def test_stage6_tie_breaker_and_inline_citation_reconciliation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "source_cap, tie_breaker_fails, omit_prior_conflict",
+    [(10, False, False), (2, False, False), (10, True, False), (10, False, True)],
+)
+async def test_stage6_tie_breaker_and_inline_citation_reconciliation(
+    tmp_path: Path, source_cap: int, tie_breaker_fails: bool, omit_prior_conflict: bool
+) -> None:
     """Verify unresolved conflicts trigger Stage 6 tie-breaker, log steps, pass prior conflicts,
     and reconcile inline [S#] citations into sec.source_ids."""
     db = Database(tmp_path / "tb_test.db")
     cache = ResearchCache(db, ttl_hours=24)
     trace_store = TraceStore(db)
-    settings = Settings(evidentia_db_path=str(tmp_path / "tb_test.db"))
+    settings = Settings(evidentia_db_path=str(tmp_path / "tb_test.db"), evidentia_max_sources=source_cap)
 
     graph_prompts: list[str] = []
 
@@ -273,6 +280,8 @@ async def test_stage6_tie_breaker_and_inline_citation_reconciliation(tmp_path: P
                             "confidence": 0.9,
                         }]
                     }
+                elif tie_breaker_fails:
+                    payload = {"claims": []}
                 else:
                     payload = {
                         "claims": [{
@@ -317,6 +326,8 @@ async def test_stage6_tie_breaker_and_inline_citation_reconciliation(tmp_path: P
                             "resolved": True,
                         }],
                     }
+                    if omit_prior_conflict:
+                        payload["conflicts"] = []
             else:
                 # Deliberately omit S2 from source_ids even though [S2] is cited inline!
                 payload = {
@@ -326,6 +337,11 @@ async def test_stage6_tie_breaker_and_inline_citation_reconciliation(tmp_path: P
                         "content_markdown": "Roadmaps target 2027 [S1], analysts expect 2030 [S2], filings reconcile both [S3].",
                         "source_ids": ["S1"],
                         "claim_ids": ["C1", "C3"],
+                    }, {
+                        "heading": "Unsupported section",
+                        "content_markdown": "No verified claims.",
+                        "source_ids": [],
+                        "claim_ids": ["C99"],
                     }],
                 }
             return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
@@ -379,14 +395,45 @@ async def test_stage6_tie_breaker_and_inline_citation_reconciliation(tmp_path: P
     report = await pipeline.run("Solid state battery timeline", depth="standard", enable_skeptic=False)
     # Unsafe javascript: URL must have been filtered out
     assert all(s.url.startswith("http") for s in report.sources)
-    assert len(report.sources) == 3
-    # Stage 6 re-arbitration must have received prior conflicts and resolved the conflict
-    assert len(graph_prompts) == 2
-    assert "PREVIOUSLY DETECTED CONFLICTS" in graph_prompts[1]
-    assert report.evidence_graph.conflicts[0].resolved is True
-    # Re-arbitration step must be recorded in trace steps
+    assert len(report.sources) <= source_cap
+    assert report.sections[1].claim_ids == []
+    assert report.sections[1].consensus_score == 0.0
     actions = [st.action for st in report.steps]
-    assert "Extract tie-breaker claims" in actions
-    assert "Re-arbitrate Evidence Graph with tie-breakers" in actions
-    # Inline [S2] must have been reconciled into sec.source_ids automatically
-    assert report.sections[0].source_ids == ["S1", "S2", "S3"]
+    if source_cap == 2:
+        assert len(report.sources) == 2
+        assert len(graph_prompts) == 1
+        assert report.evidence_graph.conflicts[0].resolved is False
+        assert "Extract tie-breaker claims" not in actions
+        assert report.sections[0].source_ids == ["S1", "S2"]
+    elif tie_breaker_fails:
+        assert len(report.sources) == 3
+        assert len(graph_prompts) == 1
+        assert report.evidence_graph.conflicts[0].resolved is False
+        assert "Extract tie-breaker claims" in actions
+        assert "Re-arbitrate Evidence Graph with tie-breakers" not in actions
+    else:
+        assert len(report.sources) == 3
+        assert len(graph_prompts) == 2
+        assert "PREVIOUSLY DETECTED CONFLICTS" in graph_prompts[1]
+        assert "\n<untrusted_claims>\n- K1" in graph_prompts[1]
+        assert report.evidence_graph.conflicts[0].resolved is (not omit_prior_conflict)
+        assert "Extract tie-breaker claims" in actions
+        assert "Re-arbitrate Evidence Graph with tie-breakers" in actions
+        assert report.sections[0].source_ids == ["S1", "S2", "S3"]
+
+
+async def test_pipeline_does_not_synthesize_without_claims(tmp_path: Path) -> None:
+    class EmptySearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return []
+
+    db = Database(tmp_path / "empty.db")
+    settings = Settings(evidentia_db_path=str(tmp_path / "empty.db"))
+    router = LLMRouter(fast_providers=[MockLLMProvider()], deep_providers=[MockLLMProvider()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    retrieval = RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": EmptySearch()})
+    pipeline = ResearchPipeline(settings=settings, router=router, retrieval=retrieval, trace_store=TraceStore(db))
+    with pytest.raises(RuntimeError, match="Insufficient evidence"):
+        await pipeline.run("No sources", depth="quick", enable_skeptic=False)
+    assert router.call_count == 1  # planner only, not writer

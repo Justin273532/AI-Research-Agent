@@ -125,9 +125,21 @@ async def security_middleware(request: Request, call_next):
 
         origin = (request.headers.get("origin") or "").strip()
         if origin:
-            parsed_origin = urlparse(origin)
-            origin_host = (parsed_origin.hostname or "").strip().lower()
-            if parsed_origin.scheme not in {"http", "https"} or origin_host not in _ALLOWED_LOCAL_HOSTS:
+            try:
+                parsed_origin = urlparse(origin)
+                origin_host = (parsed_origin.hostname or "").strip().lower()
+                valid_origin = (
+                    parsed_origin.scheme in {"http", "https"}
+                    and origin_host in _ALLOWED_LOCAL_HOSTS
+                    and parsed_origin.username is None
+                    and parsed_origin.password is None
+                    and not (parsed_origin.path or parsed_origin.params or parsed_origin.query or parsed_origin.fragment)
+                )
+                # Accessing .port validates malformed/non-numeric ports as well.
+                _ = parsed_origin.port
+            except ValueError:
+                valid_origin = False
+            if not valid_origin:
                 return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
 
         client_ip = request.client.host if request.client else "local"
@@ -346,13 +358,25 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
     _live_runs[run_id] = live
     secrets = _configured_secrets(settings)
 
-    async def _run_job() -> None:
-        pipeline = ResearchPipeline.from_settings(settings)
+    def _record_cancelled() -> None:
+        if live.status != "running":
+            return
+        live.push(
+            ProgressEvent(
+                run_id=run_id,
+                event_type="run_cancelled",
+                stage="cancelled",
+                message="Research was cancelled.",
+            )
+        )
+        live.finish("cancelled")
 
+    async def _run_job() -> None:
         async def _push(ev: ProgressEvent) -> None:
             live.push(ev)
 
         try:
+            pipeline = ResearchPipeline.from_settings(settings)
             await pipeline.run(
                 req.topic,
                 depth=req.depth,
@@ -363,15 +387,7 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
             )
             live.finish("completed")
         except asyncio.CancelledError:
-            live.push(
-                ProgressEvent(
-                    run_id=run_id,
-                    event_type="run_cancelled",
-                    stage="cancelled",
-                    message="Research was cancelled.",
-                )
-            )
-            live.finish("cancelled")
+            _record_cancelled()
         except Exception as exc:
             safe_err = redact_secrets(str(exc), secrets)[:400]
             live.push(
@@ -385,6 +401,13 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
             live.finish("failed", safe_err)
 
     live.task = _spawn_background(_run_job())
+
+    def _on_done(task: asyncio.Task[Any]) -> None:
+        # Cancellation before the coroutine first runs skips its except block.
+        if task.cancelled():
+            _record_cancelled()
+
+    live.task.add_done_callback(_on_done)
     return {"run_id": run_id}
 
 
@@ -403,7 +426,7 @@ def research_status(run_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/research/{run_id}/cancel")
-def cancel_research(run_id: str) -> dict[str, str]:
+async def cancel_research(run_id: str) -> dict[str, str]:
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
     live = _live_runs.get(run_id)
@@ -434,8 +457,14 @@ async def stream_research(
         raise HTTPException(status_code=404, detail="No active stream for this run_id")
 
     start = from_index
-    if last_event_id and last_event_id.strip().isdigit():
-        start = max(start, int(last_event_id.strip()) + 1)
+    if last_event_id:
+        raw = last_event_id.strip()
+        if len(raw) <= 20 and raw.isascii() and raw.isdigit():
+            # Invalid or oversized reconnect cursors are ignored, like nonnumeric cursors.
+            try:
+                start = max(start, int(raw) + 1)
+            except ValueError:
+                pass
 
     async def event_generator() -> AsyncIterator[str]:
         idx = start
@@ -550,6 +579,14 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "error": None,
                 "updated_at": time.monotonic(),
             }
+        except asyncio.CancelledError:
+            _eval_jobs[job_id] = {
+                "job_id": job_id,
+                "status": "failed",
+                "result": None,
+                "error": "Evaluation was cancelled.",
+                "updated_at": time.monotonic(),
+            }
         except Exception as exc:
             _eval_jobs[job_id] = {
                 "job_id": job_id,
@@ -561,7 +598,20 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
         finally:
             _running_eval_ids.discard(job_id)
 
-    _spawn_background(_run_eval_job())
+    eval_task = _spawn_background(_run_eval_job())
+
+    def _on_eval_done(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            _running_eval_ids.discard(job_id)
+            _eval_jobs[job_id] = {
+                "job_id": job_id,
+                "status": "failed",
+                "result": None,
+                "error": "Evaluation was cancelled.",
+                "updated_at": time.monotonic(),
+            }
+
+    eval_task.add_done_callback(_on_eval_done)
     return {"job_id": job_id, "status": "running"}
 
 

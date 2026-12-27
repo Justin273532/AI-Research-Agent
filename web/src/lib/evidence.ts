@@ -1,5 +1,5 @@
-import type { AtomicClaim, ConflictDossier, ReportSection, ResearchReport, SourceDocument } from "../types";
-import { pluralize } from "./labels";
+import type { AtomicClaim, ConflictDossier, EvidenceEdge, ReportSection, ResearchReport, SourceDocument } from "../types";
+import { pluralize } from "./labels.ts";
 
 export type Tone = "ok" | "caution" | "danger" | "neutral" | "accent";
 
@@ -50,7 +50,8 @@ function levelFrom(
   sources: SourceDocument[],
   claims: AtomicClaim[],
   openConflicts: number,
-  resolvedConflicts: number
+  resolvedConflicts: number,
+  edges: EvidenceEdge[]
 ): EvidenceLevel {
   const reason = describe(sources, claims, resolvedConflicts);
   const domains = new Set(sources.map((s) => s.domain)).size;
@@ -62,7 +63,19 @@ function levelFrom(
       reason: `${pluralize(openConflicts, "open disagreement")} · ${reason}`,
     };
   }
-  if (score >= 0.8 && domains >= 2) return { level: "strong", label: "Strong evidence", tone: "ok", reason };
+  const byId = new Map(claims.map((claim) => [claim.claim_id, claim]));
+  const sourceDomains = new Map(sources.map((source) => [source.source_id, source.domain]));
+  const hasVerifiedAgreement = edges.some((edge) => {
+    if (edge.relation !== "supports") return false;
+    const a = byId.get(edge.source_claim_id);
+    const b = byId.get(edge.target_claim_id);
+    const aDomain = a && sourceDomains.get(a.source_id);
+    const bDomain = b && sourceDomains.get(b.source_id);
+    return Boolean(a?.quote_verified && b?.quote_verified && aDomain && bDomain && aDomain !== bDomain);
+  });
+  if (score >= 0.8 && domains >= 2 && claims.every((claim) => claim.quote_verified) && hasVerifiedAgreement) {
+    return { level: "strong", label: "Strong evidence", tone: "ok", reason };
+  }
   if (score >= 0.6) return { level: "moderate", label: "Moderate evidence", tone: "neutral", reason };
   return { level: "limited", label: "Limited evidence", tone: "caution", reason };
 }
@@ -75,22 +88,22 @@ export function sectionEvidence(report: ResearchReport, section: ReportSection):
   const sources = report.sources.filter((s) => sourceSet.has(s.source_id));
   const touching = report.evidence_graph.conflicts.filter((k) => conflictTouches(k, claimIds));
   const open = touching.filter((k) => !k.resolved).length;
-  return levelFrom(section.consensus_score, sources, claims, open, touching.length - open);
+  return levelFrom(section.consensus_score, sources, claims, open, touching.length - open, report.evidence_graph.edges);
 }
 
 export function overallEvidence(report: ResearchReport): EvidenceLevel {
   const conflicts = report.evidence_graph.conflicts;
   const open = conflicts.filter((k) => !k.resolved).length;
-  return levelFrom(report.overall_consensus, report.sources, report.evidence_graph.claims, open, conflicts.length - open);
+  return levelFrom(report.overall_consensus, report.sources, report.evidence_graph.claims, open, conflicts.length - open, report.evidence_graph.edges);
 }
 
 /**
- * Evidence label for a saved-run row. Uses the same thresholds as the report header; the list
- * can't tell open from resolved disagreements, so those are shown separately as a count.
+ * A saved-run summary lacks domain, verified-claim and relation data. Do not infer strong
+ * evidence from a score and source count alone.
  */
 export function evidenceFromSummary(consensus: number, sourcesCount: number): { label: string; tone: Tone } {
-  if (consensus >= 0.8 && sourcesCount >= 2) return { label: "Strong evidence", tone: "ok" };
-  if (consensus >= 0.6) return { label: "Moderate evidence", tone: "neutral" };
+  if (sourcesCount === 0) return { label: "No sources", tone: "caution" };
+  if (consensus >= 0.6) return { label: "Review evidence", tone: "neutral" };
   return { label: "Limited evidence", tone: "caution" };
 }
 
@@ -210,25 +223,49 @@ interface TokenSpan {
   end: number;
 }
 
+// Mirror the backend receipt number matcher while keeping original source offsets.
+const RECEIPT_NUMBER_RE = /(?:[+\-\u2212][ \t\u00a0\u202f]*|(?<![\p{L}\p{N}_]))(?:\p{Nd}+(?:[.,'\u2019]\p{Nd}+|[ \u00a0\u202f]\p{Nd}{3}(?!\p{Nd}))*|[.,]\p{Nd}+)(?:[ \t\u00a0\u202f]*[%\u2030+]|[\p{L}\p{N}_]*)/gu;
+
 export function tokenizeWithSpans(text: string): TokenSpan[] {
   const spans: TokenSpan[] = [];
-  const re = /[\p{L}\p{N}‘’“”"'`]+/gu;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const word = normalizeWord(m[0]);
-    if (word) spans.push({ word, start: m.index, end: m.index + m[0].length });
+  const lowered = text.toLowerCase();
+  // Lowercasing can expand a code point (e.g. U+0130). Map normalized UTF-16
+  // offsets back to original text so receipt highlights still land correctly.
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let originalOffset = 0;
+  for (const char of text) {
+    for (let i = 0; i < char.toLowerCase().length; i++) {
+      starts.push(originalOffset);
+      ends.push(originalOffset + char.length);
+    }
+    originalOffset += char.length;
   }
+  const span = (word: string, start: number, end: number) => ({
+    word, start: starts[start], end: ends[end - 1],
+  });
+  const prose = (chunk: string, offset: number) => {
+    const re = /[\p{L}\p{N}_‘’“”"'\x60]+/gu;
+    for (const match of chunk.matchAll(re)) {
+      const word = normalizeWord(match[0]);
+      if (word) spans.push(span(word, offset + match.index!, offset + match.index! + match[0].length));
+    }
+  };
+  let end = 0;
+  for (const match of lowered.matchAll(RECEIPT_NUMBER_RE)) {
+    const start = match.index!;
+    prose(lowered.slice(end, start), end);
+    end = start + match[0].length;
+    spans.push(span(match[0].replace(/\s+/g, " "), start, end));
+  }
+  prose(lowered.slice(end), end);
   return spans;
 }
 
-/** Find where a (possibly lightly re-punctuated) quote occurs in the source text. */
+/** Locate only whole receipt tokens; never highlight a raw substring or guess a paraphrase. */
 export function findQuoteSpan(fullText: string, quote: string, spans?: TokenSpan[]): [number, number] | null {
-  if (!quote || quote.trim().length < 12) return null;
-  const direct = fullText.toLowerCase().indexOf(quote.trim().toLowerCase());
-  if (direct !== -1) return [direct, direct + quote.trim().length];
-
   const qTokens = tokenizeWithSpans(quote).map((t) => t.word);
-  if (qTokens.length < 4) return null;
+  if ([...qTokens.join(" ")].length < 12) return null;
   const tokens = spans || tokenizeWithSpans(fullText);
   outer: for (let i = 0; i <= tokens.length - qTokens.length; i++) {
     for (let j = 0; j < qTokens.length; j++) {

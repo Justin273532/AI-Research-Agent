@@ -28,7 +28,8 @@ def evaluate_deterministic(report: ResearchReport) -> DeterministicEvalMetrics:
         valid_count = sum(1 for cid in found_citations if cid in valid_source_ids)
         citation_integrity = valid_count / len(found_citations)
     else:
-        citation_integrity = 0.0 if report.sources else 1.0
+        # Absence of citations is not positive evidence of citation integrity.
+        citation_integrity = 0.0
 
     # 2. Check per-section source coverage
     uncited_sections: list[str] = []

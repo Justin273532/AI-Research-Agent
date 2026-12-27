@@ -13,7 +13,8 @@ import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
 import { ACCENT_OPTIONS, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
-import { linkProps, runPath, useRoute } from "./lib/router";
+import { linkProps, parseRoute, runPath, useRoute } from "./lib/router";
+import { loadCurrentReport, StreamGeneration } from "./lib/run-state";
 import type {
   BenchmarkCase,
   EvalSuiteReport,
@@ -150,6 +151,7 @@ export default function App() {
   const [topic, setTopic] = useState("");
   const [options, setOptions] = useState<ResearchOptions>(initialOptions);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -162,6 +164,7 @@ export default function App() {
   const [reportError, setReportError] = useState<string | null>(null);
   const [live, setLive] = useState<LiveRun | null>(null);
   const streamCleanup = useRef<(() => void) | null>(null);
+  const streamGeneration = useRef(new StreamGeneration());
   const liveRef = useRef<LiveRun | null>(null);
   liveRef.current = live;
 
@@ -178,21 +181,26 @@ export default function App() {
     setLive((prev) => (prev && prev.runId === runId ? patch(prev) : prev));
   }, []);
 
+  const isRunOnRoute = (runId: string) => {
+    const current = parseRoute(window.location.pathname);
+    return current.name === "run" && current.runId === runId;
+  };
   const loadReport = useCallback(
-    async (runId: string) => {
-      const full = await api.getRun(runId);
-      setReport(full);
-      setReportError(null);
-      setSelection({ sourceId: null, claimId: null });
-      setSideTab("sources");
-      setMobilePane("report");
-      return full;
-    },
+    (runId: string, isCurrent: () => boolean) =>
+      loadCurrentReport(runId, api.getRun, () => isCurrent() && isRunOnRoute(runId), (full) => {
+        setReport(full);
+        setReportError(null);
+        setTopic(full.topic);
+        setSelection({ sourceId: null, claimId: null });
+        setSideTab("sources");
+        setMobilePane("report");
+      }),
     []
   );
 
   const attachStream = useCallback(
     (runId: string, runTopic: string, runOptions: ResearchOptions, startedAt: number | null) => {
+      const isCurrent = streamGeneration.current.begin();
       streamCleanup.current?.();
       setLive({
         runId,
@@ -213,6 +221,7 @@ export default function App() {
       const subscribe = () =>
         subscribeResearchStream(runId, {
           onEvent: (ev) => {
+            if (!isCurrent()) return;
             updateLive(runId, (prev) => {
               const next: LiveRun = { ...prev };
               if (ev.stage && ev.stage !== "complete" && ev.stage !== "error" && ev.stage !== "cancelled") next.stage = ev.stage;
@@ -229,11 +238,14 @@ export default function App() {
             });
           },
           onComplete: async () => {
+            if (!isCurrent()) return;
             try {
-              await loadReport(runId);
+              if (isRunOnRoute(runId)) await loadReport(runId, isCurrent);
+              if (!isCurrent()) return;
               setLive((prev) => (prev?.runId === runId ? null : prev));
               showToast("Report ready");
             } catch (err) {
+              if (!isCurrent()) return;
               updateLive(runId, (prev) => ({
                 ...prev,
                 phase: "failed",
@@ -243,23 +255,28 @@ export default function App() {
             refreshMetadata();
           },
           onError: (msg) => {
+            if (!isCurrent()) return;
             updateLive(runId, (prev) => ({ ...prev, phase: "failed", error: msg, reconnecting: false }));
             refreshMetadata();
           },
           onCancelled: () => {
+            if (!isCurrent()) return;
             updateLive(runId, (prev) => ({ ...prev, phase: "cancelled", reconnecting: false }));
             refreshMetadata();
           },
           onLost: async () => {
+            if (!isCurrent()) return;
             try {
               const status = await api.researchStatus(runId);
+              if (!isCurrent()) return;
               if (status.status === "running" && !retriedAfterLoss) {
                 retriedAfterLoss = true;
                 streamCleanup.current = subscribe();
                 return;
               }
               if (status.status === "completed") {
-                await loadReport(runId);
+                if (isRunOnRoute(runId)) await loadReport(runId, isCurrent);
+                if (!isCurrent()) return;
                 setLive((prev) => (prev?.runId === runId ? null : prev));
                 refreshMetadata();
                 return;
@@ -271,20 +288,29 @@ export default function App() {
                 reconnecting: false,
               }));
             } catch {
+              if (!isCurrent()) return;
               updateLive(runId, (prev) => ({ ...prev, phase: "lost", reconnecting: false }));
             }
           },
-          onConnectionChange: (reconnecting) => updateLive(runId, (prev) => ({ ...prev, reconnecting })),
+          onConnectionChange: (reconnecting) => { if (isCurrent()) updateLive(runId, (prev) => ({ ...prev, reconnecting })); },
         });
       streamCleanup.current = subscribe();
     },
     [loadReport, refreshMetadata, showToast, updateLive]
   );
 
-  useEffect(() => () => streamCleanup.current?.(), []);
+  useEffect(() => () => {
+    streamGeneration.current.invalidate();
+    streamCleanup.current?.();
+  }, []);
 
   const startResearch = useCallback(
     async (topicOverride?: string, optionOverride?: Partial<ResearchOptions>) => {
+      if (startingRef.current) return;
+      if (liveRef.current?.phase === "running" || liveRef.current?.phase === "cancelling") {
+        setErrorMsg("A research run is already tracked in this window. Finish or cancel it before starting another.");
+        return;
+      }
       const clean = (topicOverride ?? topic).trim();
       if (clean.length < 3) {
         setErrorMsg("Enter a question of at least 3 characters to start researching.");
@@ -292,6 +318,7 @@ export default function App() {
       }
       const runOptions = { ...options, ...optionOverride };
       setErrorMsg(null);
+      startingRef.current = true;
       setStarting(true);
       try {
         const { run_id } = await api.startResearch({
@@ -310,6 +337,7 @@ export default function App() {
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : "Could not start research.");
       } finally {
+        startingRef.current = false;
         setStarting(false);
       }
     },
@@ -320,15 +348,17 @@ export default function App() {
   const routeRunId = route.name === "run" ? route.runId : null;
   useEffect(() => {
     if (!routeRunId) return;
-    if (liveRef.current?.runId === routeRunId) return;
-    if (report?.run_id === routeRunId) return;
+    if (liveRef.current?.runId === routeRunId || report?.run_id === routeRunId) {
+      setReportLoading(false);
+      setReportError(null);
+      return;
+    }
     let cancelled = false;
     setReportLoading(true);
     setReportError(null);
     (async () => {
       try {
-        const full = await loadReport(routeRunId);
-        if (!cancelled) setTopic(full.topic);
+        await loadReport(routeRunId, () => !cancelled);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 404) {
@@ -336,10 +366,14 @@ export default function App() {
             const status = await api.researchStatus(routeRunId);
             if (cancelled) return;
             if (status.status === "running") {
+              if (liveRef.current && (liveRef.current.phase === "running" || liveRef.current.phase === "cancelling")) {
+                setReportError("A different research run is being tracked in this window. Open this progress link in another tab.");
+                return;
+              }
               setReport(null);
               attachStream(routeRunId, status.topic || "", options, null);
             } else if (status.status === "completed") {
-              await loadReport(routeRunId);
+              await loadReport(routeRunId, () => !cancelled);
             } else {
               setReportError(
                 status.status === "cancelled"
@@ -361,7 +395,7 @@ export default function App() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeRunId]);
+  }, [routeRunId, live?.runId, report?.run_id]);
 
   // Page title
   useEffect(() => {
@@ -396,9 +430,9 @@ export default function App() {
     setErrorMsg(null);
     try {
       const res = await api.seedDemo();
-      streamCleanup.current?.();
-      setLive((prev) => (prev && prev.phase === "running" ? prev : null));
+      // Leave the active research stream connected while viewing the example.
       setReport(res.report);
+      setReportError(null);
       setTopic(res.report.topic);
       setSelection({ sourceId: null, claimId: null });
       setSideTab("sources");
@@ -521,7 +555,7 @@ export default function App() {
   const liveForRoute = live && routeRunId === live.runId ? live : null;
   const reportForRoute = report && routeRunId === report.run_id ? report : null;
   const canResearch = Boolean(health && health.configured_llm_providers.length > 0);
-  const showRunningPill = live && live.phase === "running" && routeRunId !== live.runId;
+  const showRunningPill = live && (live.phase === "running" || live.phase === "cancelling") && routeRunId !== live.runId;
 
   const sideItems = [
     { id: "sources" as const, label: "Sources", count: reportForRoute?.sources.length },

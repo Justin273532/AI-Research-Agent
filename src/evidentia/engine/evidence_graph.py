@@ -109,6 +109,14 @@ def select_claims_for_context(
     return selected
 
 
+def _edge_key(source_id: str, target_id: str, relation: EdgeRelation) -> tuple[str, str, EdgeRelation]:
+    # Support/contradiction are counted as one relationship per claim pair.
+    # Supersession and nuance may be directional.
+    if relation in {EdgeRelation.SUPPORTS, EdgeRelation.CONTRADICTS}:
+        source_id, target_id = sorted((source_id, target_id))
+    return source_id, target_id, relation
+
+
 def compute_consensus_score(
     claims: list[AtomicClaim],
     edges: list[EvidenceEdge],
@@ -134,17 +142,26 @@ def compute_consensus_score(
     support_weight = 0.0
     contradict_weight = 0.0
 
+    seen_edges: set[tuple[str, str, EdgeRelation]] = set()
     for edge in edges:
         if edge.source_claim_id not in claim_ids or edge.target_claim_id not in claim_ids:
             continue
         c_src = claim_map[edge.source_claim_id]
         c_tgt = claim_map[edge.target_claim_id]
+        if c_src.source_id == c_tgt.source_id:
+            continue
+        key = _edge_key(edge.source_claim_id, edge.target_claim_id, edge.relation)
+        if key in seen_edges:
+            continue
+        seen_edges.add(key)
         w = 0.5 * AUTHORITY_WEIGHT.get(c_src.authority_tier, 0.55) + 0.5 * AUTHORITY_WEIGHT.get(
             c_tgt.authority_tier, 0.55
         )
 
         if edge.relation == EdgeRelation.SUPPORTS:
-            support_weight += w
+            # Unverified quotes cannot provide positive evidence of corroboration.
+            if c_src.quote_verified and c_tgt.quote_verified:
+                support_weight += w
         elif edge.relation == EdgeRelation.CONTRADICTS:
             contradict_weight += w
         elif edge.relation == EdgeRelation.NUANCES:
@@ -212,7 +229,7 @@ async def build_evidence_graph(
         prior_block = (
             "\n\nPREVIOUSLY DETECTED CONFLICTS (evaluate whether newly added tie-breaker claims resolve them "
             "and update `resolved` and `resolution_verdict` accordingly):\n"
-            + "\n".join(lines)
+            + wrap_untrusted_content("untrusted_claims", "\n".join(lines), max_chars=8000)
         )
 
     system_prompt = (
@@ -258,7 +275,7 @@ async def build_evidence_graph(
         # Enforce cross-source edges only (prevent same-source self-support inflation)
         if claim_map[draft.source_claim_id].source_id == claim_map[draft.target_claim_id].source_id:
             continue
-        key = (draft.source_claim_id, draft.target_claim_id, draft.relation)
+        key = _edge_key(draft.source_claim_id, draft.target_claim_id, draft.relation)
         if key in seen_edges:
             continue
         seen_edges.add(key)
@@ -274,9 +291,11 @@ async def build_evidence_graph(
 
     conflicts: list[ConflictDossier] = []
     for cd in payload.conflicts:
-        a_ids = [cid for cid in cd.claim_a_ids if cid in valid_claim_ids]
-        b_ids = [cid for cid in cd.claim_b_ids if cid in valid_claim_ids]
-        if not a_ids or not b_ids:
+        a_ids = list(dict.fromkeys(cid for cid in cd.claim_a_ids if cid in valid_claim_ids))
+        b_ids = list(dict.fromkeys(cid for cid in cd.claim_b_ids if cid in valid_claim_ids))
+        if not a_ids or not b_ids or set(a_ids).intersection(b_ids):
+            continue
+        if not any(claim_map[a].source_id != claim_map[b].source_id for a in a_ids for b in b_ids):
             continue
         conflicts.append(
             ConflictDossier(
@@ -293,6 +312,19 @@ async def build_evidence_graph(
                 resolved=cd.resolved,
             )
         )
+
+    # Re-arbitration must not silently erase previously detected disagreements.
+    # A returned dossier can replace an earlier one when it retains both prior
+    # sides (including a reversed side order); otherwise retain the prior dossier.
+    for prior in prior_conflicts or []:
+        prior_a, prior_b = set(prior.claim_a_ids), set(prior.claim_b_ids)
+        if any(
+            (prior_a <= set(current.claim_a_ids) and prior_b <= set(current.claim_b_ids))
+            or (prior_a <= set(current.claim_b_ids) and prior_b <= set(current.claim_a_ids))
+            for current in conflicts
+        ):
+            continue
+        conflicts.append(prior.model_copy(update={"conflict_id": f"K{len(conflicts) + 1}"}))
 
     graph = EvidenceGraph(claims=claims, edges=edges, conflicts=conflicts, clusters=clusters)
     return graph, resp

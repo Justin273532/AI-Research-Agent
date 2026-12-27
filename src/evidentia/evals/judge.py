@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pydantic import BaseModel, Field
 
 from evidentia.evals.deterministic import evaluate_deterministic
@@ -21,9 +20,9 @@ class JudgeVerdictPayload(BaseModel):
 
 
 def _norm_eval_item(text: str) -> str:
-    lowered = text.strip().lower()
-    lowered = re.sub(r"[^\w\s]", " ", lowered)
-    return re.sub(r"\s+", " ", lowered).strip()
+    # The judge must copy canonical items. Case/whitespace differences are harmless,
+    # but punctuation may encode signs, decimals, quantities, or negation.
+    return " ".join(text.casefold().split())
 
 
 def _reconcile_ground_truth_matches(
@@ -39,12 +38,6 @@ def _reconcile_ground_truth_matches(
         if not norm:
             continue
         match = canonical_by_norm.get(norm)
-        if match is None:
-            # Allow high-overlap prefix/substring fallback when the judge omits minor trailing text
-            for c_norm, c_orig in canonical_by_norm.items():
-                if len(norm) >= 20 and (norm in c_norm or c_norm in norm):
-                    match = c_orig
-                    break
         if match is not None and match not in seen:
             seen.add(match)
             matched.append(match)

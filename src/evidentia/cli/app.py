@@ -9,6 +9,7 @@ from typing import Optional
 from rich import box
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 import typer
@@ -32,6 +33,18 @@ app.add_typer(cache_app, name="cache")
 
 console = Console()
 
+def _validate_research_depth(value: str) -> str:
+    if value not in {"quick", "standard", "deep"}:
+        raise typer.BadParameter("Depth must be quick, standard or deep.")
+    return value
+
+
+def _validate_eval_depth(value: str) -> str:
+    if value not in {"quick", "standard"}:
+        raise typer.BadParameter("Depth must be quick or standard.")
+    return value
+
+
 STAGE_STYLE = {
     "planner": "cyan",
     "search": "blue",
@@ -49,8 +62,8 @@ def _render_report_to_console(report: ResearchReport) -> None:
     consensus_color = "green" if consensus_pct >= 75 else "yellow" if consensus_pct >= 55 else "red"
 
     header = (
-        f"[bold]{report.topic}[/bold]\n"
-        f"Run ID: [cyan]{report.run_id}[/cyan]  |  "
+        f"[bold]{escape(report.topic)}[/bold]\n"
+        f"Run ID: [cyan]{escape(report.run_id)}[/cyan]  |  "
         f"Consensus: [{consensus_color}]{consensus_pct}%[/{consensus_color}]  |  "
         f"Sources: [bold]{len(report.sources)}[/bold]  |  "
         f"Verified Quotes: [bold]{report.metrics.claims_quote_verified}/{report.metrics.claims_extracted}[/bold]  |  "
@@ -66,7 +79,7 @@ def _render_report_to_console(report: ResearchReport) -> None:
     for sec in report.sections:
         sec_pct = int(round(sec.consensus_score * 100))
         badge = "[bold red]CONTESTED[/bold red]" if sec.contested else "[bold green]CONSENSUS[/bold green]"
-        console.print(f"\n[bold underline]{sec.heading}[/bold underline]  ({sec_pct}% {badge})")
+        console.print(f"\n[bold underline]{escape(sec.heading)}[/bold underline]  ({sec_pct}% {badge})")
         console.print(Markdown(sec.content_markdown))
 
         src_table = Table(box=box.SIMPLE, show_header=True, header_style="dim")
@@ -78,8 +91,8 @@ def _render_report_to_console(report: ResearchReport) -> None:
             src = source_map.get(sid)
             if src:
                 src_table.add_row(
-                    sid,
-                    f"{src.title[:70]} ({src.domain})",
+                    escape(sid),
+                    f"{escape(src.title[:70])} ({escape(src.domain)})",
                     src.authority_tier.value,
                     "CACHED" if src.from_cache else "LIVE",
                 )
@@ -91,17 +104,17 @@ def _render_report_to_console(report: ResearchReport) -> None:
             status = "[green]RESOLVED[/green]" if k.resolved else "[red]UNRESOLVED DEBATE[/red]"
             body = (
                 f"[bold]Type:[/bold] `{k.conflict_type.value}`  |  [bold]Status:[/bold] {status}\n"
-                f"[bold cyan]Side A ({', '.join(k.claim_a_ids)}):[/bold cyan] {k.side_a_summary}\n"
-                f"[bold yellow]Side B ({', '.join(k.claim_b_ids)}):[/bold yellow] {k.side_b_summary}\n"
-                f"[bold]Analysis:[/bold] {k.explanation}"
+                f"[bold cyan]Side A ({escape(', '.join(k.claim_a_ids))}):[/bold cyan] {escape(k.side_a_summary)}\n"
+                f"[bold yellow]Side B ({escape(', '.join(k.claim_b_ids))}):[/bold yellow] {escape(k.side_b_summary)}\n"
+                f"[bold]Analysis:[/bold] {escape(k.explanation)}"
             )
             if k.resolution_verdict:
-                body += f"\n[bold green]Verdict:[/bold green] {k.resolution_verdict}"
-            console.print(Panel(body, title=f"{k.conflict_id}: {k.topic}", border_style="red"))
+                body += f"\n[bold green]Verdict:[/bold green] {escape(k.resolution_verdict)}"
+            console.print(Panel(body, title=f"{escape(k.conflict_id)}: {escape(k.topic)}", border_style="red"))
 
     console.print(
         f"\n[dim]Tip: Inspect every step & verified quote offline with:[/dim] "
-        f"[bold cyan]evidentia inspect {report.run_id}[/bold cyan]"
+        f"[bold cyan]evidentia inspect {escape(report.run_id)}[/bold cyan]"
     )
 
 
@@ -122,22 +135,22 @@ def doctor() -> None:
     table.add_row(
         "Google Gemini (Primary Deep LLM)",
         _status(bool(settings.gemini_api_key.strip()), optional=True),
-        f"Model: {settings.gemini_model} — Free key: https://aistudio.google.com/apikey",
+        f"Model: {escape(settings.gemini_model)} — Free key: https://aistudio.google.com/apikey",
     )
     table.add_row(
         "Groq (Fast Extractor LLM)",
         _status(bool(settings.groq_api_key.strip()), optional=True),
-        f"Model: {settings.groq_model} — Free key: https://console.groq.com/keys",
+        f"Model: {escape(settings.groq_model)} — Free key: https://console.groq.com/keys",
     )
     table.add_row(
         "OpenRouter (:free Fallback)",
         _status(bool(settings.openrouter_api_key.strip()), optional=True),
-        f"Model: {settings.openrouter_model} — Free key: https://openrouter.ai/keys",
+        f"Model: {escape(settings.openrouter_model)} — Free key: https://openrouter.ai/keys",
     )
     table.add_row(
         "Ollama (Optional Local Offline)",
         _status(bool(settings.ollama_base_url.strip()), optional=True),
-        settings.ollama_base_url or "Not configured (optional)",
+        escape(settings.ollama_base_url) or "Not configured (optional)",
     )
     table.add_row(
         "Tavily Web Search (1,000/mo free)",
@@ -152,7 +165,7 @@ def doctor() -> None:
     table.add_row(
         "SQLite Cache & Trace Store",
         "[bold green]READY[/bold green]",
-        str(settings.db_path.resolve()),
+        escape(str(settings.db_path.resolve())),
     )
     console.print(table)
 
@@ -172,7 +185,7 @@ def doctor() -> None:
 @app.command()
 def research(
     topic: str = typer.Argument(..., help="Research topic or question to investigate."),
-    depth: str = typer.Option("standard", help="Research depth: quick | standard | deep"),
+    depth: str = typer.Option("standard", callback=_validate_research_depth, help="Research depth: quick | standard | deep"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass SQLite cache and force fresh fetches."),
     no_skeptic: bool = typer.Option(False, "--no-skeptic", help="Disable the Adversarial Red-Team Skeptic."),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Save full Markdown dossier to a file."),
@@ -188,15 +201,15 @@ def research(
     def _on_event(ev: ProgressEvent) -> None:
         style = STAGE_STYLE.get(ev.stage, "white")
         if ev.event_type == "stage_start":
-            console.print(f"[{style}]>>> [{ev.stage.upper()}][/{style}] {ev.message}")
+            console.print(f"[{style}]>>> [{escape(ev.stage.upper())}][/{style}] {escape(ev.message)}")
         elif ev.event_type == "step_logged" and ev.step:
             cache_badge = " [bold green][CACHED][/bold green]" if ev.step.cache_hit else ""
             console.print(
-                f"    [dim]#{ev.step.step_index:02d}[/dim] [{style}]{ev.step.action}[/{style}]{cache_badge} "
-                f"-> {ev.step.output_summary} [dim]({ev.step.duration_ms}ms)[/dim]"
+                f"    [dim]#{ev.step.step_index:02d}[/dim] [{style}]{escape(ev.step.action)}[/{style}]{cache_badge} "
+                f"-> {escape(ev.step.output_summary)} [dim]({ev.step.duration_ms}ms)[/dim]"
             )
         elif ev.event_type == "conflict_found":
-            console.print(f"    [bold red]! {ev.message}[/bold red]")
+            console.print(f"    [bold red]! {escape(ev.message)}[/bold red]")
 
     report = asyncio.run(
         pipeline.run(
@@ -213,11 +226,11 @@ def research(
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.markdown, encoding="utf-8")
-        console.print(f"\n[green]Saved Markdown report to:[/green] {out.resolve()}")
+        console.print(f"\n[green]Saved Markdown report to:[/green] {escape(str(out.resolve()))}")
 
 
 @app.command()
-def runs(limit: int = typer.Option(15, help="Max runs to display.")) -> None:
+def runs(limit: int = typer.Option(15, min=1, max=200, help="Max runs to display.")) -> None:
     """List past research runs stored in SQLite."""
     settings = get_settings()
     store = TraceStore(Database(settings.db_path))
@@ -239,9 +252,9 @@ def runs(limit: int = typer.Option(15, help="Max runs to display.")) -> None:
     for r in rows:
         pct = f"{int(round(r['overall_consensus'] * 100))}%"
         table.add_row(
-            r["run_id"],
-            r["topic"][:55],
-            r["depth"],
+            escape(r["run_id"]),
+            escape(r["topic"][:55]),
+            escape(r["depth"]),
             pct,
             str(r["sources_count"]),
             str(r["conflicts_count"]),
@@ -268,13 +281,13 @@ def inspect(
 
     report = store.get_report(run_id)
     if report is None:
-        console.print(f"[red]Run `{run_id}` not found.[/red]")
+        console.print(f"[red]Run `{escape(run_id)}` not found.[/red]")
         raise typer.Exit(code=1)
 
     console.print(
         Panel(
-            f"[bold]{report.topic}[/bold]\n"
-            f"Run ID: [cyan]{report.run_id}[/cyan] | Providers: {', '.join(report.metrics.providers_used) or 'n/a'} | "
+            f"[bold]{escape(report.topic)}[/bold]\n"
+            f"Run ID: [cyan]{escape(report.run_id)}[/cyan] | Providers: {escape(', '.join(report.metrics.providers_used)) or 'n/a'} | "
             f"Tokens: {report.metrics.total_input_tokens} in / {report.metrics.total_output_tokens} out",
             title="STEP-BY-STEP TRACE INSPECTOR (OFFLINE · $0)",
             border_style="cyan",
@@ -294,10 +307,10 @@ def inspect(
         style = STAGE_STYLE.get(st.stage, "white")
         step_table.add_row(
             str(st.step_index),
-            f"[{style}]{st.stage}[/{style}]",
-            st.action,
-            st.input_summary[:45],
-            st.output_summary[:55],
+            f"[{style}]{escape(st.stage)}[/{style}]",
+            escape(st.action),
+            escape(st.input_summary[:45]),
+            escape(st.output_summary[:55]),
             "[green]HIT[/green]" if st.cache_hit else "MISS",
             str(st.duration_ms),
         )
@@ -313,19 +326,19 @@ def inspect(
         for c in report.evidence_graph.claims:
             v_badge = "[green]VERIFIED[/green]" if c.quote_verified else "[yellow]UNVERIFIED[/yellow]"
             claim_table.add_row(
-                c.claim_id,
-                c.source_id,
+                escape(c.claim_id),
+                escape(c.source_id),
                 v_badge,
-                c.topic_cluster[:16],
-                f"{c.statement}\n[dim]\"{c.verbatim_quote[:110]}\"[/dim]",
+                escape(c.topic_cluster[:16]),
+                f"{escape(c.statement)}\n[dim]\"{escape(c.verbatim_quote[:110])}\"[/dim]",
             )
         console.print(claim_table)
 
 
 @app.command(name="eval")
 def run_eval(
-    limit: int = typer.Option(3, help="Number of benchmark questions to run."),
-    depth: str = typer.Option("quick", help="Research depth during eval: quick | standard"),
+    limit: int = typer.Option(3, min=1, max=10, help="Number of benchmark questions to run."),
+    depth: str = typer.Option("quick", callback=_validate_eval_depth, help="Research depth during eval: quick | standard"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass cache during benchmark run."),
     list_only: bool = typer.Option(False, "--list", help="List available known-answer benchmark cases without running."),
 ) -> None:
@@ -374,7 +387,7 @@ def run_eval(
             f"{int(r.deterministic.citation_integrity_rate * 100)}%",
             f"{int(r.deterministic.quote_verification_rate * 100)}%",
             "[green]PASS[/green]" if r.contradiction_match else "[red]MISS[/red]",
-            r.run_id,
+            escape(r.run_id),
         )
     console.print(table)
 
@@ -413,7 +426,7 @@ def serve(
     """Start the FastAPI backend and the Evidentia web workbench."""
     import uvicorn
 
-    console.print(f"[bold green]Starting EVIDENTIA Investigative Workbench at http://{host}:{port}[/bold green]")
+    console.print(f"[bold green]Starting EVIDENTIA Investigative Workbench at http://{escape(host)}:{port}[/bold green]")
     console.print("[dim]Open that URL in your browser and click 'Open the example report' or ask a question.[/dim]")
     uvicorn.run("evidentia.api.server:app", host=host, port=port, reload=False)
 

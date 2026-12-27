@@ -1,0 +1,42 @@
+name: Offline verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install locked Python dependencies
+        run: |
+          python -m pip install uv==0.13.15
+          uv sync --locked --extra dev
+      - name: Offline Python tests and CLI smoke
+        run: |
+          uv run --locked --extra dev python -m pytest -q
+          uv run --locked --extra dev evidentia --help
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Frontend regression tests and production build
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run build
+      - name: Confirm packaged workbench is up to date
+        run: |
+          git diff --exit-code -- src/evidentia/api/static
+          test -z "$(git ls-files --others --exclude-standard src/evidentia/api/static)"

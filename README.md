@@ -1,9 +1,9 @@
 # AI Research Agent - Adversarial Evidence-Graph AI Research Engine
 
-A **$0-cost, no-credit-card** AI research assistant with a CLI and an interactive **web workbench** for reading cited, cross-checked reports.
+An AI research assistant designed around free provider tiers, with a CLI and an interactive **web workbench** for reading cited, cross-checked reports. Provider availability, quotas and billing policies can change; check your account before running live research or evaluations. The offline example and local regression suite do not require provider keys.
 
 ## What Makes This Agent Different
-- **Atomic Claim Decomposition + Verbatim Receipt Verification**: Extracts granular claims with exact quotes and programmatically checks quotes against cached source text so the model cannot fabricate what a source said.
+- **Atomic Claim Decomposition + Verbatim Receipt Verification**: Extracts granular claims and checks whole-token receipts against retrieved or cached source text, retaining meaningful numeric punctuation. This detects many altered quotes, but does not prove that a source is true, that the quoted passage entails the claim, or that a summary is complete.
 - **Adversarial "Red-Team Skeptic" Loop**: Deliberately generates counter-queries to hunt for conflicting evidence, outdated assumptions, and limitations.
 - **Signed Evidence Graph & Conflict Dossiers**: Maps `SUPPORTS (+)`, `CONTRADICTS (-)`, `SUPERSEDES`, and `NUANCES` edges across sources, classifies *why* sources disagree, and runs primary-source tie-breaker searches.
 - **3-Layer SQLite Cache & Full Step Traceability**: Caches search results, cleaned web pages, and every research step locally (`data/evidentia.db`) to minimize free API usage and allow instant offline inspection (`evidentia inspect <run_id>`).
@@ -45,6 +45,47 @@ A **$0-cost, no-credit-card** AI research assistant with a CLI and an interactiv
 - **Cited reports**: every `[S#]` citation is a clickable chip that shows the exact supporting quote and whether it was confirmed on the page; **Read in source** opens the retrieved text with every quote highlighted.
 - **Disagreements side by side**: each conflict shows both views, the sources behind them, why they differ, and whether it was resolved.
 - **Live progress you can leave**: runs have their own URL (`/runs/<id>`). Refreshing or reconnecting resumes the progress stream, and **Stop** cancels a run.
-- **Export and share**: download Markdown, print or save as PDF, or copy a link to the report.
+- **Export and share**: download Markdown, print or save as PDF, or copy a local link to a report stored in this instance.
 - **History and Quality**: reopen or delete saved reports offline, and run the benchmark checks from the browser.
 - **Light, dark, or system theme** with four accent colours, keyboard shortcuts (`/` focuses the question box), and a mobile layout.
+
+## Local verification (no live provider calls)
+
+The existing pip setup still works. For reproducible dependencies use the committed
+Python lockfile with [uv](https://docs.astral.sh/uv/), and the committed npm lockfile:
+```bash
+uv sync --locked --extra dev
+uv run --locked --extra dev python -m pytest -q
+uv run --locked --extra dev evidentia --help
+
+cd web
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+npm run build
+```
+
+The test suite clears provider credential variables and blocks external Python DNS
+and socket connections. It uses fake providers, temporary SQLite databases and
+mock transports. It does **not** benchmark live provider availability, model quality
+or real browser behavior. The frontend regression tests use Node 24's TypeScript
+support; building also type-checks and regenerates the packaged workbench assets.
+
+A manually triggered **Offline verification** GitHub Actions workflow is provided
+for the same checks. It does not run automatically (to conserve Actions usage) or
+upload artifacts. Run it explicitly when hosted verification is desired.
+
+## Security and reliability boundaries
+
+- The workbench is designed for local use. Saved reports and in-flight progress live in
+  local SQLite and process memory respectively; a server restart cannot resume an
+  in-flight provider request. A copied local link does not publish the report.
+- Untrusted page fetches use validated public addresses, pin each TCP connection
+  to an accepted IP while retaining the logical HTTP Host and TLS hostname, and
+  revalidate redirects. Environment proxies and unexpectedly compressed responses
+  are not used for such fetches; some sites may therefore be unavailable. HTTP and
+  PDF content is capped; these measures are defense in depth, not a guarantee against
+  every network, parser or prompt-injection risk.
+- Consensus and authority tiers are heuristic evidence indicators, not
+  calibrated probabilities or independent assessments of truth. A verified
+  receipt is not by itself proof of a claim. If no usable claims are obtained,
+  research fails explicitly rather than generating a purported sourced conclusion.
