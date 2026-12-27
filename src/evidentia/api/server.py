@@ -158,7 +158,12 @@ async def security_middleware(request: Request, call_next):
                 )
             )
 
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        return _apply_security_headers(
+            JSONResponse(status_code=500, content={"detail": "Internal server error"})
+        )
 
     # 3. Security headers on every response
     return _apply_security_headers(response)
