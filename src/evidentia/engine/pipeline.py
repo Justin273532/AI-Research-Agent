@@ -201,7 +201,7 @@ class ResearchPipeline:
 
         # Hydrate & clean top unique sources
         h_start = time.perf_counter()
-        initial_cap = max(3, max_sources - (3 if skeptic_enabled else 0))
+        initial_cap = min(max_sources, max(3, max_sources - (3 if skeptic_enabled else 0)))
         sources, p_hits = await self.retrieval.hydrate_sources(
             all_hits, max_sources=initial_cap, use_cache=use_cache
         )
@@ -367,7 +367,8 @@ class ResearchPipeline:
         # ======================================================================
         unresolved_with_query = [c for c in graph.conflicts if not c.resolved and c.tie_breaker_query]
         max_tie_breakers = 1 if depth == "quick" else 2
-        if unresolved_with_query:
+        remaining_slots = max(0, max_sources - len(sources))
+        if unresolved_with_query and remaining_slots > 0:
             tb_groups: list[list[SearchResult]] = []
             for target_conflict in unresolved_with_query[:max_tie_breakers]:
                 tb_query = target_conflict.tie_breaker_query or target_conflict.topic
@@ -407,7 +408,7 @@ class ResearchPipeline:
             existing_urls = {canonicalize_url(s.url) for s in sources}
             tb_sources, tb_p_hits = await self.retrieval.hydrate_sources(
                 rank_search_hits(tb_groups),
-                max_sources=3,
+                max_sources=min(3, remaining_slots),
                 use_cache=use_cache,
                 existing_urls=existing_urls,
                 start_index=len(sources) + 1,
@@ -435,32 +436,33 @@ class ResearchPipeline:
                     metadata={"errors": [{"source_id": sid, "error": msg} for sid, msg in tb_batch.errors]},
                 )
 
-                # Re-run graph arbitration explicitly passing prior conflicts for resolution
-                g2_start = time.perf_counter()
-                prior_conflicts = list(graph.conflicts)
-                graph, g2_resp = await build_evidence_graph(
-                    self.router, topic, claims, sources, prior_conflicts=prior_conflicts
-                )
-                resolved_now = sum(1 for c in graph.conflicts if c.resolved)
-                await record_step(
-                    stage="graph",
-                    action="Re-arbitrate Evidence Graph with tie-breakers",
-                    input_summary=f"{len(claims)} claims, {len(prior_conflicts)} prior conflicts",
-                    output_summary=f"{len(graph.edges)} edges, {len(graph.conflicts)} conflicts ({resolved_now} resolved)",
-                    provider=f"{g2_resp.provider}:{g2_resp.model}" if g2_resp else "",
-                    duration_ms=int((time.perf_counter() - g2_start) * 1000),
-                )
-                for conflict in graph.conflicts:
-                    await self._emit(
-                        on_progress,
-                        ProgressEvent(
-                            run_id=run_id,
-                            event_type="conflict_found",
-                            stage="graph",
-                            message=f"Updated Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
-                            payload=conflict.model_dump(),
-                        ),
+                if tb_claims:
+                    # Re-run graph arbitration explicitly passing prior conflicts for resolution
+                    g2_start = time.perf_counter()
+                    prior_conflicts = list(graph.conflicts)
+                    graph, g2_resp = await build_evidence_graph(
+                        self.router, topic, claims, sources, prior_conflicts=prior_conflicts
                     )
+                    resolved_now = sum(1 for c in graph.conflicts if c.resolved)
+                    await record_step(
+                        stage="graph",
+                        action="Re-arbitrate Evidence Graph with tie-breakers",
+                        input_summary=f"{len(claims)} claims, {len(prior_conflicts)} prior conflicts",
+                        output_summary=f"{len(graph.edges)} edges, {len(graph.conflicts)} conflicts ({resolved_now} resolved)",
+                        provider=f"{g2_resp.provider}:{g2_resp.model}" if g2_resp else "",
+                        duration_ms=int((time.perf_counter() - g2_start) * 1000),
+                    )
+                    for conflict in graph.conflicts:
+                        await self._emit(
+                            on_progress,
+                            ProgressEvent(
+                                run_id=run_id,
+                                event_type="conflict_found",
+                                stage="graph",
+                                message=f"Updated Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
+                                payload=conflict.model_dump(),
+                            ),
+                        )
 
         # ======================================================================
         # STAGE 7: Grounded Report Synthesis & SQLite Persistence
@@ -469,6 +471,8 @@ class ResearchPipeline:
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="synthesize", message="Compiling grounded report with section-level sources..."),
         )
+        if not graph.claims:
+            raise RuntimeError("Insufficient evidence: no claims could be extracted from retrieved sources.")
         w_start = time.perf_counter()
         summary, sections, overall_consensus, w_resp, removed_citations = await synthesize_report_sections(
             self.router, topic, sources, graph

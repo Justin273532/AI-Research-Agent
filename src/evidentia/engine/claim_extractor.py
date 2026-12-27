@@ -63,11 +63,15 @@ async def extract_claims_for_source(
     relevance_query = " ".join([topic, *target_clusters])
     focused_body = select_relevant_passages(body, relevance_query, max_chars=5500)
     framed_source = wrap_untrusted_content("untrusted_source_text", focused_body, max_chars=5600)
+    framed_metadata = wrap_untrusted_content(
+        "untrusted_source_text",
+        f"Source Title: {source.title}\nPublished Date: {source.published_date or 'unknown'}",
+        max_chars=1000,
+    )
     user_prompt = (
         f"Research Topic: {topic}\n"
         f"Source ID: {source.source_id}\n"
-        f"Source Title: {source.title}\n"
-        f"Published Date: {source.published_date or 'unknown'}\n\n"
+        f"SOURCE METADATA:\n{framed_metadata}\n\n"
         f"SOURCE TEXT:\n{framed_source}"
     )
 

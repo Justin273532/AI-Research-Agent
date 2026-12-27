@@ -19,7 +19,7 @@ from evidentia.models.schemas import (
 
 _INLINE_CITATION_RE = re.compile(r"\[(S\d+)\]")
 # Matches bracket groups that contain only source IDs, e.g. "[S1]", "[S1, S3]", "[S2; S9]"
-_CITATION_GROUP_RE = re.compile(r"\s?\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
+_CITATION_GROUP_RE = re.compile(r"[ \t]?\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
 
 
 def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[str, list[str]]:
@@ -162,7 +162,7 @@ async def synthesize_report_sections(
     for idx, sec in enumerate(draft.sections, start=1):
         content, removed = sanitize_inline_citations(sec.content_markdown, valid_source_ids)
         removed_citations.extend(removed)
-        sec_claim_ids = [cid for cid in sec.claim_ids if cid in valid_claim_ids]
+        sec_claim_ids = list(dict.fromkeys(cid for cid in sec.claim_ids if cid in valid_claim_ids))
         sec_source_ids = [sid for sid in sec.source_ids if sid in valid_source_ids]
         # Reconcile every valid inline [S#] citation in prose with sec.source_ids
         for cited_sid in _INLINE_CITATION_RE.findall(content):
@@ -184,7 +184,7 @@ async def synthesize_report_sections(
         sec_score = (
             compute_consensus_score(sec_claims, graph.edges, sec_conflicts)
             if sec_claims
-            else compute_consensus_score(graph.claims, graph.edges, graph.conflicts)
+            else 0.0
         )
         sections.append(
             ReportSection(
