@@ -9,11 +9,10 @@ from pathlib import Path
 import time
 import uuid
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -23,7 +22,14 @@ from evidentia.engine.context import today_iso
 from evidentia.engine.pipeline import ResearchPipeline
 from evidentia.evals.runner import load_benchmarks, run_eval_suite
 from evidentia.models.events import ProgressEvent
-from evidentia.security import is_valid_identifier, redact_secrets, sanitize_untrusted_text
+from evidentia.security import (
+    ALLOWED_LOCAL_REQUEST_HOSTS,
+    is_allowed_local_origin,
+    is_valid_identifier,
+    parse_allowed_local_host_header,
+    redact_secrets,
+    sanitize_untrusted_text,
+)
 from evidentia.storage.cache import ResearchCache
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
@@ -34,15 +40,17 @@ app = FastAPI(
     description="Adversarial Evidence-Graph AI Research Engine API",
 )
 
-_ALLOWED_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+_ALLOWED_LOCAL_HOSTS = ALLOWED_LOCAL_REQUEST_HOSTS
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://[::1]:5173",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
+        "http://[::1]:8000",
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
@@ -82,14 +90,6 @@ def _spawn_background(coro: Any) -> asyncio.Task[Any]:
     return task
 
 
-def _extract_host_only(host_header: str) -> str:
-    raw = (host_header or "").strip().lower()
-    if raw.startswith("["):
-        end = raw.find("]")
-        return raw[1:end] if end != -1 else raw
-    return raw.split(":", 1)[0]
-
-
 def _check_write_rate_limit(client_ip: str) -> bool:
     now = time.monotonic()
     bucket = _write_timestamps.setdefault(client_ip, deque())
@@ -112,35 +112,22 @@ def _configured_secrets(settings: Settings) -> list[str]:
 
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
-    # 1. Host header check blocks DNS rebinding attacks against localhost
-    host = _extract_host_only(request.headers.get("host", ""))
-    if host and host not in _ALLOWED_LOCAL_HOSTS:
+    # 1. Host header check blocks DNS rebinding and malformed Host requests against localhost
+    host_headers = request.headers.getlist("host")
+    if len(host_headers) != 1 or parse_allowed_local_host_header(host_headers[0]) is None:
         return JSONResponse(status_code=403, content={"detail": "Forbidden host header"})
 
     # 2. CSRF / Cross-Site guard on state-changing requests
     if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch_site == "cross-site":
+        sec_fetch_sites = [v.strip().lower() for v in request.headers.getlist("sec-fetch-site")]
+        if "cross-site" in sec_fetch_sites:
             return JSONResponse(status_code=403, content={"detail": "Cross-site requests are blocked"})
 
-        origin = (request.headers.get("origin") or "").strip()
-        if origin:
-            try:
-                parsed_origin = urlparse(origin)
-                origin_host = (parsed_origin.hostname or "").strip().lower()
-                valid_origin = (
-                    parsed_origin.scheme in {"http", "https"}
-                    and origin_host in _ALLOWED_LOCAL_HOSTS
-                    and parsed_origin.username is None
-                    and parsed_origin.password is None
-                    and not (parsed_origin.path or parsed_origin.params or parsed_origin.query or parsed_origin.fragment)
-                )
-                # Accessing .port validates malformed/non-numeric ports as well.
-                _ = parsed_origin.port
-            except ValueError:
-                valid_origin = False
-            if not valid_origin:
-                return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
+        origin_headers = request.headers.getlist("origin")
+        if len(origin_headers) > 1 or (
+            len(origin_headers) == 1 and not is_allowed_local_origin(origin_headers[0])
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
 
         client_ip = request.client.host if request.client else "local"
         if not _check_write_rate_limit(client_ip):
