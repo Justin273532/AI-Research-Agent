@@ -14,6 +14,174 @@ from typing import Any
 from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse
 from evidentia.security import redact_secrets
 
+_RETRYABLE_HINTS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "rate",
+    "timeout",
+    "resource_exhausted",
+    "deadline_exceeded",
+)
+
+
+def _is_retryable_provider_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(hint in lowered for hint in _RETRYABLE_HINTS)
+
+
+def _safe_token_count(usage: Any, attr: str) -> int:
+    if usage is None:
+        return 0
+    raw = getattr(usage, attr, 0)
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, value)
+
+
+def _extract_openai_content_text(content: Any) -> tuple[str | None, bool]:
+    """Return (non_empty_text_or_None, shape_valid) for OpenAI-compatible message.content."""
+    if content is None:
+        return None, True
+    if isinstance(content, str):
+        return (content if content.strip() else None), True
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") not in (None, "text", "output_text"):
+                    continue
+                val = part.get("text")
+            else:
+                ptype = getattr(part, "type", None)
+                if ptype not in (None, "text", "output_text"):
+                    continue
+                val = getattr(part, "text", None)
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                return None, False
+            if val.strip():
+                parts.append(val)
+        joined = "".join(parts)
+        return (joined if joined.strip() else None), True
+    return None, False
+
+
+def _extract_openai_completion_text(provider_name: str, completion: Any, api_key: str) -> str:
+    """Validate an OpenAI-compatible completion payload and return non-empty text."""
+    if completion is None or not hasattr(completion, "choices"):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: missing 'choices'.", [api_key]),
+            retryable=False,
+        )
+    choices = completion.choices
+    if choices is None:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned null 'choices' in completion response.", [api_key]),
+            retryable=True,
+        )
+    if not isinstance(choices, (list, tuple)):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets(
+                f"Invalid completion response shape: 'choices' is {type(choices).__name__}.",
+                [api_key],
+            ),
+            retryable=False,
+        )
+    if len(choices) == 0:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned an empty 'choices' list.", [api_key]),
+            retryable=True,
+        )
+
+    first = choices[0]
+    if first is None or not hasattr(first, "message"):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: first choice missing 'message'.", [api_key]),
+            retryable=False,
+        )
+    message = first.message
+    if message is None or not hasattr(message, "content"):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: choice message missing 'content'.", [api_key]),
+            retryable=False,
+        )
+
+    text, shape_valid = _extract_openai_content_text(message.content)
+    if not shape_valid:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets(
+                f"Invalid completion response shape: unsupported content type {type(message.content).__name__}.",
+                [api_key],
+            ),
+            retryable=False,
+        )
+    if not text:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned empty completion content.", [api_key]),
+            retryable=True,
+        )
+    return text
+
+
+def _extract_gemini_response_text(provider_name: str, response: Any, api_key: str) -> str:
+    """Validate a Gemini SDK response object and return non-empty text."""
+    if response is None:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned an empty response object.", [api_key]),
+            retryable=True,
+        )
+    if not hasattr(response, "text"):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid Gemini response shape: missing 'text' attribute.", [api_key]),
+            retryable=False,
+        )
+    try:
+        raw_text = response.text
+    except Exception as exc:
+        msg = redact_secrets(f"Failed to read Gemini response text: {exc}", [api_key])
+        raise LLMProviderError(provider_name, msg, retryable=True) from exc
+
+    if raw_text is None:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned empty completion text.", [api_key]),
+            retryable=True,
+        )
+    if not isinstance(raw_text, str):
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets(
+                f"Invalid Gemini response shape: 'text' is {type(raw_text).__name__}.",
+                [api_key],
+            ),
+            retryable=False,
+        )
+    if not raw_text.strip():
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Provider returned blank completion text.", [api_key]),
+            retryable=True,
+        )
+    return raw_text
+
 
 class GeminiProvider(BaseLLMProvider):
     """Google Gemini API via official `google-genai` SDK (free via Google AI Studio)."""
@@ -74,17 +242,15 @@ class GeminiProvider(BaseLLMProvider):
             response = await asyncio.to_thread(_call)
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
-            retryable = any(
-                code in msg
-                for code in ("429", "503", "504", "500", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "timeout", "Timeout")
-            )
-            raise LLMProviderError(self.name, msg, retryable=retryable) from exc
+            raise LLMProviderError(
+                self.name, msg, retryable=_is_retryable_provider_error(msg)
+            ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-        text = getattr(response, "text", None) or ""
+        text = _extract_gemini_response_text(self.name, response, self.api_key)
         usage = getattr(response, "usage_metadata", None)
-        input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-        output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+        input_tokens = _safe_token_count(usage, "prompt_token_count")
+        output_tokens = _safe_token_count(usage, "candidates_token_count")
 
         return LLMResponse(
             text=text,
@@ -136,7 +302,11 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         temperature: float = 0.2,
     ) -> LLMResponse:
         start = time.perf_counter()
-        client = self._get_client()
+        try:
+            client = self._get_client()
+        except Exception as exc:
+            msg = redact_secrets(str(exc), [self.api_key])
+            raise LLMProviderError(self.name, msg, retryable=False) from exc
 
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -159,18 +329,22 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 try:
                     completion = await client.chat.completions.create(**kwargs)
                 except Exception as retry_exc:
+                    retry_msg = redact_secrets(str(retry_exc), [self.api_key])
                     raise LLMProviderError(
-                        self.name, redact_secrets(str(retry_exc), [self.api_key]), retryable=True
+                        self.name,
+                        retry_msg,
+                        retryable=_is_retryable_provider_error(retry_msg),
                     ) from retry_exc
             else:
-                retryable = any(code in msg for code in ("429", "502", "503", "500", "rate", "timeout", "Timeout"))
-                raise LLMProviderError(self.name, msg, retryable=retryable) from exc
+                raise LLMProviderError(
+                    self.name, msg, retryable=_is_retryable_provider_error(msg)
+                ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-        text = completion.choices[0].message.content or ""
+        text = _extract_openai_completion_text(self.name, completion, self.api_key)
         usage = getattr(completion, "usage", None)
-        input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        input_tokens = _safe_token_count(usage, "prompt_tokens")
+        output_tokens = _safe_token_count(usage, "completion_tokens")
 
         return LLMResponse(
             text=text,
