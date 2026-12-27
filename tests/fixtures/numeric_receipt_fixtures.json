@@ -1,0 +1,391 @@
+{
+  "tokenization_cases": [
+    {
+      "name": "signs_and_decimals",
+      "text": "Values: -50, +50, −50, - 50, ±50, 50.1, .50, 50,000, 50 000, 1.5e-3.",
+      "expected_tokens": ["values", "-50", "+50", "−50", "- 50", "±50", "50.1", ".50", "50,000", "50 000", "1.5e-3"]
+    },
+    {
+      "name": "currency_prefixes_and_suffixes",
+      "text": "Prices: $50, €50, £50, ¥50, ₹50, US$50, -$50, $-50, $ 50, 50$, 50 €, $1.5B.",
+      "expected_tokens": ["prices", "$50", "€50", "£50", "¥50", "₹50", "us$50", "-$50", "$-50", "$ 50", "50$", "50 €", "$1.5b"]
+    },
+    {
+      "name": "ranges_and_tolerances",
+      "text": "Ranges: 50–100, 50-100, 50—100, 50 - 100, 50 – 100, 50~100, 50 ± 5, $50–$100, 50%–60%, 50–60%, -10–-5.",
+      "expected_tokens": ["ranges", "50–100", "50-100", "50—100", "50 - 100", "50 – 100", "50~100", "50 ± 5", "$50–$100", "50%–60%", "50–60%", "-10–-5"]
+    },
+    {
+      "name": "ratios_and_fractions",
+      "text": "Ratios: 50/100, 50 / 100, 50⁄100, 3/4, 50:100, 50 : 100, 50∶100, 1:2:3.",
+      "expected_tokens": ["ratios", "50/100", "50 / 100", "50⁄100", "3/4", "50:100", "50 : 100", "50∶100", "1:2:3"]
+    },
+    {
+      "name": "prose_boundaries_preserved",
+      "text": "In 2025: 500 prototypes achieved 400 Wh/kg. Budget was 50. $100 was spent. 50+ sites. $50 + $100. COVID-19 fell 50%.",
+      "expected_tokens": ["in", "2025", "500", "prototypes", "achieved", "400", "wh", "kg", "budget", "was", "50", "$100", "was", "spent", "50+", "sites", "$50", "+ $100", "covid", "19", "fell", "50%"]
+    }
+  ],
+  "receipt_cases": [
+    {
+      "category": "sign",
+      "source": "At trial end, the rate was -50.",
+      "quote": "the rate was -50",
+      "expected_match": true,
+      "expected_slice": "the rate was -50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "sign",
+      "source": "At trial end, the rate was -50.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "sign",
+      "source": "At trial end, the rate was ±50.",
+      "quote": "the rate was ±50",
+      "expected_match": true,
+      "expected_slice": "the rate was ±50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "sign",
+      "source": "At trial end, the rate was ±50.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "decimal",
+      "source": "At trial end, the rate was 50.1.",
+      "quote": "the rate was 50.1",
+      "expected_match": true,
+      "expected_slice": "the rate was 50.1",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "decimal",
+      "source": "At trial end, the rate was 50.1.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "decimal",
+      "source": "The measured error was 1.5e-3.",
+      "quote": "the measured error was 1.5e-3",
+      "expected_match": true,
+      "expected_slice": "The measured error was 1.5e-3",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "decimal",
+      "source": "The measured error was 1.5e-3.",
+      "quote": "the measured error was 1.5",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["1.5"]
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50%.",
+      "quote": "the rate was 50%",
+      "expected_match": true,
+      "expected_slice": "the rate was 50%",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50%.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "currency",
+      "source": "The unit cost was $50.",
+      "quote": "the unit cost was $50",
+      "expected_match": true,
+      "expected_slice": "The unit cost was $50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "currency",
+      "source": "The unit cost was $50.",
+      "quote": "the unit cost was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "currency",
+      "source": "The unit cost was $50.",
+      "quote": "the unit cost was €50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["€50"]
+    },
+    {
+      "category": "currency",
+      "source": "The net change was -$50.",
+      "quote": "the net change was -$50",
+      "expected_match": true,
+      "expected_slice": "The net change was -$50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "currency",
+      "source": "The net change was -$50.",
+      "quote": "the net change was $50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["$50"]
+    },
+    {
+      "category": "currency",
+      "source": "The unit price was US$50.",
+      "quote": "the unit price was us$50",
+      "expected_match": true,
+      "expected_slice": "The unit price was US$50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "currency",
+      "source": "The unit price was US$50.",
+      "quote": "the unit price was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "currency",
+      "source": "The ticket price was 50 €.",
+      "quote": "the ticket price was 50 €",
+      "expected_match": true,
+      "expected_slice": "The ticket price was 50 €",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "currency",
+      "source": "The ticket price was 50 €.",
+      "quote": "the ticket price was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "currency",
+      "source": "Total funding reached $1.5B.",
+      "quote": "total funding reached $1.5b",
+      "expected_match": true,
+      "expected_slice": "Total funding reached $1.5B",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "currency",
+      "source": "Total funding reached $1.5B.",
+      "quote": "total funding reached 1.5",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["1.5"]
+    },
+    {
+      "category": "range",
+      "source": "The reported rate was 50–100.",
+      "quote": "the reported rate was 50–100",
+      "expected_match": true,
+      "expected_slice": "The reported rate was 50–100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "range",
+      "source": "The reported rate was 50–100.",
+      "quote": "the reported rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "range",
+      "source": "The reported rate was 50–100.",
+      "quote": "the reported rate was 100",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["100"]
+    },
+    {
+      "category": "range",
+      "source": "The reported rate was 50-100.",
+      "quote": "the reported rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "range",
+      "source": "The reported rate was 50-100.",
+      "quote": "the reported rate was -100",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["-100"]
+    },
+    {
+      "category": "range",
+      "source": "The price range was $50–$100.",
+      "quote": "the price range was $50–$100",
+      "expected_match": true,
+      "expected_slice": "The price range was $50–$100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "range",
+      "source": "The price range was $50–$100.",
+      "quote": "the price range was $50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["$50"]
+    },
+    {
+      "category": "range",
+      "source": "The share range was 50%–60%.",
+      "quote": "the share range was 50%–60%",
+      "expected_match": true,
+      "expected_slice": "The share range was 50%–60%",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "range",
+      "source": "The share range was 50%–60%.",
+      "quote": "the share range was 50%",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50%"]
+    },
+    {
+      "category": "range",
+      "source": "The measurement was 50 ± 5.",
+      "quote": "the measurement was 50 ± 5",
+      "expected_match": true,
+      "expected_slice": "The measurement was 50 ± 5",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "range",
+      "source": "The measurement was 50 ± 5.",
+      "quote": "the measurement was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50/100.",
+      "quote": "the pass rate was 50/100",
+      "expected_match": true,
+      "expected_slice": "The pass rate was 50/100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50/100.",
+      "quote": "the pass rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50 / 100.",
+      "quote": "the pass rate was 50 / 100",
+      "expected_match": true,
+      "expected_slice": "The pass rate was 50 / 100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50 / 100.",
+      "quote": "the pass rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The aspect ratio was 50:100.",
+      "quote": "the aspect ratio was 50:100",
+      "expected_match": true,
+      "expected_slice": "The aspect ratio was 50:100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The aspect ratio was 50:100.",
+      "quote": "the aspect ratio was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The mix ratio was 1:2:3.",
+      "quote": "the mix ratio was 1:2:3",
+      "expected_match": true,
+      "expected_slice": "The mix ratio was 1:2:3",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The mix ratio was 1:2:3.",
+      "quote": "the mix ratio was 1:2",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["1:2"]
+    },
+    {
+      "category": "prose_boundary",
+      "source": "In 2025: 500 prototypes achieved 400 Wh/kg.",
+      "quote": "500 prototypes achieved 400 Wh/kg",
+      "expected_match": true,
+      "expected_slice": "500 prototypes achieved 400 Wh/kg",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "prose_boundary",
+      "source": "The budget was 50. $100 was spent.",
+      "quote": "the budget was 50",
+      "expected_match": true,
+      "expected_slice": "The budget was 50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "prose_boundary",
+      "source": "The rate was 50–100. Later the rate was 50.",
+      "quote": "the rate was 50",
+      "expected_match": true,
+      "expected_slice": "the rate was 50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "prose_boundary",
+      "source": "The cost was $50. Later the cost was 50.",
+      "quote": "the cost was 50",
+      "expected_match": true,
+      "expected_slice": "the cost was 50",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "prose_boundary",
+      "source": "The pass rate was 50/100. Later the pass rate was 50.",
+      "quote": "the pass rate was 50",
+      "expected_match": true,
+      "expected_slice": "the pass rate was 50",
+      "expected_ungrounded": []
+    }
+  ]
+}
