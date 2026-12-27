@@ -92,9 +92,14 @@ class Database:
         self.db_path = Path(db_path)
         self.permission_warnings: list[str] = []
         if str(self.db_path) != ":memory:":
-            self.permission_warnings.extend(prepare_private_directory(self.db_path.parent))
-            self.permission_warnings.extend(create_private_file_if_missing(self.db_path))
+            self._record_warnings(prepare_private_directory(self.db_path.parent))
+            self._record_warnings(create_private_file_if_missing(self.db_path))
         self._init_schema()
+
+    def _record_warnings(self, warnings: list[str]) -> None:
+        for warning in warnings:
+            if warning not in self.permission_warnings:
+                self.permission_warnings.append(warning)
 
     def _restrict_database_files(self) -> list[str]:
         if str(self.db_path) == ":memory:":
@@ -111,11 +116,9 @@ class Database:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            self.permission_warnings.extend(self._restrict_database_files())
+            self._record_warnings(self._restrict_database_files())
         # Re-check after closing in case SQLite created or touched WAL files during commit/checkpoint
-        for warning in self._restrict_database_files():
-            if warning not in self.permission_warnings:
-                self.permission_warnings.append(warning)
+        self._record_warnings(self._restrict_database_files())
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
