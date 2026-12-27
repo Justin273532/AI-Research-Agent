@@ -415,17 +415,29 @@ def prepare_private_directory(directory: Path) -> list[str]:
     return warnings
 
 
+def reject_symlink_path(path: Path, *, label: str = "database file") -> None:
+    """Raise PermissionError if path is a symbolic link."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to use symlink for {label}: {path}")
+
+
 def create_private_file_if_missing(path: Path) -> list[str]:
-    """Atomically create a missing file with mode 0600 on POSIX so it is never world-readable."""
+    """Ensure a local file exists without following symlinks and enforce mode 0600 on POSIX.
+
+    Raises PermissionError if `path` is a symlink, and propagates unexpected OSError from
+    `os.open` so callers never fall back silently to creating an unprotected file.
+    """
+    reject_symlink_path(path)
     if not _is_posix_platform():
         return []
+
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, _PRIVATE_FILE_MODE)
-        os.close(fd)
+        fd = os.open(path, flags, _PRIVATE_FILE_MODE)
     except FileExistsError:
-        return []
-    except OSError:
-        return []
+        reject_symlink_path(path)
+    else:
+        os.close(fd)
     return restrict_file_permissions(path)
 
 
