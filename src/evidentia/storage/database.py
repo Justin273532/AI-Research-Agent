@@ -92,12 +92,7 @@ class Database:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.permission_warnings: list[str] = []
-        if str(self.db_path) != ":memory:":
-            self._reject_database_symlinks()
-            self._record_warnings(prepare_private_directory(self.db_path.parent))
-            self._reject_database_symlinks()
-            self._record_warnings(create_private_file_if_missing(self.db_path))
-            self._record_warnings(self._restrict_database_files())
+        self._ensure_private_storage()
         self._init_schema()
 
     def _database_file_paths(self) -> tuple[Path, Path, Path]:
@@ -118,13 +113,23 @@ class Database:
             if warning not in self.permission_warnings:
                 self.permission_warnings.append(warning)
 
+    def _ensure_private_storage(self) -> None:
+        """Enforce directory, symlink, private creation, and 0600 file invariants before opening SQLite."""
+        if str(self.db_path) == ":memory:":
+            return
+        self._reject_database_symlinks()
+        self._record_warnings(prepare_private_directory(self.db_path.parent))
+        self._reject_database_symlinks()
+        self._record_warnings(create_private_file_if_missing(self.db_path))
+        self._record_warnings(self._restrict_database_files())
+
     def _restrict_database_files(self) -> list[str]:
         if str(self.db_path) == ":memory:":
             return []
         warnings: list[str] = []
-        for candidate in self._database_file_paths():
+        for idx, candidate in enumerate(self._database_file_paths()):
             reject_symlink_path(candidate, label="SQLite database file")
-            warnings.extend(restrict_file_permissions(candidate))
+            warnings.extend(restrict_file_permissions(candidate, missing_ok=idx > 0))
         return warnings
 
     def _init_schema(self) -> None:
@@ -136,7 +141,7 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        self._reject_database_symlinks()
+        self._ensure_private_storage()
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
