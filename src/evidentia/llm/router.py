@@ -186,9 +186,21 @@ class LLMRouter:
                         json_mode=json_mode,
                         temperature=temperature,
                     )
+                    if not isinstance(resp, LLMResponse) or not isinstance(resp.text, str):
+                        raise LLMProviderError(
+                            provider.name,
+                            "Provider returned an invalid response object.",
+                            retryable=False,
+                        )
+                    if not resp.text.strip():
+                        raise LLMProviderError(
+                            provider.name,
+                            "Provider returned empty completion text.",
+                            retryable=True,
+                        )
                     self.call_count += 1
-                    self.total_input_tokens += resp.input_tokens
-                    self.total_output_tokens += resp.output_tokens
+                    self.total_input_tokens += max(0, resp.input_tokens)
+                    self.total_output_tokens += max(0, resp.output_tokens)
                     self.providers_used.add(f"{resp.provider}:{resp.model}")
                     return resp
                 except LLMProviderError as exc:
