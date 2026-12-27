@@ -11,8 +11,11 @@ from evidentia.api.server import _write_timestamps, app as fastapi_app
 from evidentia.llm.base import LLMProviderError
 from evidentia.retrieval.extractor import fetch_and_extract_url
 from evidentia.security import (
+    is_allowed_local_origin,
     is_safe_xml_payload,
     is_valid_identifier,
+    normalize_local_bind_host,
+    parse_allowed_local_host_header,
     redact_secrets,
     validate_public_url_syntax,
     wrap_untrusted_content,
@@ -165,7 +168,193 @@ def test_fastapi_rate_limiting_blocks_write_flood(tmp_path: Path, monkeypatch) -
     _write_timestamps.clear()
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "rate_test.db"))
     client = TestClient(fastapi_app)
-    statuses = [client.post("/api/cache/clear").status_code for _ in range(22)]
-    assert statuses[:20] == [200] * 20
-    assert 429 in statuses[20:]
+    responses = [client.post("/api/cache/clear") for _ in range(22)]
+    assert [r.status_code for r in responses[:20]] == [200] * 20
+    throttled = [r for r in responses[20:] if r.status_code == 429]
+    assert throttled
+    for r in throttled:
+        _assert_security_headers(r.headers)
+    _write_timestamps.clear()
+
+
+def _assert_security_headers(headers) -> None:
+    lowered = {k.lower(): v for k, v in headers.items()}
+    assert lowered.get("x-content-type-options") == "nosniff"
+    assert lowered.get("x-frame-options") == "DENY"
+    assert lowered.get("referrer-policy") == "no-referrer"
+    assert lowered.get("permissions-policy") == "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    assert lowered.get("cross-origin-resource-policy") == "same-origin"
+    csp = lowered.get("content-security-policy", "")
+    assert "frame-ancestors 'none'" in csp
+    assert "object-src 'none'" in csp
+
+
+def test_local_host_bind_and_origin_validators() -> None:
+    assert normalize_local_bind_host("127.0.0.1") == "127.0.0.1"
+    assert normalize_local_bind_host("LOCALHOST") == "localhost"
+    assert normalize_local_bind_host("::1") == "::1"
+    assert normalize_local_bind_host("[::1]") == "::1"
+    for bad_bind in ("", "   ", "0.0.0.0", "::", "192.168.1.5", "example.com", "testserver", "[127.0.0.1]", "[::1"):
+        assert normalize_local_bind_host(bad_bind) is None
+
+    for good_host, expected in (
+        ("localhost", "localhost"),
+        ("LOCALHOST:8000", "localhost"),
+        ("127.0.0.1:8000", "127.0.0.1"),
+        ("[::1]", "::1"),
+        ("[::1]:8000", "::1"),
+        ("testserver", "testserver"),
+    ):
+        assert parse_allowed_local_host_header(good_host) == expected
+
+    for bad_host in (
+        "",
+        "   ",
+        "localhost:",
+        "localhost:0",
+        "localhost:65536",
+        "localhost:abc",
+        "localhost:²",
+        "::1",
+        "[::1]extra",
+        "[::1]:",
+        "[::1]:0",
+        "[127.0.0.1]",
+        "user@localhost",
+        "localhost/path",
+        "localhost, evil.example",
+        "evil.example:8000",
+    ):
+        assert parse_allowed_local_host_header(bad_host) is None, f"Should reject host: {bad_host!r}"
+
+    for good_origin in (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://[::1]:5173",
+        "http://[::1]:8000",
+        "https://localhost:8000",
+    ):
+        assert is_allowed_local_origin(good_origin) is True
+
+    for bad_origin in (
+        "",
+        "null",
+        "http://evil.example",
+        "http://localhost:0",
+        "http://localhost:",
+        "http://localhost:5173/path",
+        "http://user:pass@localhost:8000",
+        "ftp://localhost:8000",
+        "http://[::1]:bad",
+    ):
+        assert is_allowed_local_origin(bad_origin) is False, f"Should reject origin: {bad_origin!r}"
+
+
+def test_fastapi_local_host_origin_ipv6_and_rejection_headers(tmp_path: Path, monkeypatch) -> None:
+    _write_timestamps.clear()
+    monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "boundary_test.db"))
+    client = TestClient(fastapi_app)
+
+    # Valid IPv4/IPv6 loopback Host headers succeed with security headers
+    for host in ("127.0.0.1", "127.0.0.1:8000", "localhost:8000", "[::1]", "[::1]:8000"):
+        res = client.get("/api/health", headers={"Host": host})
+        assert res.status_code == 200, host
+        _assert_security_headers(res.headers)
+
+    # Empty, malformed, and non-allowed Host headers fail with 403 and security headers
+    for bad_host in ("", "localhost:", "localhost:0", "localhost:99999", "localhost:abc", "::1", "[::1]x", "evil.example"):
+        res = client.get("/api/health", headers={"Host": bad_host})
+        assert res.status_code == 403, bad_host
+        _assert_security_headers(res.headers)
+
+    # Documented dev and IPv6 loopback origins succeed for CORS preflight and writes
+    for origin in ("http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173", "http://[::1]:8000"):
+        preflight = client.options(
+            "/api/cache/clear",
+            headers={
+                "Host": "[::1]:8000" if "[::1]" in origin else "127.0.0.1:8000",
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert preflight.status_code == 200, origin
+        assert preflight.headers.get("access-control-allow-origin") == origin
+        _assert_security_headers(preflight.headers)
+
+        post = client.post("/api/cache/clear", headers={"Origin": origin})
+        assert post.status_code == 200, origin
+        _assert_security_headers(post.headers)
+
+    # Invalid/empty/null origins and cross-site fetches fail with 403 and security headers
+    for bad_origin in ("", "null", "https://evil.example", "http://localhost:0", "http://localhost:5173/extra"):
+        res = client.post("/api/cache/clear", headers={"Origin": bad_origin})
+        assert res.status_code == 403, bad_origin
+        _assert_security_headers(res.headers)
+
+    cross = client.post("/api/cache/clear", headers={"Sec-Fetch-Site": "cross-site"})
+    assert cross.status_code == 403
+    _assert_security_headers(cross.headers)
+    _write_timestamps.clear()
+
+
+async def test_asgi_missing_and_duplicate_host_or_origin_rejected_with_headers(tmp_path: Path, monkeypatch) -> None:
+    _write_timestamps.clear()
+    monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "asgi_test.db"))
+
+    async def _raw_asgi_request(method: str, path: str, headers: list[tuple[bytes, bytes]]) -> tuple[int, dict[str, str]]:
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 8000),
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                for k, v in message["headers"]:
+                    resp_headers[k.decode("latin1").lower()] = v.decode("latin1")
+
+        await fastapi_app(scope, receive, send)
+        return status_code, resp_headers
+
+    # Missing Host header
+    status, headers = await _raw_asgi_request("GET", "/api/health", [])
+    assert status == 403
+    _assert_security_headers(headers)
+
+    # Duplicate Host headers (request smuggling attempt)
+    status, headers = await _raw_asgi_request(
+        "GET",
+        "/api/health",
+        [(b"host", b"localhost:8000"), (b"host", b"evil.example:8000")],
+    )
+    assert status == 403
+    _assert_security_headers(headers)
+
+    # Duplicate Origin headers on write request
+    status, headers = await _raw_asgi_request(
+        "POST",
+        "/api/cache/clear",
+        [
+            (b"host", b"localhost:8000"),
+            (b"origin", b"http://localhost:5173"),
+            (b"origin", b"https://evil.example"),
+        ],
+    )
+    assert status == 403
+    _assert_security_headers(headers)
     _write_timestamps.clear()
