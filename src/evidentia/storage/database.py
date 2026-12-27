@@ -13,7 +13,11 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-from evidentia.security import restrict_file_permissions
+from evidentia.security import (
+    create_private_file_if_missing,
+    prepare_private_directory,
+    restrict_file_permissions,
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS search_cache (
@@ -86,13 +90,32 @@ class Database:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.permission_warnings: list[str] = []
+        if str(self.db_path) != ":memory:":
+            self.permission_warnings.extend(prepare_private_directory(self.db_path.parent))
+            self.permission_warnings.extend(create_private_file_if_missing(self.db_path))
         self._init_schema()
+
+    def _restrict_database_files(self) -> list[str]:
+        if str(self.db_path) == ":memory:":
+            return []
+        warnings: list[str] = []
+        for candidate in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            warnings.extend(restrict_file_permissions(candidate))
+        return warnings
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-        restrict_file_permissions(self.db_path)
+            self.permission_warnings.extend(self._restrict_database_files())
+        # Re-check after closing in case SQLite created or touched WAL files during commit/checkpoint
+        for warning in self._restrict_database_files():
+            if warning not in self.permission_warnings:
+                self.permission_warnings.append(warning)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
