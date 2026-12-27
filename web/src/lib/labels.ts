@@ -104,12 +104,24 @@ export function formatDuration(ms: number): string {
 }
 
 export function safeHttpUrl(url: string): string | null {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
   try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : null;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
   } catch {
     return null;
   }
+}
+
+export function isSameUrlText(text: string, safeUrl: string, rawHref?: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed === safeUrl || (rawHref && trimmed === rawHref.trim())) return true;
+  return safeHttpUrl(trimmed) === safeUrl;
 }
 
 export function pluralize(n: number, one: string, many = `${one}s`): string {

@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { prepareCitedMarkdown } from "../lib/evidence";
-import { safeHttpUrl } from "../lib/labels";
+import { isSameUrlText, safeHttpUrl } from "../lib/labels";
 import type { ResearchReport } from "../types";
 import { CitationChip } from "./CitationChip";
 
@@ -40,8 +40,15 @@ export function CitedMarkdown({ text, report, blockKey, sectionClaimIds = [], on
         }
         const safe = href ? safeHttpUrl(href) : null;
         if (!safe) return <span>{children}</span>;
+        const textLabel =
+          typeof children === "string"
+            ? children
+            : Array.isArray(children) && children.length === 1 && typeof children[0] === "string"
+            ? children[0]
+            : "";
+        const linkClass = textLabel && isSameUrlText(textLabel, safe, href) ? "prose-link no-print-url" : "prose-link";
         return (
-          <a href={safe} target="_blank" rel="noopener noreferrer" className="prose-link">
+          <a href={safe} target="_blank" rel="noopener noreferrer" className={linkClass}>
             {children}
           </a>
         );

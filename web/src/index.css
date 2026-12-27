@@ -300,6 +300,6 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
   .print-full { max-width: none !important; grid-template-columns: 1fr !important; padding: 0 !important; }
   .print-break-avoid { break-inside: avoid; }
   .cite-chip { border-color: #A1A1AA; }
-  a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 8.5pt; color: #52525B; word-break: break-all; }
-  .no-print-url::after { content: "" !important; }
+  a[href^="http"]:not(.no-print-url)::after { content: " (" attr(href) ")"; font-size: 8.5pt; color: #52525B; word-break: break-all; }
+  .no-print-url::after { content: none !important; }
 }
