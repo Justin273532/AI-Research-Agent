@@ -7,12 +7,13 @@ consensus scores per cluster.
 
 from __future__ import annotations
 
+import re
 from pydantic import BaseModel, Field
 
 from evidentia.engine.context import current_date_line
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
-from evidentia.security import wrap_untrusted_content
+from evidentia.security import sanitize_untrusted_text, wrap_untrusted_content
 from evidentia.models.schemas import (
     AUTHORITY_WEIGHT,
     AtomicClaim,
@@ -23,6 +24,108 @@ from evidentia.models.schemas import (
     EvidenceGraph,
     SourceDocument,
 )
+
+GRAPH_MAX_CLAIMS = 60
+GRAPH_CLAIMS_MAX_CHARS = 14000
+GRAPH_PRIOR_CONFLICTS_MAX_CHARS = 8000
+
+_GRAPH_CLAIM_STATEMENT_MAX_CHARS = 320
+_GRAPH_DOMAIN_MAX_CHARS = 80
+_GRAPH_CLUSTER_MAX_CHARS = 60
+_GRAPH_CONFLICT_TOPIC_MAX_CHARS = 160
+_GRAPH_CONFLICT_SIDE_MAX_CHARS = 220
+_GRAPH_CONFLICT_MAX_IDS_PER_SIDE = 6
+
+
+def sanitize_prompt_field(text: str, *, max_chars: int, tag: str | None = None) -> str:
+    """Sanitize untrusted single-line prompt field text and bound its length cleanly."""
+    if max_chars <= 0:
+        return ""
+    cleaned = sanitize_untrusted_text(text or "", max_chars=max(max_chars * 2, max_chars + 64))
+    cleaned = " ".join(cleaned.split())
+    if tag:
+        safe_tag = re.sub(r"[^a-z0-9_]", "", tag.lower()) or "untrusted_data"
+        cleaned = re.sub(rf"</\s*{safe_tag}\s*>", f"[/{safe_tag}]", cleaned, flags=re.IGNORECASE)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def format_bounded_id_list(
+    ids: list[str],
+    *,
+    sent_ids: set[str] | None = None,
+    max_ids: int = 6,
+) -> tuple[str, list[str], int]:
+    """Format a bounded list of reference IDs using only sent IDs with explicit omission counts."""
+    deduped = list(dict.fromkeys(ids))
+    if sent_ids is not None:
+        eligible = [cid for cid in deduped if cid in sent_ids]
+    else:
+        eligible = deduped
+    shown = eligible[:max_ids]
+    omitted = len(deduped) - len(shown)
+    if shown and omitted > 0:
+        return f"{', '.join(shown)} (+{omitted} omitted)", shown, omitted
+    if shown:
+        return ", ".join(shown), shown, 0
+    if omitted > 0:
+        return f"none shown; {omitted} omitted", [], omitted
+    return "none", [], 0
+
+
+def pack_bounded_lines(
+    items: list[tuple[str, str]],
+    *,
+    max_chars: int,
+    item_label: str,
+    pre_omitted: int = 0,
+    tag: str | None = None,
+) -> tuple[str, list[str], int]:
+    """Pack whole `(item_id, line)` entries strictly within `max_chars` with explicit omission notes."""
+    if max_chars <= 0:
+        return "", [], pre_omitted + len(items)
+
+    safe_tag = (re.sub(r"[^a-z0-9_]", "", tag.lower()) or "untrusted_data") if tag else None
+    prepared: list[tuple[str, str]] = []
+    for item_id, raw_line in items:
+        line = sanitize_untrusted_text(raw_line, max_chars=max(len(raw_line), 1))
+        if safe_tag:
+            line = re.sub(rf"</\s*{safe_tag}\s*>", f"[/{safe_tag}]", line, flags=re.IGNORECASE)
+        prepared.append((item_id, line))
+
+    if pre_omitted == 0:
+        joined = "\n".join(line for _, line in prepared)
+        if len(joined) <= max_chars:
+            return joined, [item_id for item_id, _ in prepared], 0
+
+    max_possible_omitted = pre_omitted + len(prepared)
+    worst_footer = f"[... {max_possible_omitted} additional {item_label}(s) omitted due to context budget.]"
+
+    packed_lines: list[str] = []
+    packed_ids: list[str] = []
+    used_chars = 0
+
+    for item_id, line in prepared:
+        sep = 1 if packed_lines else 0
+        footer_reserve = 1 + len(worst_footer)
+        if used_chars + sep + len(line) + footer_reserve > max_chars:
+            break
+        packed_lines.append(line)
+        packed_ids.append(item_id)
+        used_chars += sep + len(line)
+
+    total_omitted = pre_omitted + (len(prepared) - len(packed_ids))
+    if total_omitted > 0:
+        footer = f"[... {total_omitted} additional {item_label}(s) omitted due to context budget.]"
+        if packed_lines:
+            packed_lines.append(footer)
+        else:
+            packed_lines.append(footer[:max_chars])
+
+    return "\n".join(packed_lines), packed_ids, total_omitted
 
 
 class EdgeDraft(BaseModel):
@@ -50,31 +153,99 @@ class GraphAnalysisPayload(BaseModel):
     conflicts: list[ConflictDraft] = Field(default_factory=list)
 
 
+def _claim_priority_key(claim: AtomicClaim) -> tuple[bool, float, float]:
+    return (
+        claim.quote_verified,
+        AUTHORITY_WEIGHT.get(claim.authority_tier, 0.55),
+        claim.confidence,
+    )
+
+
 def select_claims_for_context(
     claims: list[AtomicClaim],
     *,
-    limit: int = 60,
+    limit: int = GRAPH_MAX_CLAIMS,
     required_claim_ids: set[str] | None = None,
+    required_conflict_sides: list[tuple[list[str], list[str]]] | None = None,
 ) -> list[AtomicClaim]:
-    """Select up to `limit` claims using round-robin across sources so later Skeptic/Tie-Breaker
-    sources are never silently truncated while prioritizing verified, high-authority claims.
-    """
-    if len(claims) <= limit:
-        return list(claims)
+    """Select and prioritize up to `limit` claims so both conflict sides and later sources survive caps.
 
-    required = required_claim_ids or set()
+    Ordering priority (preserved even when `len(claims) <= limit` so downstream char caps
+    never starve conflict sides or later Skeptic/Tie-Breaker sources):
+    1. Balanced pairs (at least one claim from Side A and one from Side B per conflict).
+    2. Remaining conflict-side claims round-robin across conflicts, then other required claim IDs.
+    3. Remaining claims round-robin across sources, highest verified/authority first per source.
+    """
+    if limit <= 0 or not claims:
+        return []
+
+    claim_map = {c.claim_id: c for c in claims}
     selected: list[AtomicClaim] = []
     selected_ids: set[str] = set()
 
-    # Guarantee required claims (e.g. claims involved in conflicts) are always included
-    for c in claims:
-        if c.claim_id in required and c.claim_id not in selected_ids:
-            selected.append(c)
-            selected_ids.add(c.claim_id)
-            if len(selected) >= limit:
-                return selected
+    def _add(claim: AtomicClaim) -> bool:
+        if claim.claim_id in selected_ids or len(selected) >= limit:
+            return False
+        selected.append(claim)
+        selected_ids.add(claim.claim_id)
+        return True
 
-    # Group remaining claims by source_id, prioritizing verified & higher-authority claims per source
+    # 1. Guarantee balanced representation (one Side A + one Side B) for each conflict first.
+    ranked_sides: list[tuple[list[AtomicClaim], list[AtomicClaim]]] = []
+    for side_a_ids, side_b_ids in required_conflict_sides or []:
+        side_a = sorted(
+            (claim_map[cid] for cid in dict.fromkeys(side_a_ids) if cid in claim_map),
+            key=_claim_priority_key,
+            reverse=True,
+        )
+        side_b = sorted(
+            (claim_map[cid] for cid in dict.fromkeys(side_b_ids) if cid in claim_map),
+            key=_claim_priority_key,
+            reverse=True,
+        )
+        if not side_a or not side_b:
+            continue
+        ranked_sides.append((side_a, side_b))
+        rep_a = side_a[0]
+        rep_b = next((c for c in side_b if c.claim_id != rep_a.claim_id), None)
+        if rep_b is None:
+            continue
+        needed = [c for c in (rep_a, rep_b) if c.claim_id not in selected_ids]
+        if len(selected) + len(needed) <= limit:
+            for item in needed:
+                _add(item)
+
+    # 1b. Round-robin remaining conflict claims (alternating Side A and Side B across conflicts).
+    if ranked_sides and len(selected) < limit:
+        depth = 1
+        while len(selected) < limit:
+            progressed = False
+            for side_a, side_b in ranked_sides:
+                for side in (side_a, side_b):
+                    if depth < len(side):
+                        progressed = True
+                        _add(side[depth])
+                        if len(selected) >= limit:
+                            break
+                if len(selected) >= limit:
+                    break
+            if not progressed:
+                break
+            depth += 1
+
+    # 2. Any remaining explicitly required claim IDs.
+    required = required_claim_ids or set()
+    if required and len(selected) < limit:
+        for c in claims:
+            if c.claim_id in required:
+                _add(c)
+                if len(selected) >= limit:
+                    return selected
+
+    if len(selected) >= limit:
+        return selected
+
+    # 3. Group remaining claims by source_id, prioritizing verified & higher-authority claims per source.
     by_source: dict[str, list[AtomicClaim]] = {}
     for c in claims:
         if c.claim_id in selected_ids:
@@ -82,14 +253,7 @@ def select_claims_for_context(
         by_source.setdefault(c.source_id, []).append(c)
 
     for group in by_source.values():
-        group.sort(
-            key=lambda c: (
-                c.quote_verified,
-                AUTHORITY_WEIGHT.get(c.authority_tier, 0.55),
-                c.confidence,
-            ),
-            reverse=True,
-        )
+        group.sort(key=_claim_priority_key, reverse=True)
 
     source_keys = list(by_source.keys())
     depth_idx = 0
@@ -98,7 +262,7 @@ def select_claims_for_context(
         for sid in source_keys:
             group = by_source[sid]
             if depth_idx < len(group):
-                selected.append(group[depth_idx])
+                _add(group[depth_idx])
                 added_any = True
                 if len(selected) >= limit:
                     break
@@ -190,6 +354,8 @@ async def build_evidence_graph(
     sources: list[SourceDocument],
     *,
     prior_conflicts: list[ConflictDossier] | None = None,
+    max_claims_chars: int = GRAPH_CLAIMS_MAX_CHARS,
+    max_prior_conflicts_chars: int = GRAPH_PRIOR_CONFLICTS_MAX_CHARS,
 ) -> tuple[EvidenceGraph, LLMResponse | None]:
     """Compare all claims across sources to build the Signed Evidence Graph & Conflict Dossiers."""
     clusters = sorted({c.topic_cluster for c in claims}) if claims else []
@@ -198,38 +364,113 @@ async def build_evidence_graph(
 
     source_map = {s.source_id: s for s in sources}
     claim_map = {c.claim_id: c for c in claims}
-    valid_claim_ids = set(claim_map.keys())
 
     required_ids: set[str] = set()
+    required_conflict_sides: list[tuple[list[str], list[str]]] = []
     if prior_conflicts:
         for pc in prior_conflicts:
+            required_conflict_sides.append((pc.claim_a_ids, pc.claim_b_ids))
             required_ids.update(pc.claim_a_ids)
             required_ids.update(pc.claim_b_ids)
 
-    selected_claims = select_claims_for_context(claims, limit=60, required_claim_ids=required_ids)
+    selected_claims = select_claims_for_context(
+        claims,
+        limit=GRAPH_MAX_CLAIMS,
+        required_claim_ids=required_ids,
+        required_conflict_sides=required_conflict_sides,
+    )
 
-    claim_lines = []
+    claim_items: list[tuple[str, str]] = []
     for c in selected_claims:
         src = source_map.get(c.source_id)
-        domain = src.domain if src else "unknown"
-        claim_lines.append(
-            f"- {c.claim_id} (Source {c.source_id}, {domain}, tier={c.authority_tier.value}, "
-            f"date={c.published_date or 'unknown'}, cluster={c.topic_cluster}, "
-            f"quote_verified={c.quote_verified}): {c.statement}"
+        domain = sanitize_prompt_field(
+            src.domain if src else "unknown",
+            max_chars=_GRAPH_DOMAIN_MAX_CHARS,
+            tag="untrusted_claims",
+        )
+        cluster = sanitize_prompt_field(
+            c.topic_cluster,
+            max_chars=_GRAPH_CLUSTER_MAX_CHARS,
+            tag="untrusted_claims",
+        )
+        published = sanitize_prompt_field(
+            c.published_date or "unknown",
+            max_chars=32,
+            tag="untrusted_claims",
+        )
+        statement = sanitize_prompt_field(
+            c.statement,
+            max_chars=_GRAPH_CLAIM_STATEMENT_MAX_CHARS,
+            tag="untrusted_claims",
+        )
+        claim_items.append(
+            (
+                c.claim_id,
+                f"- {c.claim_id} (Source {c.source_id}, {domain}, tier={c.authority_tier.value}, "
+                f"date={published}, cluster={cluster}, "
+                f"quote_verified={c.quote_verified}): {statement}",
+            )
         )
 
+    claims_text, sent_claim_id_list, _ = pack_bounded_lines(
+        claim_items,
+        max_chars=max_claims_chars,
+        item_label="claim",
+        pre_omitted=max(0, len(claims) - len(selected_claims)),
+        tag="untrusted_claims",
+    )
+    sent_claim_ids = set(sent_claim_id_list)
+
     prior_block = ""
+    sent_prior_conflict_ids: set[str] = set()
     if prior_conflicts:
-        lines = [
-            f"- {pc.conflict_id} ({pc.conflict_type.value}, resolved={pc.resolved}): {pc.topic} | "
-            f"Side A ({', '.join(pc.claim_a_ids)}): {pc.side_a_summary} VS "
-            f"Side B ({', '.join(pc.claim_b_ids)}): {pc.side_b_summary}"
-            for pc in prior_conflicts
-        ]
+        prior_items: list[tuple[str, str]] = []
+        for pc in prior_conflicts:
+            side_a_label, _, _ = format_bounded_id_list(
+                pc.claim_a_ids,
+                sent_ids=sent_claim_ids,
+                max_ids=_GRAPH_CONFLICT_MAX_IDS_PER_SIDE,
+            )
+            side_b_label, _, _ = format_bounded_id_list(
+                pc.claim_b_ids,
+                sent_ids=sent_claim_ids,
+                max_ids=_GRAPH_CONFLICT_MAX_IDS_PER_SIDE,
+            )
+            c_topic = sanitize_prompt_field(
+                pc.topic,
+                max_chars=_GRAPH_CONFLICT_TOPIC_MAX_CHARS,
+                tag="untrusted_claims",
+            )
+            side_a_sum = sanitize_prompt_field(
+                pc.side_a_summary,
+                max_chars=_GRAPH_CONFLICT_SIDE_MAX_CHARS,
+                tag="untrusted_claims",
+            )
+            side_b_sum = sanitize_prompt_field(
+                pc.side_b_summary,
+                max_chars=_GRAPH_CONFLICT_SIDE_MAX_CHARS,
+                tag="untrusted_claims",
+            )
+            prior_items.append(
+                (
+                    pc.conflict_id,
+                    f"- {pc.conflict_id} ({pc.conflict_type.value}, resolved={pc.resolved}): {c_topic} | "
+                    f"Side A ({side_a_label}): {side_a_sum} VS "
+                    f"Side B ({side_b_label}): {side_b_sum}",
+                )
+            )
+        prior_text, sent_prior_id_list, _ = pack_bounded_lines(
+            prior_items,
+            max_chars=max_prior_conflicts_chars,
+            item_label="prior conflict",
+            tag="untrusted_claims",
+        )
+        sent_prior_conflict_ids = set(sent_prior_id_list)
         prior_block = (
-            "\n\nPREVIOUSLY DETECTED CONFLICTS (evaluate whether newly added tie-breaker claims resolve them "
+            f"\n\nPREVIOUSLY DETECTED CONFLICTS ({len(sent_prior_conflict_ids)} of {len(prior_conflicts)} shown; "
+            "evaluate whether newly added tie-breaker claims resolve them "
             "and update `resolved` and `resolution_verdict` accordingly):\n"
-            + wrap_untrusted_content("untrusted_claims", "\n".join(lines), max_chars=8000)
+            + wrap_untrusted_content("untrusted_claims", prior_text, max_chars=max_prior_conflicts_chars)
         )
 
     system_prompt = (
@@ -247,10 +488,10 @@ async def build_evidence_graph(
         "7. Only mark a conflict `resolved` when the listed claims themselves settle it; otherwise keep it unresolved.\n"
         f"{current_date_line()} Use it to judge whether a dated claim is outdated (temporal_shift)."
     )
-    framed_claims = wrap_untrusted_content("untrusted_claims", "\n".join(claim_lines), max_chars=14000)
+    framed_claims = wrap_untrusted_content("untrusted_claims", claims_text, max_chars=max_claims_chars)
     user_prompt = (
         f"Research Topic: {topic}\n\n"
-        f"Atomic Claims ({len(selected_claims)} of {len(claims)} shown across all sources):\n"
+        f"Atomic Claims ({len(sent_claim_ids)} of {len(claims)} shown across all sources):\n"
         + framed_claims
         + prior_block
     )
@@ -267,8 +508,8 @@ async def build_evidence_graph(
     seen_edges: set[tuple[str, str, EdgeRelation]] = set()
     for draft in payload.edges:
         if (
-            draft.source_claim_id not in valid_claim_ids
-            or draft.target_claim_id not in valid_claim_ids
+            draft.source_claim_id not in sent_claim_ids
+            or draft.target_claim_id not in sent_claim_ids
             or draft.source_claim_id == draft.target_claim_id
         ):
             continue
@@ -291,8 +532,8 @@ async def build_evidence_graph(
 
     conflicts: list[ConflictDossier] = []
     for cd in payload.conflicts:
-        a_ids = list(dict.fromkeys(cid for cid in cd.claim_a_ids if cid in valid_claim_ids))
-        b_ids = list(dict.fromkeys(cid for cid in cd.claim_b_ids if cid in valid_claim_ids))
+        a_ids = list(dict.fromkeys(cid for cid in cd.claim_a_ids if cid in sent_claim_ids))
+        b_ids = list(dict.fromkeys(cid for cid in cd.claim_b_ids if cid in sent_claim_ids))
         if not a_ids or not b_ids or set(a_ids).intersection(b_ids):
             continue
         if not any(claim_map[a].source_id != claim_map[b].source_id for a in a_ids for b in b_ids):
@@ -314,16 +555,19 @@ async def build_evidence_graph(
         )
 
     # Re-arbitration must not silently erase previously detected disagreements.
-    # A returned dossier can replace an earlier one when it retains both prior
-    # sides (including a reversed side order); otherwise retain the prior dossier.
+    # A returned dossier can replace an earlier one only when the prior dossier
+    # was shown in context and the returned dossier retains both shown prior sides
+    # (including a reversed side order); otherwise retain the prior dossier.
     for prior in prior_conflicts or []:
-        prior_a, prior_b = set(prior.claim_a_ids), set(prior.claim_b_ids)
-        if any(
-            (prior_a <= set(current.claim_a_ids) and prior_b <= set(current.claim_b_ids))
-            or (prior_a <= set(current.claim_b_ids) and prior_b <= set(current.claim_a_ids))
-            for current in conflicts
-        ):
-            continue
+        if prior.conflict_id in sent_prior_conflict_ids:
+            prior_a = set(prior.claim_a_ids) & sent_claim_ids
+            prior_b = set(prior.claim_b_ids) & sent_claim_ids
+            if prior_a and prior_b and any(
+                (prior_a <= set(current.claim_a_ids) and prior_b <= set(current.claim_b_ids))
+                or (prior_a <= set(current.claim_b_ids) and prior_b <= set(current.claim_a_ids))
+                for current in conflicts
+            ):
+                continue
         conflicts.append(prior.model_copy(update={"conflict_id": f"K{len(conflicts) + 1}"}))
 
     graph = EvidenceGraph(claims=claims, edges=edges, conflicts=conflicts, clusters=clusters)
