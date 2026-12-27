@@ -86,6 +86,13 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   reports and in-flight progress live in local SQLite and process memory respectively;
   a server restart cannot resume an in-flight provider request. A copied local link
   does not publish the report.
+- On POSIX systems, newly created dedicated local data directories (such as `data/` or
+  new subdirectories under a custom `EVIDENTIA_DB_PATH`) are created with mode `0700`,
+  and local SQLite database files (including WAL sidecars) are restricted to mode
+  `0600`. Pre-existing parent directories are never modified; if an existing target
+  directory is group- or world-accessible, Evidentia logs a non-destructive warning.
+  On non-POSIX platforms (such as Windows) or filesystems that do not enforce POSIX
+  mode bits, OS/filesystem ACLs govern access instead.
 - Untrusted page fetches use validated public addresses, pin each TCP connection
   to an accepted IP while retaining the logical HTTP Host and TLS hostname, and
   revalidate redirects. Environment proxies and unexpectedly compressed responses
