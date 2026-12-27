@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from enum import Enum
 import json
+import math
 import re
 from typing import TypeVar
 from pydantic import BaseModel, Field
@@ -60,7 +61,7 @@ class BaseLLMProvider(ABC):
         """Execute a single completion request asynchronously."""
 
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})([^\r\n]*)$")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 
 
 def _reject_json_constant(token: str) -> object:
@@ -90,33 +91,46 @@ def _split_top_level_fences(text: str) -> list[tuple[str, str, str, bool]]:
     """Split text into top-level ('prose', '', body, True) and ('fence', info, body, closed) segments."""
     segments: list[tuple[str, str, str, bool]] = []
     prose_buf: list[str] = []
-    fence_ticks = 0
+    fence_char = ""
+    fence_len = 0
     fence_info = ""
     fence_buf: list[str] = []
 
     for line in text.splitlines(keepends=True):
-        if fence_ticks == 0:
+        if fence_len == 0:
             match = _FENCE_OPEN_RE.match(line.rstrip("\r\n"))
-            if match and "`" not in match.group(2):
+            if match:
+                marker = match.group(1)
+                info = match.group(2)
+                # Backtick fence info strings cannot contain backticks (inline code span instead).
+                if marker[0] == "`" and "`" in info:
+                    prose_buf.append(line)
+                    continue
                 if prose_buf:
                     segments.append(("prose", "", "".join(prose_buf), True))
                     prose_buf = []
-                fence_ticks = len(match.group(1))
-                fence_info = match.group(2).strip()
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_info = info.strip()
                 fence_buf = []
                 continue
             prose_buf.append(line)
         else:
             stripped_line = line.strip()
-            if stripped_line and set(stripped_line) == {"`"} and len(stripped_line) >= fence_ticks:
+            if (
+                stripped_line
+                and set(stripped_line) == {fence_char}
+                and len(stripped_line) >= fence_len
+            ):
                 segments.append(("fence", fence_info, "".join(fence_buf), True))
-                fence_ticks = 0
+                fence_char = ""
+                fence_len = 0
                 fence_info = ""
                 fence_buf = []
                 continue
             fence_buf.append(line)
 
-    if fence_ticks > 0:
+    if fence_len > 0:
         segments.append(("fence", fence_info, "".join(fence_buf), False))
     elif prose_buf:
         segments.append(("prose", "", "".join(prose_buf), True))
