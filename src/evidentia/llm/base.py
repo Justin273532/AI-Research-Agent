@@ -62,13 +62,33 @@ class BaseLLMProvider(ABC):
 
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+_PROSE_BRACKET_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,31}$")
+_JSON_LIKE_WORDS = frozenset({"nan", "inf", "infinity", "true", "false", "null", "undefined"})
 
 
 def _reject_json_constant(token: str) -> object:
     raise ValueError(f"Non-standard JSON constant is not allowed: {token}")
 
 
-_STRICT_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_json_constant)
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number is not allowed: {token}")
+    return value
+
+
+def _is_plain_prose_bracket_label(inner: str) -> bool:
+    """Return True only for short plain-word prose labels like 'note' or 'draft', not JSON tokens."""
+    trimmed = inner.strip()
+    if not trimmed or trimmed.lower() in _JSON_LIKE_WORDS:
+        return False
+    return bool(_PROSE_BRACKET_LABEL_RE.fullmatch(trimmed))
+
+
+_STRICT_JSON_DECODER = json.JSONDecoder(
+    parse_float=_parse_finite_float,
+    parse_constant=_reject_json_constant,
+)
 
 
 def _try_parse_exact_json_container(text: str) -> str | None:
@@ -154,7 +174,12 @@ def _scan_prose_json_candidates(text: str) -> tuple[list[str], str, str]:
                 tick_end += 1
             ticks = text[pos:tick_end]
             close_idx = text.find(ticks, tick_end)
-            pos = (close_idx + len(ticks)) if close_idx != -1 else tick_end
+            if close_idx != -1:
+                outside_chunks.append(text[chunk_start:pos])
+                pos = close_idx + len(ticks)
+                chunk_start = pos
+            else:
+                pos = tick_end
             continue
         if ch not in "{[":
             pos += 1
@@ -165,10 +190,8 @@ def _scan_prose_json_candidates(text: str) -> tuple[list[str], str, str]:
         except (json.JSONDecodeError, ValueError) as exc:
             if ch == "{":
                 raise ValueError("Malformed or truncated JSON object in response.") from exc
-            # Allow plain prose brackets like "[note]" only if closed before any nested "{".
             close_idx = text.find("]", pos + 1)
-            next_brace = text.find("{", pos + 1)
-            if close_idx == -1 or (next_brace != -1 and next_brace < close_idx):
+            if close_idx == -1 or not _is_plain_prose_bracket_label(text[pos + 1 : close_idx]):
                 raise ValueError("Malformed or truncated JSON array in response.") from exc
             pos = close_idx + 1
             continue
@@ -195,12 +218,17 @@ def extract_json_payload(raw_text: str) -> str:
     if not cleaned:
         raise ValueError("Empty response; expected JSON payload.")
 
-    # 1. If the response starts as a raw JSON document, require it to be a single complete payload.
-    if cleaned[0] in "{[":
-        exact = _try_parse_exact_json_container(cleaned)
-        if exact is not None:
-            return exact
+    # 1. Always try a direct, single complete outer JSON document first.
+    exact_root = _try_parse_exact_json_container(cleaned)
+    if exact_root is not None:
+        return exact_root
+
+    if cleaned[0] == "{":
         raise ValueError("Malformed, truncated, or multi-object raw JSON payload.")
+    if cleaned[0] == "[":
+        close_idx = cleaned.find("]")
+        if close_idx == -1 or not _is_plain_prose_bracket_label(cleaned[1:close_idx]):
+            raise ValueError("Malformed, truncated, or multi-payload raw JSON array.")
 
     # 2. Check top-level Markdown code fences without ever extracting from non-JSON code samples.
     segments = _split_top_level_fences(cleaned)
@@ -252,5 +280,9 @@ def extract_json_payload(raw_text: str) -> str:
 def parse_structured_output(raw_text: str, schema: type[T]) -> T:
     """Validate raw LLM text against a Pydantic v2 schema."""
     payload = extract_json_payload(raw_text)
-    data = json.loads(payload, parse_constant=_reject_json_constant)
+    data = json.loads(
+        payload,
+        parse_float=_parse_finite_float,
+        parse_constant=_reject_json_constant,
+    )
     return schema.model_validate(data)
