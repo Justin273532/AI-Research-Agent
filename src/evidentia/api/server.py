@@ -71,10 +71,16 @@ _CSP_HEADER = (
 # Sliding-window rate limiter & concurrency caps (anti-DoS & quota protection)
 _RATE_WINDOW_SECONDS = 60.0
 _RATE_MAX_WRITES_PER_WINDOW = 20
+_RATE_MAX_TRACKED_CLIENTS = 1024
 _MAX_CONCURRENT_RESEARCH = 2
 _MAX_CONCURRENT_EVALS = 1
 _write_timestamps: dict[str, deque[float]] = {}
 _running_eval_ids: set[str] = set()
+
+
+def _monotonic() -> float:
+    """Monotonic clock indirection so offline tests can advance time deterministically."""
+    return time.monotonic()
 
 # Strong references to fire-and-forget tasks. asyncio only keeps weak references to tasks,
 # so an unreferenced background task can be garbage-collected mid-run.
@@ -88,11 +94,30 @@ def _spawn_background(coro: Any) -> asyncio.Task[Any]:
     return task
 
 
+def _prune_write_rate_limiter(now: float) -> int:
+    """Evict expired timestamps and remove empty client buckets from the rate limiter."""
+    evicted_keys = 0
+    for ip in list(_write_timestamps.keys()):
+        bucket = _write_timestamps.get(ip)
+        if bucket is None:
+            continue
+        while bucket and (now - bucket[0]) > _RATE_WINDOW_SECONDS:
+            bucket.popleft()
+        if not bucket:
+            _write_timestamps.pop(ip, None)
+            evicted_keys += 1
+    return evicted_keys
+
+
 def _check_write_rate_limit(client_ip: str) -> bool:
-    now = time.monotonic()
-    bucket = _write_timestamps.setdefault(client_ip, deque())
-    while bucket and (now - bucket[0]) > _RATE_WINDOW_SECONDS:
-        bucket.popleft()
+    now = _monotonic()
+    _prune_write_rate_limiter(now)
+    bucket = _write_timestamps.get(client_ip)
+    if bucket is None:
+        if len(_write_timestamps) >= _RATE_MAX_TRACKED_CLIENTS:
+            return False
+        bucket = deque()
+        _write_timestamps[client_ip] = bucket
     if len(bucket) >= _RATE_MAX_WRITES_PER_WINDOW:
         return False
     bucket.append(now)
