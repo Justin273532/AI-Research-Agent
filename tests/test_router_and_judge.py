@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from pydantic import BaseModel
+import pytest
 
 from evidentia.api.demo_data import build_demo_report
 from evidentia.engine.claim_extractor import extract_claims_batch
 from evidentia.evals.judge import evaluate_report_against_case
 from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse, TaskRole
+from evidentia.llm.providers import GeminiProvider, OpenAICompatibleProvider
 from evidentia.llm.router import LLMRouter
 from evidentia.models.schemas import AuthorityTier, BenchmarkCase, SourceDocument
 
@@ -202,3 +205,388 @@ async def test_claim_extraction_wraps_untrusted_source_metadata() -> None:
     )
     result = await extract_claims_batch(router, "Metadata test", [source], [], concurrency=1)
     assert result.errors == []
+
+
+def _fake_openai_provider(
+    responses: list[object],
+    *,
+    name: str = "groq",
+    api_key: str = "custom_secret_token_987654321",
+) -> tuple[OpenAICompatibleProvider, list[dict]]:
+    calls: list[dict] = []
+    queue = list(responses)
+
+    async def _create(**kwargs):
+        calls.append(kwargs)
+        item = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    provider = OpenAICompatibleProvider(
+        name=name,
+        api_key=api_key,
+        base_url="https://example.invalid/v1",
+        model="mock-openai-v1",
+    )
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+    return provider, calls
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected_retryable"),
+    [
+        (None, False),
+        (SimpleNamespace(), False),
+        (SimpleNamespace(choices="not-a-list"), False),
+        (SimpleNamespace(choices=None), True),
+        (SimpleNamespace(choices=[]), True),
+        (SimpleNamespace(choices=[None]), False),
+        (SimpleNamespace(choices=[SimpleNamespace(message=None)]), False),
+        (SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace())]), False),
+        (SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None))]), True),
+        (SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="   "))]), True),
+        (SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=12345))]), False),
+    ],
+)
+async def test_openai_provider_validates_completion_shape_and_content(
+    completion: object, expected_retryable: bool
+) -> None:
+    provider, _ = _fake_openai_provider([completion])
+    with pytest.raises(LLMProviderError) as exc_info:
+        await provider.generate("sys", "usr")
+    assert exc_info.value.provider == "groq"
+    assert exc_info.value.retryable is expected_retryable
+
+
+async def test_openai_provider_supports_text_parts_malformed_usage_and_redacts_secrets() -> None:
+    secret = "custom_secret_token_987654321"
+    valid = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=[{"type": "text", "text": '{"answer":"ok","score":7}'}])
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens="not-an-int", completion_tokens=-12),
+    )
+    provider, _ = _fake_openai_provider([valid], api_key=secret)
+    resp = await provider.generate("sys", "usr", json_mode=True)
+    assert resp.text == '{"answer":"ok","score":7}'
+    assert resp.input_tokens == 0 and resp.output_tokens == 0
+
+    # Non-retryable 401 on response_format retry must classify retryable=False and scrub custom secret
+    failing, calls = _fake_openai_provider(
+        [
+            RuntimeError("400 response_format json_object unsupported"),
+            RuntimeError(f"401 unauthorized for key {secret}"),
+        ],
+        api_key=secret,
+    )
+    with pytest.raises(LLMProviderError) as exc_info:
+        await failing.generate("sys", "usr", json_mode=True)
+    assert len(calls) == 2
+    assert exc_info.value.retryable is False
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+async def test_gemini_provider_validates_response_shape_and_redacts_text_property_errors() -> None:
+    secret = "custom_gemini_secret_123456789"
+
+    class _ThrowingTextResponse:
+        @property
+        def text(self):
+            raise ValueError(f"blocked candidate using {secret}")
+
+    for bad_response, expected_retryable in (
+        (None, True),
+        (SimpleNamespace(), False),
+        (SimpleNamespace(text=None), True),
+        (SimpleNamespace(text="   "), True),
+        (SimpleNamespace(text=999), False),
+        (_ThrowingTextResponse(), True),
+    ):
+        provider = GeminiProvider(api_key=secret, model="mock-gemini", name="gemini-flash")
+        provider._client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=lambda **_kw: bad_response)
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            await provider.generate("sys", "usr")
+        assert exc_info.value.provider == "gemini-flash"
+        assert exc_info.value.retryable is expected_retryable
+        assert secret not in str(exc_info.value)
+
+
+async def test_router_fails_over_on_empty_choices_and_invalid_shape_with_accurate_accounting() -> None:
+    # Case 1: Primary returns empty choices[] (retryable=True -> bounded retries, then backup succeeds)
+    empty_primary, primary_calls = _fake_openai_provider([SimpleNamespace(choices=[])], name="groq")
+    backup = _FlakyProvider("gemini-flash", "m2", ['{"answer": "recovered", "score": 88}'])
+    router = LLMRouter(
+        deep_providers=[empty_primary, backup],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=2,
+        retry_base_delay=0.0,
+    )
+    parsed, resp = await router.generate_structured(
+        role=TaskRole.DEEP_REASON,
+        system_prompt="sys",
+        user_prompt="usr",
+        schema=_SampleSchema,
+    )
+    assert len(primary_calls) == 2
+    assert backup.calls == 1
+    assert resp.provider == "gemini-flash"
+    assert parsed.answer == "recovered" and parsed.score == 88
+    # Usage accounting records only the successful backup call
+    assert router.call_count == 1
+    assert router.total_input_tokens == 10
+    assert router.total_output_tokens == 5
+    assert router.providers_used == {"gemini-flash:m2"}
+
+    # Case 2: Primary returns invalid shape (retryable=False -> immediate failover in 1 call)
+    malformed_primary, malformed_calls = _fake_openai_provider(
+        [SimpleNamespace(choices="corrupt")], name="openrouter"
+    )
+    backup2 = _FlakyProvider("gemini-flash", "m2", ["valid text answer"])
+    router2 = LLMRouter(
+        deep_providers=[malformed_primary, backup2],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=3,
+        retry_base_delay=0.0,
+    )
+    text_resp = await router2.generate_text(
+        role=TaskRole.DEEP_REASON,
+        system_prompt="sys",
+        user_prompt="usr",
+    )
+    assert len(malformed_calls) == 1
+    assert backup2.calls == 1
+    assert text_resp.text == "valid text answer"
+    assert router2.call_count == 1
+
+    # Case 3: All providers fail with empty/blank completions -> terminal redacted router error
+    blank_provider = _FlakyProvider("blank-primary", "m1", ["", "   "])
+    empty_backup, backup_calls = _fake_openai_provider([SimpleNamespace(choices=[])], name="groq")
+    router3 = LLMRouter(
+        deep_providers=[blank_provider, empty_backup],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=2,
+        retry_base_delay=0.0,
+    )
+    with pytest.raises(LLMProviderError) as exc_info:
+        await router3.generate_text(role=TaskRole.DEEP_REASON, system_prompt="sys", user_prompt="usr")
+    assert exc_info.value.provider == "router"
+    assert exc_info.value.retryable is False
+    assert blank_provider.calls == 2
+    assert len(backup_calls) == 2
+    assert router3.call_count == 0
+    assert "custom_secret_token_987654321" not in str(exc_info.value)
+
+
+async def test_provider_handles_non_finite_and_throwing_usage_metadata_including_real_openai_sdk() -> None:
+    import httpx
+    from openai import AsyncOpenAI
+
+    class _ThrowingUsageObj:
+        @property
+        def prompt_tokens(self):
+            raise RuntimeError("usage getter failure")
+
+        @property
+        def completion_tokens(self):
+            return float("inf")
+
+    class _ThrowingUsageCompletion:
+        choices = [SimpleNamespace(message=SimpleNamespace(content="ok"))]
+
+        @property
+        def usage(self):
+            raise RuntimeError("usage container failure")
+
+    for completion in (
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=SimpleNamespace(prompt_tokens=float("inf"), completion_tokens=float("nan")),
+        ),
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=_ThrowingUsageObj(),
+        ),
+        _ThrowingUsageCompletion(),
+    ):
+        provider, _ = _fake_openai_provider([completion], name="groq")
+        resp = await provider.generate("sys", "usr")
+        assert resp.text == "ok"
+        assert resp.input_tokens == 0 and resp.output_tokens == 0
+
+    # Real OpenAI SDK + offline httpx.MockTransport returning out-of-range float token counts (1e309 -> inf)
+    def _mock_handler(_request: httpx.Request) -> httpx.Response:
+        body = (
+            '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mock-v1",'
+            '"choices":[{"index":0,"message":{"role":"assistant","content":"sdk-ok"},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":1e309,"completion_tokens":1e309,"total_tokens":1e309}}'
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "application/json"})
+
+    real_sdk_provider = OpenAICompatibleProvider(
+        name="groq",
+        api_key="custom_sdk_secret_123456",
+        base_url="https://api.example.invalid/v1",
+        model="mock-v1",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler)) as http_client:
+        real_sdk_provider._client = AsyncOpenAI(
+            api_key="custom_sdk_secret_123456",
+            base_url="https://api.example.invalid/v1",
+            http_client=http_client,
+        )
+        sdk_resp = await real_sdk_provider.generate("sys", "usr")
+    assert sdk_resp.text == "sdk-ok"
+    assert sdk_resp.input_tokens == 0 and sdk_resp.output_tokens == 0
+
+    # Gemini throwing / non-finite usage metadata is also handled defensively
+    class _ThrowingGeminiResp:
+        text = "gemini-ok"
+
+        @property
+        def usage_metadata(self):
+            raise RuntimeError("usage_metadata boom")
+
+    gemini = GeminiProvider(api_key="custom_gemini_secret_123456", model="mock-gemini", name="gemini-flash")
+    gemini._client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=lambda **_kw: _ThrowingGeminiResp())
+    )
+    g_resp = await gemini.generate("sys", "usr")
+    assert g_resp.text == "gemini-ok"
+    assert g_resp.input_tokens == 0 and g_resp.output_tokens == 0
+
+
+async def test_provider_wraps_throwing_content_parts_with_redacted_error_and_fails_over() -> None:
+    import asyncio
+
+    secret = "custom_part_secret_987654321"
+
+    class _BadPart:
+        type = "text"
+
+        @property
+        def text(self):
+            raise RuntimeError(f"part exploded with {secret}")
+
+    bad_primary, primary_calls = _fake_openai_provider(
+        [SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=[_BadPart()]))])],
+        name="groq",
+        api_key=secret,
+    )
+    backup = _FlakyProvider("gemini-flash", "m2", ["fallback-ok"])
+    router = LLMRouter(
+        deep_providers=[bad_primary, backup],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=3,
+        retry_base_delay=0.0,
+    )
+    resp = await router.generate_text(role=TaskRole.DEEP_REASON, system_prompt="sys", user_prompt="usr")
+    assert len(primary_calls) == 1
+    assert backup.calls == 1
+    assert resp.text == "fallback-ok"
+
+    # Direct provider call must redact the synthetic secret and raise typed LLMProviderError
+    with pytest.raises(LLMProviderError) as exc_info:
+        await bad_primary.generate("sys", "usr")
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+    assert exc_info.value.retryable is False
+
+    # asyncio.CancelledError must NOT be swallowed by the response boundary
+    class _CancellingPart:
+        type = "text"
+
+        @property
+        def text(self):
+            raise asyncio.CancelledError()
+
+    cancelling, _ = _fake_openai_provider(
+        [SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=[_CancellingPart()]))])],
+        name="groq",
+        api_key=secret,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await cancelling.generate("sys", "usr")
+
+
+async def test_retry_classifier_does_not_retry_permanent_errors_mentioning_generate() -> None:
+    secret = "custom_gemini_auth_secret_999"
+    calls = 0
+
+    def _permanent_auth_fail(**_kw):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError(f"models.generate_content failed: 401 API_KEY_INVALID for {secret}")
+
+    gemini = GeminiProvider(api_key=secret, model="mock-gemini", name="gemini-flash")
+    gemini._client = SimpleNamespace(models=SimpleNamespace(generate_content=_permanent_auth_fail))
+    backup = _FlakyProvider("groq", "m2", ["recovered-fast"])
+    router = LLMRouter(
+        deep_providers=[gemini, backup],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=3,
+        retry_base_delay=0.0,
+    )
+    resp = await router.generate_text(role=TaskRole.DEEP_REASON, system_prompt="sys", user_prompt="usr")
+    assert calls == 1  # Must NOT match "rate" in "generate_content" and retry 3 times!
+    assert backup.calls == 1
+    assert resp.text == "recovered-fast"
+
+    # Explicit SDK status_code takes precedence over message text
+    class _StatusErr(Exception):
+        def __init__(self, status_code: int, message: str) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    err_401, calls_401 = _fake_openai_provider([_StatusErr(401, "rate limit text ignored")], name="groq")
+    with pytest.raises(LLMProviderError) as exc_401:
+        await err_401.generate("sys", "usr")
+    assert exc_401.value.retryable is False
+    assert len(calls_401) == 1
+
+    err_429, _ = _fake_openai_provider([_StatusErr(429, "slow down")], name="groq")
+    with pytest.raises(LLMProviderError) as exc_429:
+        await err_429.generate("sys", "usr")
+    assert exc_429.value.retryable is True
+
+
+async def test_router_validates_malformed_custom_response_atomically_before_counting() -> None:
+    class _MalformedCustomProvider(BaseLLMProvider):
+        name = "custom-bad"
+        model = "v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            self.calls += 1
+            return LLMResponse.model_construct(
+                text="looks ok",
+                provider=self.name,
+                model=self.model,
+                input_tokens="not-an-int",
+                output_tokens=float("inf"),
+                latency_ms=1,
+            )
+
+    bad = _MalformedCustomProvider()
+    backup = _FlakyProvider("backup", "m2", ["clean-response"])
+    router = LLMRouter(
+        deep_providers=[bad, backup],
+        min_interval_seconds=0.0,
+        max_retries_per_provider=3,
+        retry_base_delay=0.0,
+    )
+    resp = await router.generate_text(role=TaskRole.DEEP_REASON, system_prompt="sys", user_prompt="usr")
+    assert bad.calls == 1
+    assert backup.calls == 1
+    assert resp.text == "clean-response"
+    assert router.call_count == 1
+    assert router.total_input_tokens == 10
+    assert router.total_output_tokens == 5
+    assert router.providers_used == {"backup:m2"}

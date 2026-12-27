@@ -7,7 +7,7 @@ import json
 import random
 import re
 import time
-from typing import TypeVar
+from typing import Any, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from evidentia.config import Settings
@@ -21,6 +21,47 @@ from evidentia.llm.base import (
 from evidentia.llm.providers import GeminiProvider, OpenAICompatibleProvider
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _normalize_response_tokens(raw: Any, provider_name: str, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise LLMProviderError(
+            provider_name,
+            f"Provider returned malformed {field_name} usage metric.",
+            retryable=False,
+        )
+    return max(0, raw)
+
+
+def _validate_router_response(provider_name: str, resp: Any) -> tuple[LLMResponse, int, int, str]:
+    if not isinstance(resp, LLMResponse) or not isinstance(resp.text, str):
+        raise LLMProviderError(
+            provider_name,
+            "Provider returned an invalid response object.",
+            retryable=False,
+        )
+    if not resp.text.strip():
+        raise LLMProviderError(
+            provider_name,
+            "Provider returned empty completion text.",
+            retryable=True,
+        )
+    if not isinstance(resp.provider, str) or not resp.provider.strip():
+        raise LLMProviderError(
+            provider_name,
+            "Provider returned a malformed provider identifier.",
+            retryable=False,
+        )
+    if not isinstance(resp.model, str) or not resp.model.strip():
+        raise LLMProviderError(
+            provider_name,
+            "Provider returned a malformed model identifier.",
+            retryable=False,
+        )
+    input_tokens = _normalize_response_tokens(resp.input_tokens, provider_name, "input_tokens")
+    output_tokens = _normalize_response_tokens(resp.output_tokens, provider_name, "output_tokens")
+    provider_label = f"{resp.provider}:{resp.model}"
+    return resp, input_tokens, output_tokens, provider_label
 
 
 class LLMRouter:
@@ -180,16 +221,19 @@ class LLMRouter:
             for attempt in range(self.max_retries_per_provider):
                 await self._pace(provider.name)
                 try:
-                    resp = await provider.generate(
+                    raw_resp = await provider.generate(
                         system_prompt,
                         user_prompt,
                         json_mode=json_mode,
                         temperature=temperature,
                     )
+                    resp, input_tokens, output_tokens, provider_label = _validate_router_response(
+                        provider.name, raw_resp
+                    )
                     self.call_count += 1
-                    self.total_input_tokens += resp.input_tokens
-                    self.total_output_tokens += resp.output_tokens
-                    self.providers_used.add(f"{resp.provider}:{resp.model}")
+                    self.total_input_tokens += input_tokens
+                    self.total_output_tokens += output_tokens
+                    self.providers_used.add(provider_label)
                     return resp
                 except LLMProviderError as exc:
                     errors.append(str(exc))
