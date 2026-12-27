@@ -8,28 +8,81 @@ class because the industry converged on the OpenAI Chat Completions wire protoco
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 import time
 from typing import Any
 
 from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse
 from evidentia.security import redact_secrets
 
-_RETRYABLE_HINTS = (
-    "429",
-    "500",
-    "502",
-    "503",
-    "504",
-    "rate",
-    "timeout",
-    "resource_exhausted",
-    "deadline_exceeded",
+_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_NON_RETRYABLE_HTTP_STATUS = frozenset({400, 401, 403, 404, 422})
+_RETRYABLE_EXC_NAMES = frozenset({
+    "APITimeoutError",
+    "APIConnectionError",
+    "RateLimitError",
+    "InternalServerError",
+})
+_NON_RETRYABLE_EXC_NAMES = frozenset({
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "NotFoundError",
+    "BadRequestError",
+    "UnprocessableEntityError",
+})
+_NON_RETRYABLE_TEXT_RE = re.compile(
+    r"\b(?:401|403|404)\b"
+    r"|api[\s_-]*key[\s_-]*(?:not[\s_-]*valid|invalid)"
+    r"|invalid[\s_-]*api[\s_-]*key"
+    r"|\bunauthenticated\b"
+    r"|\bpermission[\s_-]*denied\b"
+    r"|\bnot[\s_-]*found\b",
+    flags=re.IGNORECASE,
+)
+_RETRYABLE_TEXT_RE = re.compile(
+    r"\b(?:408|429|500|502|503|504)\b"
+    r"|\brate[\s_-]*limit(?:ed|s|ing)?\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\bresource[\s_-]*exhausted\b"
+    r"|\bdeadline[\s_-]*exceeded\b"
+    r"|\b(?:timed?\s*out|timeout)\b"
+    r"|\bservice[\s_-]*unavailable\b"
+    r"|\boverloaded\b",
+    flags=re.IGNORECASE,
 )
 
 
-def _is_retryable_provider_error(message: str) -> bool:
-    lowered = message.lower()
-    return any(hint in lowered for hint in _RETRYABLE_HINTS)
+def _extract_status_code(exc: Exception) -> int | None:
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+def _is_retryable_provider_error(exc: Exception, message: str) -> bool:
+    status_code = _extract_status_code(exc)
+    if status_code is not None:
+        if status_code in _NON_RETRYABLE_HTTP_STATUS:
+            return False
+        if status_code in _RETRYABLE_HTTP_STATUS:
+            return True
+
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    exc_name = type(exc).__name__
+    if exc_name in _NON_RETRYABLE_EXC_NAMES:
+        return False
+    if exc_name in _RETRYABLE_EXC_NAMES:
+        return True
+
+    if _NON_RETRYABLE_TEXT_RE.search(message) and not _RETRYABLE_TEXT_RE.search(message):
+        return False
+    return bool(_RETRYABLE_TEXT_RE.search(message))
 
 
 def _safe_token_count(usage: Any, attr: str) -> int:
@@ -276,7 +329,7 @@ class GeminiProvider(BaseLLMProvider):
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
             raise LLMProviderError(
-                self.name, msg, retryable=_is_retryable_provider_error(msg)
+                self.name, msg, retryable=_is_retryable_provider_error(exc, msg)
             ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -366,11 +419,11 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                     raise LLMProviderError(
                         self.name,
                         retry_msg,
-                        retryable=_is_retryable_provider_error(retry_msg),
+                        retryable=_is_retryable_provider_error(retry_exc, retry_msg),
                     ) from retry_exc
             else:
                 raise LLMProviderError(
-                    self.name, msg, retryable=_is_retryable_provider_error(msg)
+                    self.name, msg, retryable=_is_retryable_provider_error(exc, msg)
                 ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
