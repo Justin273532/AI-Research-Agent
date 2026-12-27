@@ -110,35 +110,7 @@ def _configured_secrets(settings: Settings) -> list[str]:
     ]
 
 
-@app.middleware("http")
-async def security_middleware(request: Request, call_next):
-    # 1. Host header check blocks DNS rebinding and malformed Host requests against localhost
-    host_headers = request.headers.getlist("host")
-    if len(host_headers) != 1 or parse_allowed_local_host_header(host_headers[0]) is None:
-        return JSONResponse(status_code=403, content={"detail": "Forbidden host header"})
-
-    # 2. CSRF / Cross-Site guard on state-changing requests
-    if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
-        sec_fetch_sites = [v.strip().lower() for v in request.headers.getlist("sec-fetch-site")]
-        if "cross-site" in sec_fetch_sites:
-            return JSONResponse(status_code=403, content={"detail": "Cross-site requests are blocked"})
-
-        origin_headers = request.headers.getlist("origin")
-        if len(origin_headers) > 1 or (
-            len(origin_headers) == 1 and not is_allowed_local_origin(origin_headers[0])
-        ):
-            return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
-
-        client_ip = request.client.host if request.client else "local"
-        if not _check_write_rate_limit(client_ip):
-            return JSONResponse(
-                status_code=429,
-                content={"detail": "Too many requests. Wait a moment before trying again."},
-            )
-
-    response = await call_next(request)
-
-    # 3. Security headers on every response
+def _apply_security_headers(response: Response) -> Response:
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -146,6 +118,46 @@ async def security_middleware(request: Request, call_next):
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Content-Security-Policy"] = _CSP_HEADER
     return response
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    # 1. Host header check blocks DNS rebinding and malformed Host requests against localhost
+    host_headers = request.headers.getlist("host")
+    if len(host_headers) != 1 or parse_allowed_local_host_header(host_headers[0]) is None:
+        return _apply_security_headers(
+            JSONResponse(status_code=403, content={"detail": "Forbidden host header"})
+        )
+
+    # 2. CSRF / Cross-Site guard on state-changing requests
+    if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
+        sec_fetch_sites = [v.strip().lower() for v in request.headers.getlist("sec-fetch-site")]
+        if "cross-site" in sec_fetch_sites:
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Cross-site requests are blocked"})
+            )
+
+        origin_headers = request.headers.getlist("origin")
+        if len(origin_headers) > 1 or (
+            len(origin_headers) == 1 and not is_allowed_local_origin(origin_headers[0])
+        ):
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
+            )
+
+        client_ip = request.client.host if request.client else "local"
+        if not _check_write_rate_limit(client_ip):
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests. Wait a moment before trying again."},
+                )
+            )
+
+    response = await call_next(request)
+
+    # 3. Security headers on every response
+    return _apply_security_headers(response)
 
 
 # Live research runs: each keeps an append-only event log so any number of SSE clients can
