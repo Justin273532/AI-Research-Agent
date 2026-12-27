@@ -454,10 +454,22 @@ def _pdf_support_available() -> bool:
     return True
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    settings = get_settings()
+def _snapshot_running_research() -> list[dict[str, Any]]:
+    """Capture a read-only snapshot of active research runs on the owning event loop."""
+    return [r.summary() for r in tuple(_live_runs.values()) if r.status == "running"]
+
+
+def _read_health_storage() -> tuple[dict[str, Any], int]:
     cache, store = _get_storage()
+    return cache.stats(), store.count_runs()
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    # Capture active runs on the owning event loop without mutating shared registries.
+    running_research = _snapshot_running_research()
+    settings = get_settings()
+    cache_stats, saved_runs_count = await asyncio.to_thread(_read_health_storage)
     return {
         "status": "ok",
         "today": today_iso(),
@@ -465,9 +477,9 @@ def health() -> dict[str, Any]:
         "tavily_enabled": bool(settings.tavily_api_key.strip()),
         "keyless_connectors": ["duckduckgo", "wikipedia", "arxiv", "hackernews"],
         "pdf_support": _pdf_support_available(),
-        "cache_stats": cache.stats(),
-        "saved_runs_count": store.count_runs(),
-        "running_research": [r.summary() for r in _live_runs.values() if r.status == "running"],
+        "cache_stats": cache_stats,
+        "saved_runs_count": saved_runs_count,
+        "running_research": running_research,
     }
 
 
@@ -558,15 +570,20 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
 
 
 @app.get("/api/research/{run_id}/status")
-def research_status(run_id: str) -> dict[str, Any]:
+async def research_status(run_id: str) -> dict[str, Any]:
     """Report whether a run is live, finished, failed, or cancelled (works after a page refresh)."""
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is not None:
         return live.summary()
-    _, store = _get_storage()
-    if store.get_report(run_id) is not None:
+
+    def _has_saved_report() -> bool:
+        _, store = _get_storage()
+        return store.get_report(run_id) is not None
+
+    if await asyncio.to_thread(_has_saved_report):
         return {"run_id": run_id, "status": "completed", "error": None, "event_count": 0}
     raise HTTPException(status_code=404, detail="Research run not found")
 
@@ -659,16 +676,23 @@ def get_run(run_id: str) -> dict[str, Any]:
 
 
 @app.delete("/api/runs/{run_id}")
-def delete_run(run_id: str) -> dict[str, Any]:
+async def delete_run(run_id: str) -> dict[str, Any]:
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is not None and live.status == "running":
         raise HTTPException(status_code=409, detail="This run is still in progress. Cancel it first.")
-    _, store = _get_storage()
-    if not store.delete_run(run_id):
+
+    def _delete_saved() -> bool:
+        _, store = _get_storage()
+        return store.delete_run(run_id)
+
+    if not await asyncio.to_thread(_delete_saved):
         raise HTTPException(status_code=404, detail="Research run not found")
-    _live_runs.pop(run_id, None)
+    current = _live_runs.get(run_id)
+    if current is None or current.status != "running":
+        _live_runs.pop(run_id, None)
     return {"run_id": run_id, "deleted": True}
 
 
@@ -766,10 +790,11 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
 
 
 @app.get("/api/evals/jobs/{job_id}")
-def get_eval_job(job_id: str) -> dict[str, Any]:
+async def get_eval_job(job_id: str) -> dict[str, Any]:
     """Poll status and results of a background evaluation suite run."""
     if not is_valid_identifier(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id format")
+    _cleanup_stale_state()
     job = _eval_jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Evaluation job not found")
