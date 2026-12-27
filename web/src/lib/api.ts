@@ -109,6 +109,7 @@ export function subscribeResearchStream(runId: string, handlers: StreamHandlers)
   };
 
   const forward = (e: MessageEvent) => {
+    if (settled) return;
     failures = 0;
     handlers.onConnectionChange?.(false);
     let parsed: ProgressEvent;
@@ -126,6 +127,7 @@ export function subscribeResearchStream(runId: string, handlers: StreamHandlers)
   for (const type of STREAM_EVENT_TYPES) es.addEventListener(type, forward as EventListener);
 
   es.addEventListener("end", (e) => {
+    if (settled) return;
     let status = "completed";
     let error: string | null = null;
     try {
@@ -141,6 +143,7 @@ export function subscribeResearchStream(runId: string, handlers: StreamHandlers)
   });
 
   es.onopen = () => {
+    if (settled) return;
     failures = 0;
     handlers.onConnectionChange?.(false);
   };

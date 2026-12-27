@@ -1,0 +1,110 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { findQuoteSpan, locateQuotes, overallEvidence, evidenceFromSummary } from "../src/lib/evidence.ts";
+import { loadCurrentReport, StreamGeneration } from "../src/lib/run-state.ts";
+import { subscribeResearchStream } from "../src/lib/api.ts";
+
+test("quote highlights the actual complete occurrence, never the prefix of a number", () => {
+  const source = "The rate was 500. Later the rate was 50.";
+  const span = findQuoteSpan(source, "the rate was 50");
+  assert.deepEqual(span, [source.lastIndexOf("the rate was 50"), source.length - 1]);
+  const highlights = locateQuotes(source, [{ claim_id: "c", quote_verified: true, verbatim_quote: "the rate was 50" }]);
+  assert.equal(highlights[0].start, source.lastIndexOf("the rate was 50"));
+});
+
+test("receipt tokens retain numerical punctuation and signs", () => {
+  for (const value of ["50.1", "50,000", "50 000", "-50", "+50", "−50", "50%", "50 %", "50‰"]) {
+    const source = "The rate was " + value + ".";
+    assert.equal(findQuoteSpan(source, "the rate was 50"), null, value);
+    const span = findQuoteSpan(source, "the rate was " + value);
+    assert.equal(source.slice(...span), source.slice(0, -1));
+  }
+  assert.equal(findQuoteSpan("The rate was 50.", "the rate was -50"), null);
+  assert.equal(findQuoteSpan("The rate was 50.2.", "the rate was 50.1"), null);
+});
+
+test("ordinary prose punctuation remains normalized with correct offsets", () => {
+  const source = "İstanbul: the “state-of-the-art” system worked.";
+  const span = findQuoteSpan(source, "the state of the art system worked");
+  assert.equal(source.slice(...span), "the “state-of-the-art” system worked");
+});
+
+function report(verified, domains, edges = true) {
+  return {
+    overall_consensus: .95,
+    sources: domains.map((domain, i) => ({ source_id: "S" + i, domain, authority_tier: "official_primary" })),
+    evidence_graph: {
+      claims: verified.map((quote_verified, i) => ({ claim_id: "C" + i, source_id: "S" + i, quote_verified })),
+      conflicts: [],
+      edges: edges ? [{ relation: "supports", source_claim_id: "C0", target_claim_id: "C1" }] : []
+    }
+  };
+}
+
+test("strong evidence requires verified cross-domain support", () => {
+  assert.equal(overallEvidence(report([false, false], ["a", "b"])).level, "moderate");
+  assert.equal(overallEvidence(report([true, false], ["a", "b"])).level, "moderate");
+  assert.equal(overallEvidence(report([true, true], ["a", "a"])).level, "moderate");
+  assert.equal(overallEvidence(report([true, true], ["a", "b"], false)).level, "moderate");
+  assert.equal(overallEvidence(report([true, true], ["a", "b"])).level, "strong");
+  assert.notEqual(evidenceFromSummary(.95, 2).label, "Strong evidence");
+});
+
+test("a delayed report cannot overwrite a newer route", async () => {
+  let route = "A";
+  let displayed;
+  let resolveA;
+  const fetcher = (id) => id === "A"
+    ? new Promise(resolve => { resolveA = resolve; })
+    : Promise.resolve({ run_id: "B" });
+  const requestA = loadCurrentReport("A", fetcher, () => route === "A", v => { displayed = v; });
+  route = "B";
+  await loadCurrentReport("B", fetcher, () => route === "B", v => { displayed = v; });
+  resolveA({ run_id: "A" });
+  await requestA;
+  assert.equal(displayed.run_id, "B");
+  await assert.rejects(loadCurrentReport("B", async () => ({ run_id: "A" }), () => true, () => {}), /different report/);
+});
+
+test("stale stream callbacks cannot regain ownership after another stream or unmount", () => {
+  const streams = new StreamGeneration();
+  const aIsCurrent = streams.begin();
+  assert.equal(aIsCurrent(), true);
+  // Merely viewing a demo/report does not begin or invalidate a stream.
+  assert.equal(aIsCurrent(), true);
+  const bIsCurrent = streams.begin();
+  assert.equal(aIsCurrent(), false);
+  assert.equal(bIsCurrent(), true);
+  streams.invalidate();
+  assert.equal(bIsCurrent(), false);
+});
+
+test("closed streams ignore already-queued events and open notifications", () => {
+  const previous = globalThis.EventSource;
+  let source;
+  class FakeEventSource {
+    static CLOSED = 2;
+    listeners = new Map();
+    constructor() { source = this; this.readyState = 1; }
+    addEventListener(type, callback) { this.listeners.set(type, callback); }
+    close() { this.readyState = FakeEventSource.CLOSED; }
+    emit(eventType, payload) { this.listeners.get(eventType)?.({ data: JSON.stringify(payload) }); }
+  }
+  globalThis.EventSource = FakeEventSource;
+  try {
+    let count = 0;
+    const callback = () => { count += 1; };
+    const cleanup = subscribeResearchStream("run_1", {
+      onEvent: callback, onComplete: callback, onError: callback, onCancelled: callback,
+      onLost: callback, onConnectionChange: callback
+    });
+    source.emit("step_logged", { event_type: "step_logged" });
+    assert.equal(count, 2); // one event plus its connection notification
+    cleanup();
+    source.emit("step_logged", { event_type: "step_logged" });
+    source.emit("end", { status: "completed" });
+    source.onopen();
+    source.onerror();
+    assert.equal(count, 2);
+  } finally { globalThis.EventSource = previous; }
+});
