@@ -89,12 +89,16 @@ upload artifacts. Run it explicitly when hosted verification is desired.
 - On POSIX systems, newly created dedicated local data directories (such as `data/` or
   new subdirectories under a custom `EVIDENTIA_DB_PATH`) are restricted to mode `0700`
   immediately upon creation, and local SQLite database files (including WAL/SHM
-  sidecars) are restricted to mode `0600` before SQLite opens them. Symbolic links for
-  database files or WAL/SHM sidecars are rejected explicitly, and pre-existing parent
-  directories are never modified (if an existing target directory is group- or
-  world-accessible, Evidentia logs a non-destructive warning). On non-POSIX platforms
-  (such as Windows) or filesystems that do not enforce POSIX mode bits, OS/filesystem
-  ACLs govern access instead.
+  sidecars) are validated via `O_NOFOLLOW` descriptor-based `fchmod` to mode `0600`
+  before every SQLite connection. Symbolic links for database files or WAL/SHM sidecars
+  are rejected explicitly, and POSIX file permission enforcement fails closed if `0600`
+  cannot be applied or verified (custom `EVIDENTIA_DB_PATH` locations on POSIX must
+  reside on a filesystem supporting POSIX mode bits). Because SQLite itself opens
+  databases by path, full protection against concurrent path replacement requires
+  keeping the database inside a trusted private (`0700`) parent directory. Pre-existing
+  parent directories are never modified; if an existing target directory is group- or
+  world-accessible, Evidentia logs a non-destructive warning. On non-POSIX platforms
+  (such as Windows), OS/filesystem ACLs govern access instead.
 - Untrusted page fetches use validated public addresses, pin each TCP connection
   to an accepted IP while retaining the logical HTTP Host and TLS hostname, and
   revalidate redirects. Environment proxies and unexpectedly compressed responses
