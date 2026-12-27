@@ -19,6 +19,7 @@ from evidentia.engine.pipeline import ResearchPipeline
 from evidentia.evals.runner import load_benchmarks, run_eval_suite
 from evidentia.models.events import ProgressEvent
 from evidentia.models.schemas import ResearchReport
+from evidentia.security import normalize_local_bind_host
 from evidentia.storage.cache import ResearchCache
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
@@ -43,6 +44,15 @@ def _validate_eval_depth(value: str) -> str:
     if value not in {"quick", "standard"}:
         raise typer.BadParameter("Depth must be quick or standard.")
     return value
+
+
+def _validate_local_bind_host(value: str) -> str:
+    normalized = normalize_local_bind_host(value)
+    if normalized is None:
+        raise typer.BadParameter(
+            "Only local loopback hosts are supported (127.0.0.1, localhost, or ::1)."
+        )
+    return normalized
 
 
 STAGE_STYLE = {
@@ -420,13 +430,20 @@ def cache_clear(expired_only: bool = typer.Option(False, "--expired-only", help=
 
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", help="Host address to bind."),
-    port: int = typer.Option(8000, help="Port to serve the FastAPI backend."),
+    host: str = typer.Option(
+        "127.0.0.1",
+        callback=_validate_local_bind_host,
+        help="Local loopback host to bind (127.0.0.1, localhost, or ::1).",
+    ),
+    port: int = typer.Option(8000, min=1, max=65535, help="Port to serve the FastAPI backend."),
 ) -> None:
     """Start the FastAPI backend and the Evidentia web workbench."""
     import uvicorn
 
-    console.print(f"[bold green]Starting EVIDENTIA Investigative Workbench at http://{escape(host)}:{port}[/bold green]")
+    display_host = f"[{host}]" if ":" in host else host
+    console.print(
+        f"[bold green]Starting EVIDENTIA Investigative Workbench at http://{escape(display_host)}:{port}[/bold green]"
+    )
     console.print("[dim]Open that URL in your browser and click 'Open the example report' or ask a question.[/dim]")
     uvicorn.run("evidentia.api.server:app", host=host, port=port, reload=False)
 
