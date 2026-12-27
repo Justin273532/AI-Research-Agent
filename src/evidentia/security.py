@@ -387,15 +387,11 @@ def prepare_private_directory(directory: Path) -> list[str]:
             break
         cursor = parent
 
-    created: list[Path] = []
     for path in reversed(missing):
         try:
             os.mkdir(path, _PRIVATE_DIR_MODE)
-            created.append(path)
         except FileExistsError:
             continue
-
-    for path in created:
         try:
             os.chmod(path, _PRIVATE_DIR_MODE)
         except OSError as exc:
