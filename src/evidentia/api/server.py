@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import time
@@ -34,10 +35,19 @@ from evidentia.storage.cache import ResearchCache
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        _cancel_housekeeping_timer()
+
+
 app = FastAPI(
     title="EVIDENTIA API",
     version="0.1.0",
     description="Adversarial Evidence-Graph AI Research Engine API",
+    lifespan=_lifespan,
 )
 
 _ALLOWED_LOCAL_HOSTS = ALLOWED_LOCAL_REQUEST_HOSTS
@@ -121,6 +131,7 @@ def _check_write_rate_limit(client_ip: str) -> bool:
     if len(bucket) >= _RATE_MAX_WRITES_PER_WINDOW:
         return False
     bucket.append(now)
+    _schedule_housekeeping()
     return True
 
 
@@ -197,6 +208,7 @@ async def security_middleware(request: Request, call_next):
 # Live research runs: each keeps an append-only event log so any number of SSE clients can
 # subscribe, reconnect (via Last-Event-ID), or replay a run after a page refresh.
 _FINISHED_RUN_TTL_SECONDS = 600.0
+_MAX_FINISHED_RUNS = 64
 _SSE_KEEPALIVE_SECONDS = 15.0
 
 
@@ -211,7 +223,7 @@ class LiveRun:
         self.events: list[dict[str, Any]] = []
         self.task: asyncio.Task[Any] | None = None
         self.started_at = time.time()
-        self.updated_at = time.monotonic()
+        self.updated_at = _monotonic()
         self._changed = asyncio.Event()
 
     @property
@@ -226,9 +238,10 @@ class LiveRun:
         self.status = status
         self.error = error
         self._touch()
+        _schedule_housekeeping()
 
     def _touch(self) -> None:
-        self.updated_at = time.monotonic()
+        self.updated_at = _monotonic()
         # Wake every current waiter, then arm a fresh event for future waiters
         previous, self._changed = self._changed, asyncio.Event()
         previous.set()
@@ -248,7 +261,13 @@ _live_runs: dict[str, LiveRun] = {}
 
 # In-memory background evaluation job registry (prevents HTTP timeouts on multi-case benchmarks)
 _EVAL_JOB_TTL_SECONDS = 1800.0
+_MAX_FINISHED_EVAL_JOBS = 32
 _eval_jobs: dict[str, dict[str, Any]] = {}
+
+# Debounced one-shot housekeeping timer owned by the running asyncio loop (no busy loop)
+_housekeeping_handle: asyncio.TimerHandle | None = None
+_housekeeping_due_at: float | None = None
+_housekeeping_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _running_research_count() -> int:
@@ -256,22 +275,116 @@ def _running_research_count() -> int:
 
 
 def _cleanup_stale_state() -> None:
-    now = time.monotonic()
+    now = _monotonic()
+    _prune_write_rate_limiter(now)
+
     stale_runs = [
         rid
         for rid, run in _live_runs.items()
-        if run.status != "running" and now - run.updated_at > _FINISHED_RUN_TTL_SECONDS
+        if run.status != "running" and (now - run.updated_at) > _FINISHED_RUN_TTL_SECONDS
     ]
     for rid in stale_runs:
         _live_runs.pop(rid, None)
 
+    finished_runs = [
+        (run.updated_at, rid) for rid, run in _live_runs.items() if run.status != "running"
+    ]
+    if len(finished_runs) > _MAX_FINISHED_RUNS:
+        finished_runs.sort()
+        for _, rid in finished_runs[: len(finished_runs) - _MAX_FINISHED_RUNS]:
+            _live_runs.pop(rid, None)
+
     stale_evals = [
         jid
         for jid, info in _eval_jobs.items()
-        if info.get("status") != "running" and (now - info.get("updated_at", now) > _EVAL_JOB_TTL_SECONDS)
+        if info.get("status") != "running"
+        and jid not in _running_eval_ids
+        and (now - float(info.get("updated_at", now))) > _EVAL_JOB_TTL_SECONDS
     ]
     for jid in stale_evals:
         _eval_jobs.pop(jid, None)
+
+    finished_evals = [
+        (float(info.get("updated_at", now)), jid)
+        for jid, info in _eval_jobs.items()
+        if info.get("status") != "running" and jid not in _running_eval_ids
+    ]
+    if len(finished_evals) > _MAX_FINISHED_EVAL_JOBS:
+        finished_evals.sort()
+        for _, jid in finished_evals[: len(finished_evals) - _MAX_FINISHED_EVAL_JOBS]:
+            _eval_jobs.pop(jid, None)
+
+
+def _next_housekeeping_due(now: float) -> float | None:
+    """Return the earliest monotonic deadline when any tracked entry expires, or None."""
+    earliest: float | None = None
+
+    def _consider(ts: float) -> None:
+        nonlocal earliest
+        if earliest is None or ts < earliest:
+            earliest = ts
+
+    for bucket in _write_timestamps.values():
+        if bucket:
+            _consider(bucket[0] + _RATE_WINDOW_SECONDS)
+    for run in _live_runs.values():
+        if run.status != "running":
+            _consider(run.updated_at + _FINISHED_RUN_TTL_SECONDS)
+    for jid, info in _eval_jobs.items():
+        if info.get("status") != "running" and jid not in _running_eval_ids:
+            _consider(float(info.get("updated_at", now)) + _EVAL_JOB_TTL_SECONDS)
+
+    return earliest
+
+
+def _cancel_housekeeping_timer() -> None:
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    if _housekeeping_handle is not None:
+        _housekeeping_handle.cancel()
+        _housekeeping_handle = None
+    _housekeeping_due_at = None
+    _housekeeping_loop = None
+
+
+def _schedule_housekeeping() -> None:
+    """Arm one debounced event-loop timer for the next expiry; stops completely when idle."""
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if _housekeeping_loop is not loop:
+        _cancel_housekeeping_timer()
+
+    now = _monotonic()
+    due = _next_housekeeping_due(now)
+    if due is None:
+        _cancel_housekeeping_timer()
+        return
+
+    if (
+        _housekeeping_handle is not None
+        and not _housekeeping_handle.cancelled()
+        and _housekeeping_due_at is not None
+        and _housekeeping_due_at <= due
+    ):
+        return
+
+    _cancel_housekeeping_timer()
+    delay = max(0.0, due - now) + 0.05
+    _housekeeping_due_at = due
+    _housekeeping_loop = loop
+    _housekeeping_handle = loop.call_later(delay, _on_housekeeping_timer)
+
+
+def _on_housekeeping_timer() -> None:
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    _housekeeping_handle = None
+    _housekeeping_due_at = None
+    _housekeeping_loop = None
+    _cleanup_stale_state()
+    _schedule_housekeeping()
 
 
 class ResearchRequest(BaseModel):
@@ -462,6 +575,7 @@ def research_status(run_id: str) -> dict[str, Any]:
 async def cancel_research(run_id: str) -> dict[str, str]:
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is None:
         raise HTTPException(status_code=404, detail="No active research run with this id")
@@ -485,6 +599,7 @@ async def stream_research(
     """
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is None:
         raise HTTPException(status_code=404, detail="No active stream for this run_id")
@@ -593,7 +708,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
         "status": "running",
         "result": None,
         "error": None,
-        "updated_at": time.monotonic(),
+        "updated_at": _monotonic(),
     }
 
     async def _run_eval_job() -> None:
@@ -610,7 +725,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "completed",
                 "result": result.model_dump(),
                 "error": None,
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         except asyncio.CancelledError:
             _eval_jobs[job_id] = {
@@ -618,7 +733,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": "Evaluation was cancelled.",
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         except Exception as exc:
             _eval_jobs[job_id] = {
@@ -626,10 +741,11 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": redact_secrets(str(exc), secrets)[:400],
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         finally:
             _running_eval_ids.discard(job_id)
+            _schedule_housekeeping()
 
     eval_task = _spawn_background(_run_eval_job())
 
@@ -641,8 +757,9 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": "Evaluation was cancelled.",
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
+            _schedule_housekeeping()
 
     eval_task.add_done_callback(_on_eval_done)
     return {"job_id": job_id, "status": "running"}
