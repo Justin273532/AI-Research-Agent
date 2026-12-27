@@ -11,12 +11,17 @@ Provides defense-in-depth across:
 from __future__ import annotations
 
 import asyncio
+import errno
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap to prevent memory exhaustion
 MAX_PDF_FETCH_BYTES = 8 * 1024 * 1024  # PDFs (papers, reports) are larger; still hard-capped
@@ -349,12 +354,168 @@ def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
     return result
 
 
-def restrict_file_permissions(path: Path) -> None:
-    """Best-effort chmod 0600 on sensitive local files (e.g. SQLite DB, .env) on POSIX systems."""
-    if os.name != "posix":
-        return
+_PRIVATE_DIR_MODE = 0o700
+_PRIVATE_FILE_MODE = 0o600
+_UNSAFE_POSIX_BITS = 0o077  # any group or other permission bits
+
+
+def _is_posix_platform() -> bool:
+    return os.name == "posix"
+
+
+def is_posix_mode_too_permissive(mode: int) -> bool:
+    """Return True if a POSIX mode grants any group or world permissions."""
+    return bool(stat.S_IMODE(mode) & _UNSAFE_POSIX_BITS)
+
+
+def prepare_private_directory(directory: Path) -> list[str]:
+    """Create missing dedicated local directories with mode 0700 on POSIX without modifying existing parents.
+
+    Returns non-destructive warning messages when a target directory remains group/world-accessible
+    or when POSIX permission enforcement fails.
+    """
+    warnings: list[str] = []
+    if not _is_posix_platform():
+        directory.mkdir(parents=True, exist_ok=True)
+        return warnings
+
+    missing: list[Path] = []
+    cursor = directory
+    while not cursor.exists() and not cursor.is_symlink():
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, _PRIVATE_DIR_MODE)
+        except FileExistsError:
+            continue
+        try:
+            os.chmod(path, _PRIVATE_DIR_MODE)
+        except OSError as exc:
+            msg = f"Could not enforce 0o700 permissions on newly created directory {path}: {exc}"
+            logger.warning(msg)
+            warnings.append(msg)
+
     try:
-        if path.is_file():
-            os.chmod(path, 0o600)
+        st = os.stat(directory)
+        if stat.S_ISDIR(st.st_mode) and is_posix_mode_too_permissive(st.st_mode):
+            actual = oct(stat.S_IMODE(st.st_mode))
+            msg = (
+                f"Local data directory {directory} has permissive permissions ({actual}); "
+                "consider restricting it to 0o700 or setting EVIDENTIA_DB_PATH to a private directory."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
     except OSError:
         pass
+
+    return warnings
+
+
+def reject_symlink_path(path: Path, *, label: str = "database file") -> None:
+    """Raise PermissionError if path is a symbolic link."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to use symlink for {label}: {path}")
+
+
+def _fchmod_and_verify_regular_fd(fd: int, path: Path) -> None:
+    """Verify an already-open descriptor refers to a regular file, fchmod 0600, and fail closed."""
+    st_before = os.fstat(fd)
+    if not stat.S_ISREG(st_before.st_mode):
+        raise PermissionError(f"Refusing to use non-regular file for sensitive local data: {path}")
+
+    try:
+        os.fchmod(fd, _PRIVATE_FILE_MODE)
+    except OSError as exc:
+        actual = oct(stat.S_IMODE(st_before.st_mode))
+        raise PermissionError(
+            f"Could not enforce 0o600 permissions on {path} (current mode {actual}): {exc}"
+        ) from exc
+
+    st_after = os.fstat(fd)
+    if is_posix_mode_too_permissive(st_after.st_mode):
+        actual = oct(stat.S_IMODE(st_after.st_mode))
+        raise PermissionError(
+            f"Sensitive local file {path} still has permissive permissions ({actual}) after fchmod."
+        )
+
+
+def create_private_file_if_missing(path: Path) -> list[str]:
+    """Ensure a local file exists without following symlinks and enforce mode 0600 on POSIX.
+
+    Raises PermissionError if `path` is a symlink or if 0600 cannot be enforced on POSIX,
+    and propagates unexpected OSError from `os.open` so callers never fall back silently.
+    """
+    reject_symlink_path(path)
+    if not _is_posix_platform():
+        return []
+
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, _PRIVATE_FILE_MODE)
+    except FileExistsError:
+        return restrict_file_permissions(path, missing_ok=False)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing to use symlink for database file: {path}") from exc
+        raise
+
+    try:
+        _fchmod_and_verify_regular_fd(fd, path)
+    finally:
+        os.close(fd)
+    return []
+
+
+def restrict_file_permissions(path: Path, *, missing_ok: bool = True) -> list[str]:
+    """Enforce mode 0600 on a sensitive local regular file via descriptor-based fchmod on POSIX.
+
+    Uses O_NOFOLLOW + fstat(S_ISREG) + fchmod(fd, 0o600) to avoid path-swap chmod races,
+    and fails closed (raises PermissionError) if permissions cannot be restricted on POSIX.
+    """
+    reject_symlink_path(path, label="sensitive local file")
+    if not _is_posix_platform():
+        return []
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return []
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing to use symlink for sensitive local file: {path}") from exc
+        # Under an extreme restrictive umask (e.g. 0777), SQLite may create a 0000 sidecar
+        # that is non-permissive but owner-unreadable until 0600 is restored.
+        if exc.errno == errno.EACCES:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing to use symlink for sensitive local file: {path}") from exc
+            if (
+                stat.S_ISREG(st.st_mode)
+                and (stat.S_IMODE(st.st_mode) & 0o400) == 0
+                and not is_posix_mode_too_permissive(st.st_mode)
+            ):
+                try:
+                    os.chmod(path, _PRIVATE_FILE_MODE)
+                    fd = os.open(path, open_flags)
+                except OSError as retry_exc:
+                    raise PermissionError(
+                        f"Could not enforce 0o600 permissions on {path}: {retry_exc}"
+                    ) from retry_exc
+            else:
+                raise PermissionError(f"Could not open {path} to enforce 0o600 permissions: {exc}") from exc
+        else:
+            raise PermissionError(f"Could not open {path} to enforce 0o600 permissions: {exc}") from exc
+
+    try:
+        _fchmod_and_verify_regular_fd(fd, path)
+    finally:
+        os.close(fd)
+    return []

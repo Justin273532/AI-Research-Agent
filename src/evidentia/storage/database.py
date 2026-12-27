@@ -13,7 +13,12 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-from evidentia.security import restrict_file_permissions
+from evidentia.security import (
+    create_private_file_if_missing,
+    prepare_private_directory,
+    reject_symlink_path,
+    restrict_file_permissions,
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS search_cache (
@@ -86,20 +91,62 @@ class Database:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.permission_warnings: list[str] = []
+        self._ensure_private_storage()
         self._init_schema()
+
+    def _database_file_paths(self) -> tuple[Path, Path, Path]:
+        return (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        )
+
+    def _reject_database_symlinks(self) -> None:
+        if str(self.db_path) == ":memory:":
+            return
+        for candidate in self._database_file_paths():
+            reject_symlink_path(candidate, label="SQLite database file")
+
+    def _record_warnings(self, warnings: list[str]) -> None:
+        for warning in warnings:
+            if warning not in self.permission_warnings:
+                self.permission_warnings.append(warning)
+
+    def _ensure_private_storage(self) -> None:
+        """Enforce directory, symlink, private creation, and 0600 file invariants before opening SQLite."""
+        if str(self.db_path) == ":memory:":
+            return
+        self._reject_database_symlinks()
+        self._record_warnings(prepare_private_directory(self.db_path.parent))
+        self._reject_database_symlinks()
+        self._record_warnings(create_private_file_if_missing(self.db_path))
+        self._record_warnings(self._restrict_database_files())
+
+    def _restrict_database_files(self) -> list[str]:
+        if str(self.db_path) == ":memory:":
+            return []
+        warnings: list[str] = []
+        for idx, candidate in enumerate(self._database_file_paths()):
+            reject_symlink_path(candidate, label="SQLite database file")
+            warnings.extend(restrict_file_permissions(candidate, missing_ok=idx > 0))
+        return warnings
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-        restrict_file_permissions(self.db_path)
+            self._record_warnings(self._restrict_database_files())
+        # Re-check after closing in case SQLite created or touched WAL files during commit/checkpoint
+        self._record_warnings(self._restrict_database_files())
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        self._ensure_private_storage()
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
+            self._record_warnings(self._restrict_database_files())
             conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
             conn.commit()
