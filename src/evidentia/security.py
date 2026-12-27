@@ -59,6 +59,88 @@ _INVISIBLE_CONTROL_RE = re.compile(
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _XML_DANGEROUS_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
 
+ALLOWED_LOCAL_BIND_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+ALLOWED_LOCAL_REQUEST_HOSTS = ALLOWED_LOCAL_BIND_HOSTS | {"testserver"}
+
+
+def _parse_valid_port(port_str: str) -> int | None:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    port = int(port_str)
+    return port if 1 <= port <= 65535 else None
+
+
+def normalize_local_bind_host(host: str) -> str | None:
+    """Return a normalized local loopback bind host, or None if not allowed."""
+    if not host or any(ch in host for ch in ("\x00", "\r", "\n")):
+        return None
+    raw = host.strip().lower()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            return None
+        return "::1" if raw[1:-1] == "::1" else None
+    return raw if raw in ALLOWED_LOCAL_BIND_HOSTS else None
+
+
+def parse_allowed_local_host_header(host_header: str) -> str | None:
+    """Strictly validate an HTTP Host/authority value against the local-only allowlist."""
+    if not host_header or any(ch in host_header for ch in ("\x00", "\r", "\n")):
+        return None
+    raw = host_header.strip().lower()
+    if not raw:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if any(ch in raw for ch in ("/", "\\", "@", "?", "#", ",")):
+        return None
+
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end <= 1:
+            return None
+        host_part = raw[1:end]
+        rest = raw[end + 1 :]
+        if host_part != "::1":
+            return None
+        if rest:
+            if not rest.startswith(":") or _parse_valid_port(rest[1:]) is None:
+                return None
+        return host_part
+
+    if "[" in raw or "]" in raw:
+        return None
+
+    if ":" in raw:
+        host_part, port_part = raw.split(":", 1)
+        if _parse_valid_port(port_part) is None:
+            return None
+    else:
+        host_part = raw
+
+    return host_part if host_part in ALLOWED_LOCAL_REQUEST_HOSTS else None
+
+
+def is_allowed_local_origin(origin_header: str) -> bool:
+    """Return True only for strict http(s) local loopback origins with no path or userinfo."""
+    if not origin_header or any(ch in origin_header for ch in ("\x00", "\r", "\n")):
+        return False
+    raw = origin_header.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
+        return False
+    return parse_allowed_local_host_header(parsed.netloc) is not None
+
 
 def is_valid_identifier(value: str) -> bool:
     """Validate run_id / job_id format strictly."""
