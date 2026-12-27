@@ -23,6 +23,7 @@ import {
   formatDateShort,
   formatDuration,
   pluralize,
+  safeHttpUrl,
   sourceNumber,
 } from "../lib/labels";
 import type { ConflictDossier, ResearchReport, SourceDocument } from "../types";
@@ -430,12 +431,34 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
       <section className="hidden print:block space-y-2">
         <h2 className="text-xl font-bold">Sources</h2>
         <ol className="list-decimal pl-5 space-y-1 text-sm">
-          {report.sources.map((s) => (
-            <li key={s.source_id}>
-              {s.title} — {s.domain}
-              {s.published_date ? `, ${formatDateShort(s.published_date)}` : ""} <a href={s.url}>{s.url}</a>
-            </li>
-          ))}
+          {report.sources.map((s) => {
+            const href = safeHttpUrl(s.url);
+            const fallbackLabel = (s.url || "").trim();
+            return (
+              <li key={s.source_id} className="break-words">
+                {s.title} — {s.domain}
+                {s.published_date ? `, ${formatDateShort(s.published_date)}` : ""}
+                {href ? (
+                  <>
+                    {" "}
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="no-print-url break-all"
+                    >
+                      {href}
+                    </a>
+                  </>
+                ) : fallbackLabel ? (
+                  <>
+                    {" "}
+                    <span className="break-all">{fallbackLabel}</span>
+                  </>
+                ) : null}
+              </li>
+            );
+          })}
         </ol>
       </section>
 
