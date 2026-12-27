@@ -189,7 +189,7 @@ async def test_eval_cancelled_before_start_releases_slot(monkeypatch) -> None:
     with pytest.raises(asyncio.CancelledError):
         await tasks[0]
     await asyncio.sleep(0)
-    job = server.get_eval_job(result["job_id"])
+    job = await server.get_eval_job(result["job_id"])
     assert job["status"] == "failed"
     assert job["error"] == "Evaluation was cancelled."
     assert not server._running_eval_ids
@@ -208,3 +208,214 @@ def test_oversized_sse_cursor_does_not_crash(tmp_path: Path, monkeypatch) -> Non
     response = client.get("/api/research/run_cursor1/stream", headers={"Last-Event-ID": "9" * 5000})
     assert response.status_code == 200
     assert "event 0" in response.text and "event: end" in response.text
+
+
+def test_rate_limiter_evicts_expired_keys_and_bounds_distinct_clients(monkeypatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(server, "_write_timestamps", {})
+
+    # Distinct clients accumulate within window, then evict cleanly after TTL
+    for i in range(50):
+        assert server._check_write_rate_limit(f"127.0.0.{i + 1}") is True
+    assert len(server._write_timestamps) == 50
+
+    now[0] += server._RATE_WINDOW_SECONDS + 1.0
+    assert server._check_write_rate_limit("127.0.0.1") is True
+    assert list(server._write_timestamps.keys()) == ["127.0.0.1"]
+
+    # Excessive writes from one client are still rejected at the existing cap
+    for _ in range(server._RATE_MAX_WRITES_PER_WINDOW - 1):
+        assert server._check_write_rate_limit("127.0.0.1") is True
+    assert server._check_write_rate_limit("127.0.0.1") is False
+
+    # Hard cap on tracked distinct clients prevents unbounded memory growth within a window
+    monkeypatch.setattr(server, "_write_timestamps", {})
+    monkeypatch.setattr(server, "_RATE_MAX_TRACKED_CLIENTS", 5)
+    for i in range(5):
+        assert server._check_write_rate_limit(f"client-{i}") is True
+    assert server._check_write_rate_limit("client-overflow") is False
+    assert len(server._write_timestamps) == 5
+
+    now[0] += server._RATE_WINDOW_SECONDS + 1.0
+    assert server._check_write_rate_limit("client-overflow") is True
+    assert list(server._write_timestamps.keys()) == ["client-overflow"]
+
+
+def test_finished_runs_and_eval_jobs_evict_after_ttl_while_live_jobs_remain(tmp_path: Path, monkeypatch) -> None:
+    now = [2000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: now[0])
+    client = _client(tmp_path, monkeypatch)
+
+    live_run = server.LiveRun("run_live001", "Still running")
+    done_run = _finished_run("run_done001", n_events=2)
+    monkeypatch.setattr(server, "_live_runs", {"run_live001": live_run, "run_done001": done_run})
+    monkeypatch.setattr(server, "_running_eval_ids", {"eval_live001"})
+    monkeypatch.setattr(
+        server,
+        "_eval_jobs",
+        {
+            "eval_live001": {
+                "job_id": "eval_live001",
+                "status": "running",
+                "result": None,
+                "error": None,
+                "updated_at": now[0],
+            },
+            "eval_done001": {
+                "job_id": "eval_done001",
+                "status": "completed",
+                "result": {"eval_id": "eval_1"},
+                "error": None,
+                "updated_at": now[0],
+            },
+        },
+    )
+
+    # Advance past finished-run TTL (600s) but before eval TTL (1800s)
+    now[0] += server._FINISHED_RUN_TTL_SECONDS + 1.0
+    assert client.get("/api/research/run_done001/status").status_code == 404
+    assert "run_done001" not in server._live_runs
+    assert "run_live001" in server._live_runs
+    assert client.get("/api/research/run_live001/status").json()["status"] == "running"
+    assert client.get("/api/evals/jobs/eval_done001").status_code == 200
+
+    # Advance past eval TTL (1800s): finished eval is evicted while both live jobs remain
+    now[0] += server._EVAL_JOB_TTL_SECONDS
+    assert client.get("/api/evals/jobs/eval_done001").status_code == 404
+    assert "eval_done001" not in server._eval_jobs
+    assert "run_live001" in server._live_runs
+    assert "eval_live001" in server._eval_jobs
+
+
+def test_finished_run_and_eval_capacity_caps_evict_oldest_terminal_only(monkeypatch) -> None:
+    now = [3000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(server, "_MAX_FINISHED_RUNS", 3)
+    monkeypatch.setattr(server, "_MAX_FINISHED_EVAL_JOBS", 2)
+
+    runs: dict[str, server.LiveRun] = {"run_active": server.LiveRun("run_active", "Active")}
+    for i in range(5):
+        now[0] += 1.0
+        runs[f"run_fin_{i}"] = _finished_run(f"run_fin_{i}", n_events=1)
+    monkeypatch.setattr(server, "_live_runs", runs)
+
+    evals: dict[str, dict] = {
+        "eval_active": {
+            "job_id": "eval_active",
+            "status": "running",
+            "result": None,
+            "error": None,
+            "updated_at": 3000.0,
+        }
+    }
+    for i in range(4):
+        now[0] += 1.0
+        evals[f"eval_fin_{i}"] = {
+            "job_id": f"eval_fin_{i}",
+            "status": "completed",
+            "result": None,
+            "error": None,
+            "updated_at": now[0],
+        }
+    monkeypatch.setattr(server, "_running_eval_ids", {"eval_active"})
+    monkeypatch.setattr(server, "_eval_jobs", evals)
+
+    server._cleanup_stale_state()
+    assert set(server._live_runs.keys()) == {"run_active", "run_fin_2", "run_fin_3", "run_fin_4"}
+    assert set(server._eval_jobs.keys()) == {"eval_active", "eval_fin_2", "eval_fin_3"}
+
+
+async def test_idle_ttl_housekeeping_uses_one_shot_timer_without_busy_loop(monkeypatch) -> None:
+    now = [5000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(server, "_write_timestamps", {})
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "_eval_jobs", {})
+    monkeypatch.setattr(server, "_running_eval_ids", set())
+    server._cancel_housekeeping_timer()
+
+    loop = asyncio.get_running_loop()
+    scheduled: list[tuple[float, object]] = []
+    real_call_later = loop.call_later
+
+    class _FakeHandle:
+        def __init__(self, cb) -> None:
+            self.cb = cb
+            self._cancelled = False
+
+        def cancel(self) -> None:
+            self._cancelled = True
+
+        def cancelled(self) -> bool:
+            return self._cancelled
+
+    def _capture_call_later(delay, callback, *args):
+        if callback is server._on_housekeeping_timer:
+            handle = _FakeHandle(callback)
+            scheduled.append((delay, handle))
+            return handle
+        return real_call_later(delay, callback, *args)
+
+    monkeypatch.setattr(loop, "call_later", _capture_call_later)
+
+    run1 = server.LiveRun("run_idle1", "Topic 1")
+    server._live_runs["run_idle1"] = run1
+    run1.finish("completed")
+    assert len(scheduled) == 1
+    assert scheduled[0][0] == pytest.approx(server._FINISHED_RUN_TTL_SECONDS + 0.05, abs=0.1)
+
+    # A second run finishing later reuses the earlier one-shot timer (debounced, no busy loop)
+    now[0] += 10.0
+    run2 = server.LiveRun("run_idle2", "Topic 2")
+    server._live_runs["run_idle2"] = run2
+    run2.finish("completed")
+    assert len(scheduled) == 1
+
+    # Advance fake clock past both TTLs and fire the single callback: evicts both and stops arming
+    now[0] += server._FINISHED_RUN_TTL_SECONDS + 5.0
+    server._on_housekeeping_timer()
+    assert server._live_runs == {}
+    assert server._housekeeping_handle is None
+    assert len(scheduled) == 1
+
+
+async def test_concurrent_health_observation_does_not_mutate_or_fail_under_registry_updates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    now = [6000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: now[0])
+    monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "health_conc.db"))
+    server._cancel_housekeeping_timer()
+
+    expired = _finished_run("run_exp_ro", n_events=1)
+    active = server.LiveRun("run_keep_ro", "Active Run")
+    monkeypatch.setattr(server, "_live_runs", {"run_exp_ro": expired, "run_keep_ro": active})
+    now[0] += server._FINISHED_RUN_TTL_SECONDS + 10.0
+
+    # Health observation must be read-only (does not mutate _live_runs) and only reports active runs
+    before_keys = set(server._live_runs.keys())
+    snap = await server.health()
+    assert set(server._live_runs.keys()) == before_keys
+    assert [r["run_id"] for r in snap["running_research"]] == ["run_keep_ro"]
+
+    # Concurrent health reads alongside rapid registry mutations must never raise RuntimeError
+    async def _mutate_registry() -> None:
+        for i in range(25):
+            rid = f"run_mut_{i}"
+            run = server.LiveRun(rid, f"Topic {i}")
+            server._live_runs[rid] = run
+            await asyncio.sleep(0)
+            run.push(ProgressEvent(run_id=rid, event_type="stage_start", stage="search", message="go"))
+            run.finish("completed")
+            await asyncio.sleep(0)
+            server._live_runs.pop(rid, None)
+
+    results = await asyncio.gather(_mutate_registry(), *[server.health() for _ in range(15)])
+    health_responses = results[1:]
+    assert all(r["status"] == "ok" for r in health_responses)
+    assert all(
+        all(item["status"] == "running" for item in r["running_research"])
+        for r in health_responses
+    )
+    server._cancel_housekeeping_timer()
