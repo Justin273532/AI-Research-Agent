@@ -69,3 +69,53 @@ def test_page_cache_and_expiration(tmp_path: Path) -> None:
         conn.execute("UPDATE page_cache SET expires_at = ?", (past,))
 
     assert cache.get_page(url) is None
+
+
+def test_search_cache_preserves_meaningful_punctuation(tmp_path: Path) -> None:
+    cache = ResearchCache(Database(tmp_path / "test.db"))
+    cpp = [SearchResult(title="C++", url="https://example.com/cpp", provider="tavily")]
+    csharp = [SearchResult(title="C#", url="https://example.com/csharp", provider="tavily")]
+    cache.set_search("tavily", "Learn C++", 3, cpp)
+    assert cache.get_search("tavily", "Learn C#", 3) is None
+    cache.set_search("tavily", "Learn C#", 3, csharp)
+    assert cache.get_search("tavily", "Learn C++", 3) == cpp
+    assert cache.get_search("tavily", "Learn C#", 3) == csharp
+
+
+def test_page_refresh_updates_all_source_metadata(tmp_path: Path) -> None:
+    cache = ResearchCache(Database(tmp_path / "test.db"))
+    url = "https://example.com/article"
+    cache.set_page(
+        url=url, title="Old", domain="old.example.com",
+        authority_tier=AuthorityTier.ESTABLISHED_MEDIA, cleaned_text="Original article.",
+        published_date="2024-01-01",
+    )
+    cache.set_page(
+        url=url, title="New", domain="example.com",
+        authority_tier=AuthorityTier.GENERAL_WEB, cleaned_text="Updated article.",
+        published_date="2026-01-01",
+    )
+    cached = cache.get_page(url)
+    assert cached is not None
+    assert cached["title"] == "New"
+    assert cached["domain"] == "example.com"
+    assert cached["authority_tier"] == AuthorityTier.GENERAL_WEB.value
+    assert cached["published_date"] == "2026-01-01"
+
+
+def test_saved_report_refresh_keeps_list_metadata_consistent(tmp_path: Path) -> None:
+    from evidentia.api.demo_data import build_demo_report
+    from evidentia.storage.trace_store import TraceStore
+
+    store = TraceStore(Database(tmp_path / "test.db"))
+    report = build_demo_report()
+    store.save_report(report)
+    updated = report.model_copy(update={
+        "topic": "Updated topic", "depth": "quick", "created_at": "2026-12-01T12:00:00+00:00",
+    })
+    store.save_report(updated)
+    row = store.list_runs(limit=1)[0]
+    saved = store.get_report(report.run_id)
+    assert saved is not None
+    for field in ("topic", "depth", "created_at"):
+        assert row[field] == getattr(saved, field)

@@ -25,6 +25,9 @@ class TraceStore:
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
+                    topic = excluded.topic,
+                    depth = excluded.depth,
+                    created_at = excluded.created_at,
                     overall_consensus = excluded.overall_consensus,
                     sources_count = excluded.sources_count,
                     conflicts_count = excluded.conflicts_count,
