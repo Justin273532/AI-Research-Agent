@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap to prevent memory exhaustion
 MAX_PDF_FETCH_BYTES = 8 * 1024 * 1024  # PDFs (papers, reports) are larger; still hard-capped
@@ -349,12 +353,99 @@ def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
     return result
 
 
-def restrict_file_permissions(path: Path) -> None:
-    """Best-effort chmod 0600 on sensitive local files (e.g. SQLite DB, .env) on POSIX systems."""
+_PRIVATE_DIR_MODE = 0o700
+_PRIVATE_FILE_MODE = 0o600
+_UNSAFE_POSIX_BITS = 0o077  # any group or other permission bits
+
+
+def is_posix_mode_too_permissive(mode: int) -> bool:
+    """Return True if a POSIX mode grants any group or world permissions."""
+    return bool(stat.S_IMODE(mode) & _UNSAFE_POSIX_BITS)
+
+
+def prepare_private_directory(directory: Path) -> list[str]:
+    """Create missing dedicated local directories with mode 0700 on POSIX without modifying existing parents.
+
+    Returns non-destructive warning messages when a target directory remains group/world-accessible
+    or when POSIX permission enforcement fails.
+    """
+    warnings: list[str] = []
     if os.name != "posix":
-        return
+        directory.mkdir(parents=True, exist_ok=True)
+        return warnings
+
+    missing: list[Path] = []
+    cursor = directory
+    while not cursor.exists() and not cursor.is_symlink():
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+
+    created: list[Path] = []
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, _PRIVATE_DIR_MODE)
+            created.append(path)
+        except FileExistsError:
+            continue
+
+    for path in created:
+        try:
+            os.chmod(path, _PRIVATE_DIR_MODE)
+        except OSError as exc:
+            msg = f"Could not enforce 0o700 permissions on newly created directory {path}: {exc}"
+            logger.warning(msg)
+            warnings.append(msg)
+
     try:
-        if path.is_file():
-            os.chmod(path, 0o600)
+        st = os.stat(directory)
+        if stat.S_ISDIR(st.st_mode) and is_posix_mode_too_permissive(st.st_mode):
+            actual = oct(stat.S_IMODE(st.st_mode))
+            msg = (
+                f"Local data directory {directory} has permissive permissions ({actual}); "
+                "consider restricting it to 0o700 or setting EVIDENTIA_DB_PATH to a private directory."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
     except OSError:
         pass
+
+    return warnings
+
+
+def create_private_file_if_missing(path: Path) -> list[str]:
+    """Atomically create a missing file with mode 0600 on POSIX so it is never world-readable."""
+    if os.name != "posix":
+        return []
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, _PRIVATE_FILE_MODE)
+        os.close(fd)
+    except FileExistsError:
+        return []
+    except OSError:
+        return []
+    return restrict_file_permissions(path)
+
+
+def restrict_file_permissions(path: Path) -> list[str]:
+    """Best-effort chmod 0600 on sensitive local files (e.g. SQLite DB, WAL/SHM, .env) on POSIX."""
+    warnings: list[str] = []
+    if os.name != "posix":
+        return warnings
+    try:
+        if path.is_symlink() or not path.is_file():
+            return warnings
+        os.chmod(path, _PRIVATE_FILE_MODE)
+        st = os.stat(path)
+        if is_posix_mode_too_permissive(st.st_mode):
+            actual = oct(stat.S_IMODE(st.st_mode))
+            msg = f"Sensitive local file {path} still has permissive permissions ({actual})."
+            logger.warning(msg)
+            warnings.append(msg)
+    except OSError as exc:
+        msg = f"Could not enforce 0o600 permissions on {path}: {exc}"
+        logger.warning(msg)
+        warnings.append(msg)
+    return warnings
