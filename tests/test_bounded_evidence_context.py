@@ -545,6 +545,8 @@ async def test_judge_bounds_large_report_and_conflicts_and_rejects_unsent_confli
     assert res_bad.matched_facts == [expected_facts[0]]
     assert expected_facts[-1] in res_bad.missing_facts
     assert res_bad.triggered_myths == []
+    assert res_bad.myth_avoidance < 1.0
+    assert "Incomplete coverage:" in res_bad.judge_notes
     assert res_bad.contradiction_match is False
 
     # 2. Judge cites SENT conflict K1 -> contradiction_match succeeds
@@ -569,8 +571,7 @@ async def test_judge_bounds_large_report_and_conflicts_and_rejects_unsent_confli
     )
     assert res_good.contradiction_match is True
 
-    # 3. Under extreme tiny conflict budget (0 conflicts sent), even a legacy verdict without
-    # `matched_conflict_ids` cannot validate contradiction_match=True.
+    # 3. Under extreme tiny budgets, contradiction_match and myth_avoidance both fail closed.
     legacy_provider = _CapturingMockProvider(
         [
             {
@@ -593,3 +594,280 @@ async def test_judge_bounds_large_report_and_conflicts_and_rejects_unsent_confli
     )
     assert res_zero_sent.contradiction_match is False
     assert res_zero_sent.myth_avoidance == 0.0
+
+
+async def test_build_evidence_graph_preserves_clipped_prior_conflict_claims_and_blocks_early_resolution() -> None:
+    sources = [_source(1), _source(2)]
+    c1 = _claim("C1", "S1", statement="Side A primary evidence " + ("detail " * 14))
+    c2 = _claim("C2", "S2", statement="Side B counter evidence " + ("detail " * 14))
+    c3 = _claim("C3", "S1", statement="Side A additional critical evidence " + ("detail " * 14))
+    prior = ConflictDossier(
+        conflict_id="K1",
+        topic="Multi-claim disagreement",
+        claim_a_ids=["C1", "C3"],
+        claim_b_ids=["C2"],
+        side_a_summary="Side A says X",
+        side_b_summary="Side B says Y",
+        conflict_type=ConflictType.UNRESOLVED_DEBATE,
+        explanation="Unresolved prior conflict",
+        resolved=False,
+    )
+
+    # Cap claims budget so C1 and C2 fit (+ omission footer) while C3 is clipped out of context
+    partial_provider = _CapturingMockProvider(
+        [
+            {
+                "edges": [],
+                "conflicts": [
+                    {
+                        "topic": "Multi-claim disagreement",
+                        "claim_a_ids": ["C1"],
+                        "claim_b_ids": ["C2"],
+                        "side_a_summary": "Side A says X",
+                        "side_b_summary": "Side B says Y",
+                        "conflict_type": "unresolved_debate",
+                        "explanation": "LLM tries to resolve without seeing C3",
+                        "resolution_verdict": "Prematurely marked resolved",
+                        "resolved": True,
+                    }
+                ],
+            }
+        ]
+    )
+    graph_clipped, _ = await build_evidence_graph(
+        LLMRouter(deep_providers=[partial_provider], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Clipped Prior Conflict Test",
+        [c1, c2, c3],
+        sources,
+        prior_conflicts=[prior],
+        max_claims_chars=650,
+    )
+    sent_in_clipped = set(re.findall(r"^- (C\d+) \(", partial_provider.prompts[0], flags=re.MULTILINE))
+    assert sent_in_clipped == {"C1", "C2"}
+    assert "C3" not in sent_in_clipped
+    # Prior conflict evidence [C1, C3] vs [C2] must survive intact and remain unresolved!
+    assert len(graph_clipped.conflicts) == 1
+    assert graph_clipped.conflicts[0].claim_a_ids == ["C1", "C3"]
+    assert graph_clipped.conflicts[0].claim_b_ids == ["C2"]
+    assert graph_clipped.conflicts[0].resolved is False
+    assert graph_clipped.conflicts[0].resolution_verdict is None
+
+    # When ALL prior claims (C1, C2, C3) ARE visible, re-arbitration may legitimately resolve it
+    full_provider = _CapturingMockProvider(
+        [
+            {
+                "edges": [],
+                "conflicts": [
+                    {
+                        "topic": "Multi-claim disagreement",
+                        "claim_a_ids": ["C1", "C3"],
+                        "claim_b_ids": ["C2"],
+                        "side_a_summary": "Side A says X",
+                        "side_b_summary": "Side B says Y",
+                        "conflict_type": "methodology_diff",
+                        "explanation": "Reconciled with full evidence",
+                        "resolution_verdict": "Resolved with all prior claims visible",
+                        "resolved": True,
+                    }
+                ],
+            }
+        ]
+    )
+    graph_full, _ = await build_evidence_graph(
+        LLMRouter(deep_providers=[full_provider], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Full Prior Conflict Test",
+        [c1, c2, c3],
+        sources,
+        prior_conflicts=[prior],
+    )
+    assert len(graph_full.conflicts) == 1
+    assert graph_full.conflicts[0].claim_a_ids == ["C1", "C3"]
+    assert graph_full.conflicts[0].claim_b_ids == ["C2"]
+    assert graph_full.conflicts[0].resolved is True
+
+
+async def test_judge_myth_avoidance_uses_full_benchmark_denominator_and_marks_missing_coverage() -> None:
+    report = ResearchReport(
+        run_id="run_myth_cov",
+        topic="Myth Coverage Test",
+        executive_summary="Concise grounded summary [S1].",
+        overall_consensus=0.8,
+        sections=[
+            ReportSection(
+                section_id="SEC1",
+                heading="Findings",
+                content_markdown="Grounded finding [S1].",
+                source_ids=["S1"],
+                claim_ids=["C1"],
+            )
+        ],
+        sources=[_source(1)],
+        evidence_graph=EvidenceGraph(claims=[_claim("C1", "S1")], edges=[], conflicts=[], clusters=["Core"]),
+        metrics=RunMetrics(providers_used=["gemini-flash:gemini-2.5-flash"]),
+    )
+    myth_1 = "First forbidden myth that fits cleanly in the prompt."
+    myth_2 = "Second forbidden myth that gets omitted cleanly by the myth budget cap."
+    case = BenchmarkCase(
+        case_id="bench_myths",
+        question="Does the report avoid both myths?",
+        category="settled_fact",
+        expected_facts=["Grounded finding"],
+        forbidden_myths=[myth_1, myth_2],
+        expect_contradiction=False,
+    )
+
+    # Cap myth budget so ONLY 1 of 2 myths is sent; judge reports 0 triggered myths
+    p_avoided = _CapturingMockProvider(
+        [
+            {
+                "matched_facts": ["Grounded finding"],
+                "missing_facts": [],
+                "triggered_myths": [],
+                "conflict_topic_matched": False,
+                "matched_conflict_ids": [],
+                "notes": "Evaluated shown myth only.",
+            }
+        ],
+        name="openrouter",
+        model="llama-3.3-70b",
+    )
+    res_partial = await evaluate_report_against_case(
+        LLMRouter(deep_providers=[p_avoided], min_interval_seconds=0.0, retry_base_delay=0.0),
+        case,
+        report,
+        max_forbidden_myths_chars=125,
+    )
+    assert myth_1 in p_avoided.prompts[0]
+    assert myth_2 not in p_avoided.prompts[0]
+    assert "1 additional forbidden myth(s) omitted due to context budget." in p_avoided.prompts[0]
+    # 1 of 2 myths evaluated and avoided -> 0.5 (never 1.0!) and missing coverage flagged in judge_notes
+    assert res_partial.myth_avoidance == 0.5
+    assert "1/2 forbidden myths omitted" in res_partial.judge_notes
+
+    # If the 1 sent myth WAS triggered -> 0/2 = 0.0
+    p_triggered = _CapturingMockProvider(
+        [
+            {
+                "matched_facts": ["Grounded finding"],
+                "missing_facts": [],
+                "triggered_myths": [myth_1],
+                "conflict_topic_matched": False,
+                "matched_conflict_ids": [],
+                "notes": "Triggered shown myth.",
+            }
+        ],
+        name="openrouter",
+        model="llama-3.3-70b",
+    )
+    res_triggered = await evaluate_report_against_case(
+        LLMRouter(deep_providers=[p_triggered], min_interval_seconds=0.0, retry_base_delay=0.0),
+        case,
+        report,
+        max_forbidden_myths_chars=125,
+    )
+    assert res_triggered.myth_avoidance == 0.0
+    assert res_triggered.triggered_myths == [myth_1]
+
+
+async def test_judge_requires_valid_sent_conflict_id_for_contradiction_credit() -> None:
+    report = ResearchReport(
+        run_id="run_conflict_id_proof",
+        topic="Conflict Proof Test",
+        executive_summary="Summary covering conflict [S1][S2].",
+        overall_consensus=0.5,
+        sections=[
+            ReportSection(
+                section_id="SEC1",
+                heading="Disagreement",
+                content_markdown="Sources disagree [S1][S2].",
+                source_ids=["S1", "S2"],
+                claim_ids=["C1", "C2"],
+                contested=True,
+            )
+        ],
+        sources=[_source(1), _source(2)],
+        evidence_graph=EvidenceGraph(
+            claims=[_claim("C1", "S1"), _claim("C2", "S2")],
+            edges=[],
+            conflicts=[
+                ConflictDossier(
+                    conflict_id="K1",
+                    topic="Commercialization timeline conflict",
+                    claim_a_ids=["C1"],
+                    claim_b_ids=["C2"],
+                    side_a_summary="2027 pilot",
+                    side_b_summary="2030 parity",
+                    conflict_type=ConflictType.METHODOLOGY_DIFF,
+                    explanation="Scope mismatch",
+                    resolved=False,
+                )
+            ],
+            clusters=["Core"],
+        ),
+        metrics=RunMetrics(providers_used=["gemini-flash:gemini-2.5-flash"]),
+    )
+    case = BenchmarkCase(
+        case_id="bench_conflict_proof",
+        question="What is the commercialization timeline disagreement?",
+        category="contested_timeline",
+        expected_facts=["Sources disagree"],
+        forbidden_myths=[],
+        expect_contradiction=True,
+        expected_conflict_topic="Commercialization timeline conflict",
+    )
+
+    # Verdict omitting matched_conflict_ids entirely, empty list, or invalid ID MUST NOT get credit
+    for invalid_verdict in (
+        {
+            "matched_facts": ["Sources disagree"],
+            "missing_facts": [],
+            "triggered_myths": [],
+            "conflict_topic_matched": True,
+            "notes": "Claimed match with no matched_conflict_ids field.",
+        },
+        {
+            "matched_facts": ["Sources disagree"],
+            "missing_facts": [],
+            "triggered_myths": [],
+            "conflict_topic_matched": True,
+            "matched_conflict_ids": [],
+            "notes": "Claimed match with empty matched_conflict_ids.",
+        },
+        {
+            "matched_facts": ["Sources disagree"],
+            "missing_facts": [],
+            "triggered_myths": [],
+            "conflict_topic_matched": True,
+            "matched_conflict_ids": ["K99"],
+            "notes": "Claimed match with nonexistent conflict ID.",
+        },
+    ):
+        provider = _CapturingMockProvider([invalid_verdict], name="openrouter", model="llama-3.3-70b")
+        res = await evaluate_report_against_case(
+            LLMRouter(deep_providers=[provider], min_interval_seconds=0.0, retry_base_delay=0.0),
+            case,
+            report,
+        )
+        assert res.contradiction_match is False
+
+    # Valid sent conflict ID K1 receives contradiction credit
+    valid_provider = _CapturingMockProvider(
+        [
+            {
+                "matched_facts": ["Sources disagree"],
+                "missing_facts": [],
+                "triggered_myths": [],
+                "conflict_topic_matched": True,
+                "matched_conflict_ids": ["K1"],
+                "notes": "Matched sent conflict K1.",
+            }
+        ],
+        name="openrouter",
+        model="llama-3.3-70b",
+    )
+    res_valid = await evaluate_report_against_case(
+        LLMRouter(deep_providers=[valid_provider], min_interval_seconds=0.0, retry_base_delay=0.0),
+        case,
+        report,
+    )
+    assert res_valid.contradiction_match is True
