@@ -17,8 +17,13 @@
     },
     {
       "name": "ratios_and_fractions",
-      "text": "Ratios: 50/100, 50 / 100, 50⁄100, 3/4, 50:100, 50 : 100, 50∶100, 1:2:3.",
-      "expected_tokens": ["ratios", "50/100", "50 / 100", "50⁄100", "3/4", "50:100", "50 : 100", "50∶100", "1:2:3"]
+      "text": "Ratios: 50/100, 50 / 100, 50 /100, 50/ 100, 50⁄100, 50∕100, 3/4, 50:100, 50 : 100, 50∶100, 1:2:3.",
+      "expected_tokens": ["ratios", "50/100", "50 / 100", "50 /100", "50/ 100", "50⁄100", "50∕100", "3/4", "50:100", "50 : 100", "50∶100", "1:2:3"]
+    },
+    {
+      "name": "unicode_percent_and_fullwidth",
+      "text": "Rates: 50%, 50 %, 50％, 50 ％, 50‰, 50‱, ＄50.",
+      "expected_tokens": ["rates", "50%", "50 %", "50％", "50 ％", "50‰", "50‱", "＄50"]
     },
     {
       "name": "prose_boundaries_preserved",
@@ -102,6 +107,38 @@
     {
       "category": "percentage",
       "source": "At trial end, the rate was 50%.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50 ％.",
+      "quote": "the rate was 50 ％",
+      "expected_match": true,
+      "expected_slice": "the rate was 50 ％",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50 ％.",
+      "quote": "the rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50 ％.",
+      "quote": "the rate was 50%",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50%"]
+    },
+    {
+      "category": "percentage",
+      "source": "At trial end, the rate was 50％.",
       "quote": "the rate was 50",
       "expected_match": false,
       "expected_slice": null,
@@ -310,6 +347,38 @@
     {
       "category": "ratio",
       "source": "The pass rate was 50 / 100.",
+      "quote": "the pass rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50 /100.",
+      "quote": "the pass rate was 50 /100",
+      "expected_match": true,
+      "expected_slice": "The pass rate was 50 /100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50 /100.",
+      "quote": "the pass rate was 50",
+      "expected_match": false,
+      "expected_slice": null,
+      "expected_ungrounded": ["50"]
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50/ 100.",
+      "quote": "the pass rate was 50/ 100",
+      "expected_match": true,
+      "expected_slice": "The pass rate was 50/ 100",
+      "expected_ungrounded": []
+    },
+    {
+      "category": "ratio",
+      "source": "The pass rate was 50/ 100.",
       "quote": "the pass rate was 50",
       "expected_match": false,
       "expected_slice": null,
