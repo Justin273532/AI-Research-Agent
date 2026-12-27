@@ -358,6 +358,10 @@ _PRIVATE_FILE_MODE = 0o600
 _UNSAFE_POSIX_BITS = 0o077  # any group or other permission bits
 
 
+def _is_posix_platform() -> bool:
+    return os.name == "posix"
+
+
 def is_posix_mode_too_permissive(mode: int) -> bool:
     """Return True if a POSIX mode grants any group or world permissions."""
     return bool(stat.S_IMODE(mode) & _UNSAFE_POSIX_BITS)
@@ -370,7 +374,7 @@ def prepare_private_directory(directory: Path) -> list[str]:
     or when POSIX permission enforcement fails.
     """
     warnings: list[str] = []
-    if os.name != "posix":
+    if not _is_posix_platform():
         directory.mkdir(parents=True, exist_ok=True)
         return warnings
 
@@ -417,7 +421,7 @@ def prepare_private_directory(directory: Path) -> list[str]:
 
 def create_private_file_if_missing(path: Path) -> list[str]:
     """Atomically create a missing file with mode 0600 on POSIX so it is never world-readable."""
-    if os.name != "posix":
+    if not _is_posix_platform():
         return []
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, _PRIVATE_FILE_MODE)
@@ -432,7 +436,7 @@ def create_private_file_if_missing(path: Path) -> list[str]:
 def restrict_file_permissions(path: Path) -> list[str]:
     """Best-effort chmod 0600 on sensitive local files (e.g. SQLite DB, WAL/SHM, .env) on POSIX."""
     warnings: list[str] = []
-    if os.name != "posix":
+    if not _is_posix_platform():
         return warnings
     try:
         if path.is_symlink() or not path.is_file():
