@@ -45,9 +45,7 @@ class Settings(BaseSettings):
 
     @property
     def db_path(self) -> Path:
-        path = Path(self.evidentia_db_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
+        return Path(self.evidentia_db_path)
 
     def configured_llm_providers(self) -> list[str]:
         """Return names of LLM providers that currently have credentials configured."""
