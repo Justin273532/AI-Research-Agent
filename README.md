@@ -76,9 +76,12 @@ upload artifacts. Run it explicitly when hosted verification is desired.
 
 ## Security and reliability boundaries
 
-- The workbench is designed for local use. Saved reports and in-flight progress live in
-  local SQLite and process memory respectively; a server restart cannot resume an
-  in-flight provider request. A copied local link does not publish the report.
+- The workbench is designed for local-only use: `evidentia serve` binds only to local
+  loopback interfaces (`127.0.0.1`, `localhost`, or `::1`), and the server rejects
+  missing, malformed, or non-local `Host` and `Origin` headers. Saved reports and
+  in-flight progress live in local SQLite and process memory respectively; a server
+  restart cannot resume an in-flight provider request. A copied local link does not
+  publish the report.
 - Untrusted page fetches use validated public addresses, pin each TCP connection
   to an accepted IP while retaining the logical HTTP Host and TLS hostname, and
   revalidate redirects. Environment proxies and unexpectedly compressed responses
