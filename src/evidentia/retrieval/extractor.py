@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
@@ -18,7 +20,8 @@ from evidentia.security import (
     MAX_PDF_PAGES,
     MAX_REDIRECT_HOPS,
     sanitize_untrusted_text,
-    validate_public_url_for_fetch,
+    resolve_public_url,
+    validate_public_url_syntax,
 )
 
 # Cleaned page text kept per source. Passage selection later decides what the LLM actually reads.
@@ -220,72 +223,105 @@ async def _read_capped(resp: httpx.Response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+@asynccontextmanager
+async def _pinned_get(
+    logical_url: httpx.URL,
+    addresses: tuple[str, ...],
+    timeout: float,
+    headers: dict[str, str],
+) -> AsyncIterator[httpx.Response]:
+    """Connect only to validated IPs, preserving the original HTTP Host and TLS name."""
+    # Never reuse an IP's connection for another hostname or inherit an environment proxy.
+    async with httpx.AsyncClient(
+        timeout=timeout, follow_redirects=False, trust_env=False, headers=headers
+    ) as client:
+        async with AsyncExitStack() as stack:
+            last_error: Exception | None = None
+            for address in addresses[:4]:
+                pinned_url = logical_url.copy_with(host=address)
+                try:
+                    response = await stack.enter_async_context(client.stream(
+                        "GET", pinned_url,
+                        headers={"Host": logical_url.netloc.decode("ascii")},
+                        extensions={"sni_hostname": logical_url.raw_host.decode("ascii")},
+                    ))
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    last_error = exc
+                    continue
+                yield response
+                return
+            if last_error is not None:
+                raise last_error
+            raise httpx.ConnectError("No validated public address")
+
+
 async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage:
-    """Fetch a public URL safely (per-hop SSRF validation, byte caps) and return cleaned text + date.
-
-    Supports HTML, plain text, and PDF documents. Any failure returns an empty FetchedPage.
-    """
-    current_url = await validate_public_url_for_fetch(url)
-    if current_url is None:
-        return FetchedPage()
-
+    """Fetch public HTML, plain text or PDF with pinned DNS, bounded redirects and body size."""
+    current_url = url
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/plain,application/pdf;q=0.9",
+        "Accept-Encoding": "identity",
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=headers) as client:
-            for _ in range(MAX_REDIRECT_HOPS + 1):
-                async with client.stream("GET", current_url) as resp:
-                    if resp.status_code in {301, 302, 303, 307, 308}:
-                        location = resp.headers.get("location")
-                        if not location:
-                            return FetchedPage()
-                        next_candidate = urljoin(current_url, location)
-                        validated_next = await validate_public_url_for_fetch(next_candidate)
-                        if validated_next is None:
-                            return FetchedPage()
-                        current_url = validated_next
-                        continue
-
-                    if resp.status_code >= 400:
+        for _ in range(MAX_REDIRECT_HOPS + 1):
+            # Canonicalize using the same HTTP parser used for the eventual request.
+            checked = validate_public_url_syntax(current_url)
+            if checked is None:
+                return FetchedPage()
+            logical_url = httpx.URL(checked)
+            resolved = await asyncio.wait_for(resolve_public_url(str(logical_url)), timeout)
+            if resolved is None:
+                return FetchedPage()
+            async with _pinned_get(logical_url, resolved[1], timeout, headers) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location")
+                    if not location:
                         return FetchedPage()
+                    current_url = urljoin(str(logical_url), location)
+                    continue
 
-                    content_type = (resp.headers.get("content-type") or "").lower()
-                    if _looks_like_pdf(current_url, content_type):
-                        data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
-                        text, date = await asyncio.wait_for(
-                            asyncio.to_thread(extract_text_from_pdf, data), timeout=max(10.0, timeout * 2)
-                        )
-                        return FetchedPage(
-                            text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
-                            published_date=date,
-                            content_kind="pdf",
-                        )
+                if resp.status_code >= 400:
+                    return FetchedPage()
 
-                    if (
-                        "text/plain" not in content_type
-                        and "html" not in content_type
-                        and "xml" not in content_type
-                    ):
-                        return FetchedPage()
-
-                    raw = await _read_capped(resp, MAX_FETCH_BYTES)
-                    raw_text = raw.decode(resp.encoding or "utf-8", errors="replace")
-                    if "text/plain" in content_type:
-                        return FetchedPage(
-                            text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
-                            content_kind="text",
-                        )
-                    return FetchedPage(
-                        text=sanitize_untrusted_text(
-                            extract_clean_text_from_html(raw_text, max_chars=MAX_PAGE_CHARS),
-                            max_chars=MAX_PAGE_CHARS,
-                        ),
-                        published_date=extract_published_date(raw_text),
-                        content_kind="html",
+                # Do not decompress an untrusted body before the byte cap.
+                if (resp.headers.get("content-encoding") or "identity").lower().strip() != "identity":
+                    return FetchedPage()
+                content_type = (resp.headers.get("content-type") or "").lower()
+                if _looks_like_pdf(current_url, content_type):
+                    data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
+                    text, date = await asyncio.wait_for(
+                        asyncio.to_thread(extract_text_from_pdf, data), timeout=max(10.0, timeout * 2)
                     )
-            return FetchedPage()
+                    return FetchedPage(
+                        text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
+                        published_date=date,
+                        content_kind="pdf",
+                    )
+
+                if (
+                    "text/plain" not in content_type
+                    and "html" not in content_type
+                    and "xml" not in content_type
+                ):
+                    return FetchedPage()
+
+                raw = await _read_capped(resp, MAX_FETCH_BYTES)
+                raw_text = raw.decode(resp.encoding or "utf-8", errors="replace")
+                if "text/plain" in content_type:
+                    return FetchedPage(
+                        text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
+                        content_kind="text",
+                    )
+                return FetchedPage(
+                    text=sanitize_untrusted_text(
+                        extract_clean_text_from_html(raw_text, max_chars=MAX_PAGE_CHARS),
+                        max_chars=MAX_PAGE_CHARS,
+                    ),
+                    published_date=extract_published_date(raw_text),
+                    content_kind="html",
+                )
+        return FetchedPage()
     except Exception:
         return FetchedPage()
 
@@ -353,11 +389,11 @@ def find_ungrounded_numbers(statement: str, *evidence_texts: str) -> list[str]:
     where the paraphrased *statement* changes a figure, year, or percentage that the quote and
     source never mention (e.g. quote says "400 Wh/kg", statement says "500 Wh/kg").
     """
-    stmt_nums = _extract_numeric_tokens(_normalize_for_quote_match(statement).split())
+    stmt_nums = _extract_numeric_tokens(_receipt_tokens(statement))
     if not stmt_nums:
         return []
     evidence_tokens: set[str] = set()
     for text in evidence_texts:
         if text:
-            evidence_tokens.update(_normalize_for_quote_match(text).split())
+            evidence_tokens.update(_receipt_tokens(text))
     return sorted(n for n in stmt_nums if n not in evidence_tokens)
