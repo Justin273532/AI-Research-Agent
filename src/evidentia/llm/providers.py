@@ -76,13 +76,24 @@ def _extract_openai_content_text(content: Any) -> tuple[str | None, bool]:
 
 def _extract_openai_completion_text(provider_name: str, completion: Any, api_key: str) -> str:
     """Validate an OpenAI-compatible completion payload and return non-empty text."""
-    if completion is None or not hasattr(completion, "choices"):
+    if completion is None:
         raise LLMProviderError(
             provider_name,
             redact_secrets("Invalid completion response shape: missing 'choices'.", [api_key]),
             retryable=False,
         )
-    choices = completion.choices
+    try:
+        choices = completion.choices
+    except AttributeError as exc:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: missing 'choices'.", [api_key]),
+            retryable=False,
+        ) from exc
+    except Exception as exc:
+        msg = redact_secrets(f"Failed to read completion choices: {exc}", [api_key])
+        raise LLMProviderError(provider_name, msg, retryable=True) from exc
+
     if choices is None:
         raise LLMProviderError(
             provider_name,
@@ -106,26 +117,48 @@ def _extract_openai_completion_text(provider_name: str, completion: Any, api_key
         )
 
     first = choices[0]
-    if first is None or not hasattr(first, "message"):
+    if first is None:
         raise LLMProviderError(
             provider_name,
             redact_secrets("Invalid completion response shape: first choice missing 'message'.", [api_key]),
             retryable=False,
         )
-    message = first.message
-    if message is None or not hasattr(message, "content"):
+    try:
+        message = first.message
+    except AttributeError as exc:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: first choice missing 'message'.", [api_key]),
+            retryable=False,
+        ) from exc
+    except Exception as exc:
+        msg = redact_secrets(f"Failed to read completion message: {exc}", [api_key])
+        raise LLMProviderError(provider_name, msg, retryable=True) from exc
+
+    if message is None:
         raise LLMProviderError(
             provider_name,
             redact_secrets("Invalid completion response shape: choice message missing 'content'.", [api_key]),
             retryable=False,
         )
+    try:
+        raw_content = message.content
+    except AttributeError as exc:
+        raise LLMProviderError(
+            provider_name,
+            redact_secrets("Invalid completion response shape: choice message missing 'content'.", [api_key]),
+            retryable=False,
+        ) from exc
+    except Exception as exc:
+        msg = redact_secrets(f"Failed to read completion content: {exc}", [api_key])
+        raise LLMProviderError(provider_name, msg, retryable=True) from exc
 
-    text, shape_valid = _extract_openai_content_text(message.content)
+    text, shape_valid = _extract_openai_content_text(raw_content)
     if not shape_valid:
         raise LLMProviderError(
             provider_name,
             redact_secrets(
-                f"Invalid completion response shape: unsupported content type {type(message.content).__name__}.",
+                f"Invalid completion response shape: unsupported content type {type(raw_content).__name__}.",
                 [api_key],
             ),
             retryable=False,
@@ -147,14 +180,14 @@ def _extract_gemini_response_text(provider_name: str, response: Any, api_key: st
             redact_secrets("Provider returned an empty response object.", [api_key]),
             retryable=True,
         )
-    if not hasattr(response, "text"):
+    try:
+        raw_text = response.text
+    except AttributeError as exc:
         raise LLMProviderError(
             provider_name,
             redact_secrets("Invalid Gemini response shape: missing 'text' attribute.", [api_key]),
             retryable=False,
-        )
-    try:
-        raw_text = response.text
+        ) from exc
     except Exception as exc:
         msg = redact_secrets(f"Failed to read Gemini response text: {exc}", [api_key])
         raise LLMProviderError(provider_name, msg, retryable=True) from exc
