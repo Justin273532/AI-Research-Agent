@@ -41,17 +41,15 @@ app = FastAPI(
 )
 
 _ALLOWED_LOCAL_HOSTS = ALLOWED_LOCAL_REQUEST_HOSTS
+_ALLOWED_DEV_ORIGINS = frozenset({
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://[::1]:5173",
+})
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://[::1]:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://[::1]:8000",
-    ],
+    allow_origins=sorted(_ALLOWED_DEV_ORIGINS),
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "Last-Event-ID"],
@@ -139,7 +137,13 @@ async def security_middleware(request: Request, call_next):
 
         origin_headers = request.headers.getlist("origin")
         if len(origin_headers) > 1 or (
-            len(origin_headers) == 1 and not is_allowed_local_origin(origin_headers[0])
+            len(origin_headers) == 1
+            and not is_allowed_local_origin(
+                origin_headers[0],
+                request_scheme=request.url.scheme,
+                request_host_header=host_headers[0],
+                allowed_dev_origins=_ALLOWED_DEV_ORIGINS,
+            )
         ):
             return _apply_security_headers(
                 JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
