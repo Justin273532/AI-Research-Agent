@@ -238,5 +238,5 @@ def extract_json_payload(raw_text: str) -> str:
 def parse_structured_output(raw_text: str, schema: type[T]) -> T:
     """Validate raw LLM text against a Pydantic v2 schema."""
     payload = extract_json_payload(raw_text)
-    data = json.loads(payload)
+    data = json.loads(payload, parse_constant=_reject_json_constant)
     return schema.model_validate(data)
