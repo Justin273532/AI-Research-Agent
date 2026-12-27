@@ -51,6 +51,12 @@ def test_ssrf_url_syntax_blocks_private_internal_and_unsafe_targets() -> None:
         assert validate_public_url_syntax(url) is not None, f"Should have allowed: {url}"
 
 
+async def test_malformed_url_rejected_without_fetch() -> None:
+    for url in ("https://[", "https://[not-an-ip]/", "https://example.com:invalid/"):
+        assert validate_public_url_syntax(url) is None
+        assert await fetch_and_extract_url(url) == ""
+
+
 async def test_fetch_and_extract_url_blocks_loopback_ssrf() -> None:
     assert await fetch_and_extract_url("http://127.0.0.1:8000/api/health") == ""
     assert await fetch_and_extract_url("http://169.254.169.254/latest/meta-data/") == ""

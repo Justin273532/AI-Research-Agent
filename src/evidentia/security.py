@@ -94,23 +94,23 @@ def validate_public_url_syntax(url: str) -> str | None:
     if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
         return None
 
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if parsed.username or parsed.password:
+    try:
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return None
+        if parsed.username or parsed.password:
+            return None
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
         return None
 
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return None
     if host in _BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in _BLOCKED_SUFFIXES):
         return None
 
     # Validate explicit port if provided
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
     if port is not None and port not in {80, 443, 8080, 8443}:
         return None
 

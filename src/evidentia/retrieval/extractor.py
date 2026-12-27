@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 import io
 import json
 import re
@@ -33,12 +32,6 @@ class FetchedPage:
     text: str = ""
     published_date: str | None = None
     content_kind: str = "html"  # html | text | pdf
-
-NEGATION_TOKENS = frozenset({
-    "not", "no", "never", "neither", "nor", "cannot", "cant", "dont", "doesnt",
-    "didnt", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt", "shouldnt",
-    "couldnt", "unlikely", "without", "none", "false",
-})
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -313,63 +306,44 @@ def _extract_numeric_tokens(tokens: list[str]) -> set[str]:
     return {t for t in tokens if any(ch.isdigit() for ch in t)}
 
 
+# Match numeric spans before normalizing surrounding punctuation. In particular,
+# a decimal/grouping separator, sign, or percent marker is part of the receipt.
+_RECEIPT_NUMBER_RE = re.compile(
+    r"(?:[+\-\u2212][ \t\u00a0\u202f]*|(?<!\w))"
+    r"(?:\d+(?:[.,'\u2019]\d+|[ \u00a0\u202f]\d{3}(?!\d))*|[.,]\d+)"
+    r"(?:[ \t\u00a0\u202f]*[%\u2030+]|\w*)"
+)
+
+
+def _receipt_tokens(text: str) -> list[str]:
+    """Normalize prose while keeping each explicit numeric token intact."""
+    tokens: list[str] = []
+    lowered = text.lower()
+    end = 0
+    for match in _RECEIPT_NUMBER_RE.finditer(lowered):
+        tokens.extend(_normalize_for_quote_match(lowered[end:match.start()]).split())
+        tokens.append(re.sub(r"\s+", " ", match.group()))
+        end = match.end()
+    tokens.extend(_normalize_for_quote_match(lowered[end:]).split())
+    return tokens
+
+
 def verify_quote_in_text(quote: str, source_text: str) -> bool:
-    """Deterministic 'Receipt Verification': checks if an LLM-extracted quote exists in the source.
+    """Verify a contiguous whole-token quote after prose punctuation normalization.
 
-    1. Normalized exact substring match (handles minor punctuation/smart-quote variations).
-    2. Ordered sliding-window sequence alignment (>= 85% ordered token match for quotes >= 6 words)
-       that strictly preserves negation polarity and numeric tokens so altered or inverted quotes
-       cannot falsely verify.
+    Approximate or paraphrased matches are not verified verbatim receipts.
+    Meaningful punctuation in numbers is retained, without inferring equivalence.
     """
-    norm_quote = _normalize_for_quote_match(quote)
-    norm_source = _normalize_for_quote_match(source_text)
-
-    if not norm_quote or len(norm_quote) < 12 or not norm_source:
+    quote_tokens = _receipt_tokens(quote)
+    source_tokens = _receipt_tokens(source_text)
+    if len(" ".join(quote_tokens)) < 12 or not source_tokens:
         return False
 
-    if norm_quote in norm_source:
-        return True
-
-    q_tokens = norm_quote.split()
-    s_tokens = norm_source.split()
-    if len(q_tokens) < 6 or len(s_tokens) < len(q_tokens):
-        return False
-
-    q_nums = _extract_numeric_tokens(q_tokens)
-    q_negs = {t for t in q_tokens if t in NEGATION_TOKENS}
-    win = len(q_tokens)
-    step_win = min(len(s_tokens), win + 4)
-
-    for i in range(0, len(s_tokens) - win + 1):
-        window_tokens = s_tokens[i : i + step_win]
-        matcher = SequenceMatcher(None, q_tokens, window_tokens, autojunk=False)
-        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
-        if not blocks:
-            continue
-        matched_count = sum(b.size for b in blocks)
-        if matched_count / len(q_tokens) < 0.85:
-            continue
-
-        # Inspect the aligned source span (including slots for any dropped leading/trailing tokens)
-        # so dropping a negation word like "not" can never slip past fuzzy matching.
-        span_start = blocks[0].b
-        span_end = blocks[-1].b + blocks[-1].size
-        leading_skipped = blocks[0].a
-        trailing_skipped = len(q_tokens) - (blocks[-1].a + blocks[-1].size)
-        abs_start = max(0, i + span_start - leading_skipped - (1 if leading_skipped > 0 else 0))
-        abs_end = min(len(s_tokens), i + span_end + trailing_skipped)
-        aligned_span = s_tokens[abs_start:abs_end]
-
-        span_nums = _extract_numeric_tokens(aligned_span)
-        if not q_nums.issubset(span_nums):
-            continue
-
-        span_negs = {t for t in aligned_span if t in NEGATION_TOKENS}
-        if q_negs != span_negs:
-            continue
-
-        return True
-    return False
+    size = len(quote_tokens)
+    return any(
+        source_tokens[i:i + size] == quote_tokens
+        for i in range(len(source_tokens) - size + 1)
+    )
 
 
 def find_ungrounded_numbers(statement: str, *evidence_texts: str) -> list[str]:

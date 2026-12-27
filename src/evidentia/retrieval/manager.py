@@ -48,6 +48,8 @@ def rank_search_hits(
     deferred: list[SearchResult] = []
     per_domain: dict[str, int] = {}
     for hit in interleaved:
+        if not is_safe_http_url(hit.url):
+            continue
         domain = extract_domain(hit.url)
         if per_domain.get(domain, 0) < max_per_domain:
             primary.append(hit)
