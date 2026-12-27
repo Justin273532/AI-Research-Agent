@@ -16,6 +16,7 @@ from typing import Iterator
 from evidentia.security import (
     create_private_file_if_missing,
     prepare_private_directory,
+    reject_symlink_path,
     restrict_file_permissions,
 )
 
@@ -92,9 +93,25 @@ class Database:
         self.db_path = Path(db_path)
         self.permission_warnings: list[str] = []
         if str(self.db_path) != ":memory:":
+            self._reject_database_symlinks()
             self._record_warnings(prepare_private_directory(self.db_path.parent))
+            self._reject_database_symlinks()
             self._record_warnings(create_private_file_if_missing(self.db_path))
+            self._record_warnings(self._restrict_database_files())
         self._init_schema()
+
+    def _database_file_paths(self) -> tuple[Path, Path, Path]:
+        return (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        )
+
+    def _reject_database_symlinks(self) -> None:
+        if str(self.db_path) == ":memory:":
+            return
+        for candidate in self._database_file_paths():
+            reject_symlink_path(candidate, label="SQLite database file")
 
     def _record_warnings(self, warnings: list[str]) -> None:
         for warning in warnings:
@@ -105,11 +122,8 @@ class Database:
         if str(self.db_path) == ":memory:":
             return []
         warnings: list[str] = []
-        for candidate in (
-            self.db_path,
-            Path(f"{self.db_path}-wal"),
-            Path(f"{self.db_path}-shm"),
-        ):
+        for candidate in self._database_file_paths():
+            reject_symlink_path(candidate, label="SQLite database file")
             warnings.extend(restrict_file_permissions(candidate))
         return warnings
 
@@ -122,10 +136,12 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        self._reject_database_symlinks()
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
+            self._record_warnings(self._restrict_database_files())
             conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
             conn.commit()
