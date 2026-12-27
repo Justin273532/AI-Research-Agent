@@ -620,23 +620,40 @@ def test_permission_helpers_non_posix_symlink_and_chmod_error_handling(tmp_path:
     monkeypatch.undo()
 
     if os.name == "posix":
-        # 2. Symlink target is never chmodded by restrict_file_permissions
+        # 2. Symlink target is rejected explicitly and never chmodded by restrict_file_permissions
         target_file = tmp_path / "unrelated.txt"
         target_file.write_text("keep permissions", encoding="utf-8")
         os.chmod(target_file, 0o644)
         symlink_path = tmp_path / "link.db"
         symlink_path.symlink_to(target_file)
-        assert restrict_file_permissions(symlink_path) == []
+        with pytest.raises(PermissionError, match="symlink"):
+            restrict_file_permissions(symlink_path)
         assert stat.S_IMODE(os.stat(target_file).st_mode) == 0o644
 
-        # 3. chmod OSError is non-destructive and logs a warning without losing DB functionality
-        def _deny_chmod(_path, _mode):
-            raise PermissionError("chmod unsupported on filesystem")
+        # 3. Failing fchmod on a permissive POSIX DB fails closed before SQLite opens
+        from evidentia.storage import database as db_mod
 
-        monkeypatch.setattr(security_mod.os, "chmod", _deny_chmod)
-        fallback_db = Database(tmp_path / "no_chmod_dir" / "evidentia.db")
-        assert (tmp_path / "no_chmod_dir" / "evidentia.db").is_file()
-        assert any("Could not enforce" in w for w in fallback_db.permission_warnings)
+        connect_calls: list[Path] = []
+        monkeypatch.setattr(db_mod.sqlite3, "connect", lambda p, *a, **kw: connect_calls.append(Path(p)))
+        loose_dir = tmp_path / "fail_closed_dir"
+        loose_dir.mkdir(mode=0o700)
+        loose_db = loose_dir / "evidentia.db"
+        loose_db.write_bytes(b"")
+        os.chmod(loose_db, 0o644)
+
+        def _deny_fchmod(_fd, _mode):
+            raise PermissionError("fchmod unsupported")
+
+        monkeypatch.setattr(security_mod.os, "fchmod", _deny_fchmod)
+        with pytest.raises(PermissionError, match="Could not enforce 0o600"):
+            Database(loose_db)
+        assert connect_calls == []
+
+        # 4. Silent no-op fchmod leaving permissive bits also fails closed before SQLite opens
+        monkeypatch.setattr(security_mod.os, "fchmod", lambda _fd, _mode: None)
+        with pytest.raises(PermissionError, match="still has permissive permissions"):
+            Database(loose_db)
+        assert connect_calls == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only apply on POSIX platforms")
@@ -731,3 +748,95 @@ def test_database_rejects_symlinks_without_modifying_target(tmp_path: Path) -> N
 
     assert wal_victim.read_text(encoding="utf-8") == "wal-untouched"
     assert stat.S_IMODE(os.stat(wal_victim).st_mode) == 0o644
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX lifecycle permission test")
+def test_reused_database_instance_enforces_invariants_before_every_connect(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from evidentia.storage import database as db_mod
+
+    db_dir = tmp_path / "reused_lifecycle"
+    db_dir.mkdir(mode=0o700)
+    db_file = db_dir / "evidentia.db"
+    db = Database(db_file)
+
+    observed_modes: list[int] = []
+    real_connect = sqlite3.connect
+
+    def _spying_connect(path, *args, **kwargs):
+        observed_modes.append(stat.S_IMODE(os.stat(db_file).st_mode))
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_mod.sqlite3, "connect", _spying_connect)
+
+    # Case 1: DB permissions loosened to 0644 between connections
+    os.chmod(db_file, 0o644)
+    with db.connect() as conn:
+        conn.execute("SELECT 1")
+    assert observed_modes[-1] == 0o600
+
+    # Case 2: DB deleted between connections -> recreated privately at 0600 before sqlite3.connect
+    db_file.unlink()
+    with db.connect() as conn:
+        conn.execute("SELECT 1")
+    assert observed_modes[-1] == 0o600
+    assert stat.S_IMODE(os.stat(db_file).st_mode) == 0o600
+
+    # Case 3: DB swapped to a symlink between connections -> rejected before sqlite3.connect
+    victim = tmp_path / "reused_victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    os.chmod(victim, 0o644)
+    db_file.unlink()
+    db_file.symlink_to(victim)
+    before_count = len(observed_modes)
+    with pytest.raises(PermissionError, match="symlink"):
+        with db.connect():
+            pass
+    assert len(observed_modes) == before_count
+    assert victim.read_text(encoding="utf-8") == "untouched"
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor fchmod TOCTOU test")
+def test_restrict_file_permissions_uses_fd_and_resists_symlink_swap(tmp_path: Path, monkeypatch) -> None:
+    import errno as errno_mod
+
+    work_dir = tmp_path / "toctou_case"
+    work_dir.mkdir(mode=0o700)
+    target_path = work_dir / "evidentia.db"
+    target_path.write_text("real-db", encoding="utf-8")
+    os.chmod(target_path, 0o644)
+
+    victim = tmp_path / "swapped_victim.txt"
+    victim.write_text("victim-content", encoding="utf-8")
+    os.chmod(victim, 0o644)
+
+    real_open = os.open
+    swapped = False
+
+    def _swap_after_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == target_path and not swapped:
+            swapped = True
+            target_path.unlink()
+            target_path.symlink_to(victim)
+        return fd
+
+    monkeypatch.setattr(security_mod.os, "open", _swap_after_open)
+    restrict_file_permissions(target_path, missing_ok=False)
+
+    assert swapped is True
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+    assert victim.read_text(encoding="utf-8") == "victim-content"
+
+    # Simulated swap BEFORE os.open (O_NOFOLLOW -> ELOOP) must fail closed with PermissionError
+    monkeypatch.setattr(
+        security_mod.os,
+        "open",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno_mod.ELOOP, "Too many symbolic links")),
+    )
+    race_file = work_dir / "race.db"
+    race_file.write_text("x", encoding="utf-8")
+    with pytest.raises(PermissionError, match="symlink"):
+        restrict_file_permissions(race_file, missing_ok=False)
