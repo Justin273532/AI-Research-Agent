@@ -203,7 +203,7 @@ async def test_full_pipeline_and_sqlite_caching(tmp_path: Path) -> None:
 
 def test_fastapi_endpoints_smoke(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "api_test.db"))
-    client = TestClient(fastapi_app)
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000")
 
     ui = client.get("/")
     assert ui.status_code == 200

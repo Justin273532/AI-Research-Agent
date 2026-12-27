@@ -59,6 +59,149 @@ _INVISIBLE_CONTROL_RE = re.compile(
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _XML_DANGEROUS_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
 
+ALLOWED_LOCAL_BIND_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+ALLOWED_LOCAL_REQUEST_HOSTS = ALLOWED_LOCAL_BIND_HOSTS
+
+_MAX_HOST_HEADER_LEN = 255
+_MAX_ORIGIN_HEADER_LEN = 255
+
+
+def _parse_valid_port(port_str: str) -> int | None:
+    if not port_str or len(port_str) > 5 or not port_str.isascii() or not port_str.isdigit():
+        return None
+    if port_str.startswith("0"):
+        return None
+    port = int(port_str)
+    return port if 1 <= port <= 65535 else None
+
+
+def _default_port_for_scheme(scheme: str) -> int | None:
+    s = scheme.lower()
+    if s == "http":
+        return 80
+    if s == "https":
+        return 443
+    return None
+
+
+def normalize_local_bind_host(host: str) -> str | None:
+    """Return a normalized local loopback bind host, or None if not allowed."""
+    if not host or len(host) > _MAX_HOST_HEADER_LEN or any(ch in host for ch in ("\x00", "\r", "\n")):
+        return None
+    raw = host.strip().lower()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            return None
+        return "::1" if raw[1:-1] == "::1" else None
+    return raw if raw in ALLOWED_LOCAL_BIND_HOSTS else None
+
+
+def parse_allowed_local_host_and_port(host_header: str) -> tuple[str, int | None] | None:
+    """Strictly parse a local-only HTTP Host/authority value into (host, explicit_port)."""
+    if not host_header or len(host_header) > _MAX_HOST_HEADER_LEN:
+        return None
+    if any(ch in host_header for ch in ("\x00", "\r", "\n")):
+        return None
+    raw = host_header.strip().lower()
+    if not raw:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if any(ch in raw for ch in ("/", "\\", "@", "?", "#", ",", ";")):
+        return None
+
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end <= 1:
+            return None
+        host_part = raw[1:end]
+        rest = raw[end + 1 :]
+        if host_part != "::1":
+            return None
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port = _parse_valid_port(rest[1:])
+            if port is None:
+                return None
+            return host_part, port
+        return host_part, None
+
+    if "[" in raw or "]" in raw:
+        return None
+
+    if ":" in raw:
+        host_part, port_part = raw.split(":", 1)
+        port = _parse_valid_port(port_part)
+        if port is None:
+            return None
+    else:
+        host_part = raw
+        port = None
+
+    return (host_part, port) if host_part in ALLOWED_LOCAL_REQUEST_HOSTS else None
+
+
+def parse_allowed_local_host_header(host_header: str) -> str | None:
+    """Strictly validate an HTTP Host/authority value against the local-only allowlist."""
+    parsed = parse_allowed_local_host_and_port(host_header)
+    return parsed[0] if parsed is not None else None
+
+
+def parse_allowed_local_origin(origin_header: str) -> tuple[str, str, int] | None:
+    """Parse a strict http(s) local origin into (scheme, host, effective_port), or None."""
+    if not origin_header or len(origin_header) > _MAX_ORIGIN_HEADER_LEN:
+        return None
+    if any(ch in origin_header for ch in ("\x00", "\r", "\n")):
+        return None
+    raw = origin_header.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if any(ch in raw for ch in ("?", "#", ";", "\\", "@")):
+        return None
+    if "://" not in raw:
+        return None
+    scheme_raw, rest = raw.split("://", 1)
+    scheme = scheme_raw.lower()
+    default_port = _default_port_for_scheme(scheme)
+    if default_port is None or not rest or "/" in rest:
+        return None
+    host_port = parse_allowed_local_host_and_port(rest)
+    if host_port is None:
+        return None
+    host, explicit_port = host_port
+    return scheme, host, (explicit_port if explicit_port is not None else default_port)
+
+
+def is_allowed_local_origin(
+    origin_header: str,
+    *,
+    request_scheme: str,
+    request_host_header: str,
+    allowed_dev_origins: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True only if Origin matches the request's actual origin or an explicit dev origin."""
+    parsed_origin = parse_allowed_local_origin(origin_header)
+    if parsed_origin is None:
+        return False
+
+    req_scheme = (request_scheme or "").strip().lower()
+    req_default_port = _default_port_for_scheme(req_scheme)
+    req_host_port = parse_allowed_local_host_and_port(request_host_header)
+    if req_default_port is not None and req_host_port is not None:
+        req_host, req_explicit_port = req_host_port
+        req_effective_port = req_explicit_port if req_explicit_port is not None else req_default_port
+        if parsed_origin == (req_scheme, req_host, req_effective_port):
+            return True
+
+    for dev_origin in allowed_dev_origins:
+        parsed_dev = parse_allowed_local_origin(dev_origin)
+        if parsed_dev is not None and parsed_origin == parsed_dev:
+            return True
+    return False
+
 
 def is_valid_identifier(value: str) -> bool:
     """Validate run_id / job_id format strictly."""

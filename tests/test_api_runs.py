@@ -16,7 +16,7 @@ from evidentia.models.events import ProgressEvent
 def _client(tmp_path: Path, monkeypatch) -> TestClient:
     server._write_timestamps.clear()
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "api_runs.db"))
-    return TestClient(server.app)
+    return TestClient(server.app, base_url="http://127.0.0.1:8000")
 
 
 def _finished_run(run_id: str, n_events: int = 3) -> server.LiveRun:
