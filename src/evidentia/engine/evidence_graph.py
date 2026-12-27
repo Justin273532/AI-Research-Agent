@@ -554,20 +554,70 @@ async def build_evidence_graph(
             )
         )
 
-    # Re-arbitration must not silently erase previously detected disagreements.
-    # A returned dossier can replace an earlier one only when the prior dossier
-    # was shown in context and the returned dossier retains both shown prior sides
-    # (including a reversed side order); otherwise retain the prior dossier.
+    # Re-arbitration must not silently erase previously detected disagreements or
+    # mark a prior conflict resolved when part of its evidence was omitted from context.
+    # A returned dossier may replace an earlier one only when the prior dossier AND all
+    # of its prior claim IDs were shown in context and both sides are retained.
+    # If a prior conflict was only partially visible, conservatively preserve all prior
+    # claim IDs and its original resolution status instead of letting a partial dossier
+    # drop unseen claims or prematurely mark it resolved.
+    protected_conflict_indices: set[int] = set()
     for prior in prior_conflicts or []:
-        if prior.conflict_id in sent_prior_conflict_ids:
-            prior_a = set(prior.claim_a_ids) & sent_claim_ids
-            prior_b = set(prior.claim_b_ids) & sent_claim_ids
-            if prior_a and prior_b and any(
+        prior_a = set(prior.claim_a_ids)
+        prior_b = set(prior.claim_b_ids)
+        fully_visible = (
+            prior.conflict_id in sent_prior_conflict_ids
+            and prior_a <= sent_claim_ids
+            and prior_b <= sent_claim_ids
+        )
+        if fully_visible:
+            if any(
                 (prior_a <= set(current.claim_a_ids) and prior_b <= set(current.claim_b_ids))
                 or (prior_a <= set(current.claim_b_ids) and prior_b <= set(current.claim_a_ids))
                 for current in conflicts
             ):
                 continue
+            conflicts.append(prior.model_copy(update={"conflict_id": f"K{len(conflicts) + 1}"}))
+            continue
+
+        # Partially visible prior conflict: check if a returned dossier mirrors its shown sides.
+        sent_prior_a = prior_a & sent_claim_ids
+        sent_prior_b = prior_b & sent_claim_ids
+        merged_idx: int | None = None
+        merged_reversed = False
+        if prior.conflict_id in sent_prior_conflict_ids and sent_prior_a and sent_prior_b:
+            for idx, current in enumerate(conflicts):
+                if idx in protected_conflict_indices:
+                    continue
+                cur_a, cur_b = set(current.claim_a_ids), set(current.claim_b_ids)
+                if sent_prior_a <= cur_a and sent_prior_b <= cur_b:
+                    merged_idx = idx
+                    merged_reversed = False
+                    break
+                if sent_prior_a <= cur_b and sent_prior_b <= cur_a:
+                    merged_idx = idx
+                    merged_reversed = True
+                    break
+
+        if merged_idx is not None:
+            current = conflicts[merged_idx]
+            cur_for_a = current.claim_b_ids if merged_reversed else current.claim_a_ids
+            cur_for_b = current.claim_a_ids if merged_reversed else current.claim_b_ids
+            merged_a = list(dict.fromkeys([*prior.claim_a_ids, *cur_for_a]))
+            merged_b = list(dict.fromkeys([*prior.claim_b_ids, *cur_for_b]))
+            if set(merged_a).isdisjoint(merged_b):
+                conflicts[merged_idx] = prior.model_copy(
+                    update={
+                        "conflict_id": current.conflict_id,
+                        "claim_a_ids": merged_a,
+                        "claim_b_ids": merged_b,
+                        "resolved": prior.resolved,
+                        "resolution_verdict": prior.resolution_verdict,
+                    }
+                )
+                protected_conflict_indices.add(merged_idx)
+                continue
+
         conflicts.append(prior.model_copy(update={"conflict_id": f"K{len(conflicts) + 1}"}))
 
     graph = EvidenceGraph(claims=claims, edges=edges, conflicts=conflicts, clusters=clusters)
