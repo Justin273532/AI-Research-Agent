@@ -109,7 +109,7 @@ def test_prompt_injection_delimiters_and_control_char_stripping() -> None:
 def test_fastapi_security_headers_dns_rebinding_csrf_and_input_validation(tmp_path: Path, monkeypatch) -> None:
     _write_timestamps.clear()
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "sec_test.db"))
-    client = TestClient(fastapi_app)
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000")
 
     # 1. Security headers present on HTML and JSON responses
     res = client.get("/")
@@ -167,7 +167,7 @@ def test_builtin_html_contains_zero_inline_event_attributes() -> None:
 def test_fastapi_rate_limiting_blocks_write_flood(tmp_path: Path, monkeypatch) -> None:
     _write_timestamps.clear()
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "rate_test.db"))
-    client = TestClient(fastapi_app)
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000")
     responses = [client.post("/api/cache/clear") for _ in range(22)]
     assert [r.status_code for r in responses[:20]] == [200] * 20
     throttled = [r for r in responses[20:] if r.status_code == 429]
@@ -190,6 +190,9 @@ def _assert_security_headers(headers) -> None:
 
 
 def test_local_host_bind_and_origin_validators() -> None:
+    huge_port = "9" * 5000
+    dev_origins = frozenset({"http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173"})
+
     assert normalize_local_bind_host("127.0.0.1") == "127.0.0.1"
     assert normalize_local_bind_host("LOCALHOST") == "localhost"
     assert normalize_local_bind_host("::1") == "::1"
@@ -203,16 +206,19 @@ def test_local_host_bind_and_origin_validators() -> None:
         ("127.0.0.1:8000", "127.0.0.1"),
         ("[::1]", "::1"),
         ("[::1]:8000", "::1"),
-        ("testserver", "testserver"),
     ):
         assert parse_allowed_local_host_header(good_host) == expected
 
     for bad_host in (
         "",
         "   ",
+        "testserver",
         "localhost:",
         "localhost:0",
+        "localhost:08000",
         "localhost:65536",
+        f"localhost:{huge_port}",
+        f"[::1]:{huge_port}",
         "localhost:abc",
         "localhost:²",
         "::1",
@@ -227,33 +233,58 @@ def test_local_host_bind_and_origin_validators() -> None:
     ):
         assert parse_allowed_local_host_header(bad_host) is None, f"Should reject host: {bad_host!r}"
 
-    for good_origin in (
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://[::1]:5173",
-        "http://[::1]:8000",
-        "https://localhost:8000",
+    # Same-origin (including normalized default port) and explicit dev origins are allowed
+    for origin, req_scheme, req_host in (
+        ("http://127.0.0.1:8000", "http", "127.0.0.1:8000"),
+        ("http://localhost", "http", "localhost:80"),
+        ("http://localhost:80", "http", "localhost"),
+        ("http://[::1]:8000", "http", "[::1]:8000"),
+        ("http://localhost:5173", "http", "127.0.0.1:8000"),
+        ("http://127.0.0.1:5173", "http", "127.0.0.1:8000"),
+        ("http://[::1]:5173", "http", "[::1]:8000"),
     ):
-        assert is_allowed_local_origin(good_origin) is True
+        assert is_allowed_local_origin(
+            origin,
+            request_scheme=req_scheme,
+            request_host_header=req_host,
+            allowed_dev_origins=dev_origins,
+        ) is True, (origin, req_host)
 
+    # Cross-port localhost, cross-host mismatch, empty delimiters, testserver, and oversized ports are rejected
     for bad_origin in (
         "",
         "null",
+        "http://testserver",
         "http://evil.example",
+        "http://localhost:9999",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
         "http://localhost:0",
+        "http://localhost:08000",
         "http://localhost:",
+        f"http://localhost:{huge_port}",
+        "http://localhost:5173?",
+        "http://localhost:5173#",
+        "http://localhost:5173;",
         "http://localhost:5173/path",
         "http://user:pass@localhost:8000",
         "ftp://localhost:8000",
         "http://[::1]:bad",
     ):
-        assert is_allowed_local_origin(bad_origin) is False, f"Should reject origin: {bad_origin!r}"
+        assert is_allowed_local_origin(
+            bad_origin,
+            request_scheme="http",
+            request_host_header="127.0.0.1:8000",
+            allowed_dev_origins=dev_origins,
+        ) is False, f"Should reject origin: {bad_origin!r}"
 
 
 def test_fastapi_local_host_origin_ipv6_and_rejection_headers(tmp_path: Path, monkeypatch) -> None:
     _write_timestamps.clear()
     monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "boundary_test.db"))
-    client = TestClient(fastapi_app)
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000")
+    huge_port = "9" * 5000
 
     # Valid IPv4/IPv6 loopback Host headers succeed with security headers
     for host in ("127.0.0.1", "127.0.0.1:8000", "localhost:8000", "[::1]", "[::1]:8000"):
@@ -261,14 +292,25 @@ def test_fastapi_local_host_origin_ipv6_and_rejection_headers(tmp_path: Path, mo
         assert res.status_code == 200, host
         _assert_security_headers(res.headers)
 
-    # Empty, malformed, and non-allowed Host headers fail with 403 and security headers
-    for bad_host in ("", "localhost:", "localhost:0", "localhost:99999", "localhost:abc", "::1", "[::1]x", "evil.example"):
+    # Empty, testserver, oversized-port, malformed, and non-allowed Host headers fail with 403 and security headers
+    for bad_host in (
+        "",
+        "testserver",
+        "localhost:",
+        "localhost:0",
+        "localhost:99999",
+        f"localhost:{huge_port}",
+        "localhost:abc",
+        "::1",
+        "[::1]x",
+        "evil.example",
+    ):
         res = client.get("/api/health", headers={"Host": bad_host})
         assert res.status_code == 403, bad_host
         _assert_security_headers(res.headers)
 
-    # Documented dev and IPv6 loopback origins succeed for CORS preflight and writes
-    for origin in ("http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173", "http://[::1]:8000"):
+    # Documented dev origins succeed for CORS preflight and state-changing writes
+    for origin in ("http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173"):
         preflight = client.options(
             "/api/cache/clear",
             headers={
@@ -285,8 +327,32 @@ def test_fastapi_local_host_origin_ipv6_and_rejection_headers(tmp_path: Path, mo
         assert post.status_code == 200, origin
         _assert_security_headers(post.headers)
 
-    # Invalid/empty/null origins and cross-site fetches fail with 403 and security headers
-    for bad_origin in ("", "null", "https://evil.example", "http://localhost:0", "http://localhost:5173/extra"):
+    # Same-origin writes (IPv4 and IPv6) and non-browser writes without Origin succeed
+    for host, origin in (("127.0.0.1:8000", "http://127.0.0.1:8000"), ("[::1]:8000", "http://[::1]:8000")):
+        same = client.post("/api/cache/clear", headers={"Host": host, "Origin": origin})
+        assert same.status_code == 200, (host, origin)
+        _assert_security_headers(same.headers)
+
+    no_origin = client.post("/api/cache/clear")
+    assert no_origin.status_code == 200
+    _assert_security_headers(no_origin.headers)
+
+    # Cross-port localhost, cross-host mismatch, oversized port, empty delimiters, and invalid origins fail with 403
+    for bad_origin in (
+        "",
+        "null",
+        "https://evil.example",
+        "http://testserver",
+        "http://localhost:9999",
+        "http://127.0.0.1:3000",
+        "http://[::1]:8000",
+        f"http://localhost:{huge_port}",
+        "http://localhost:5173?",
+        "http://localhost:5173#",
+        "http://localhost:5173;",
+        "http://localhost:0",
+        "http://localhost:5173/extra",
+    ):
         res = client.post("/api/cache/clear", headers={"Origin": bad_origin})
         assert res.status_code == 403, bad_origin
         _assert_security_headers(res.headers)
@@ -295,6 +361,21 @@ def test_fastapi_local_host_origin_ipv6_and_rejection_headers(tmp_path: Path, mo
     assert cross.status_code == 403
     _assert_security_headers(cross.headers)
     _write_timestamps.clear()
+
+
+def test_fastapi_unhandled_500_retains_security_headers(monkeypatch) -> None:
+    from evidentia.api import server as api_server
+
+    def _boom():
+        raise RuntimeError("sensitive internal trace")
+
+    monkeypatch.setattr(api_server, "_get_storage", _boom)
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000", raise_server_exceptions=False)
+    res = client.get("/api/health")
+    assert res.status_code == 500
+    assert res.json() == {"detail": "Internal server error"}
+    assert "sensitive internal trace" not in res.text
+    _assert_security_headers(res.headers)
 
 
 async def test_asgi_missing_and_duplicate_host_or_origin_rejected_with_headers(tmp_path: Path, monkeypatch) -> None:
