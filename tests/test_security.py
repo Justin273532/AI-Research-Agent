@@ -530,7 +530,7 @@ async def test_asgi_missing_and_duplicate_host_or_origin_rejected_with_headers(t
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only apply on POSIX platforms")
-@pytest.mark.parametrize("mask", [0o000, 0o022, 0o077])
+@pytest.mark.parametrize("mask", [0o000, 0o022, 0o077, 0o777])
 def test_database_creates_new_dedicated_dirs_0700_and_db_0600_across_umasks(tmp_path: Path, mask: int) -> None:
     existing_parent = tmp_path / f"existing_{oct(mask)}"
     existing_parent.mkdir(mode=0o755)
@@ -637,3 +637,97 @@ def test_permission_helpers_non_posix_symlink_and_chmod_error_handling(tmp_path:
         fallback_db = Database(tmp_path / "no_chmod_dir" / "evidentia.db")
         assert (tmp_path / "no_chmod_dir" / "evidentia.db").is_file()
         assert any("Could not enforce" in w for w in fallback_db.permission_warnings)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only apply on POSIX platforms")
+def test_existing_db_and_wal_restricted_before_sqlite_connect(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from evidentia.storage import database as db_mod
+
+    db_dir = tmp_path / "pre_open_check"
+    db_dir.mkdir(mode=0o700)
+    os.chmod(db_dir, 0o700)
+    db_file = db_dir / "evidentia.db"
+
+    # Seed an existing DB, then loosen its permissions to 0644 (plus a loose pre-existing WAL sidecar)
+    Database(db_file)
+    os.chmod(db_file, 0o644)
+    wal_file = Path(f"{db_file}-wal")
+    wal_file.write_bytes(b"")
+    os.chmod(wal_file, 0o644)
+
+    observed_pre_open_modes: list[tuple[int, int]] = []
+    real_connect = sqlite3.connect
+
+    def _spying_connect(path, *args, **kwargs):
+        db_mode = stat.S_IMODE(os.stat(db_file).st_mode)
+        wal_mode = stat.S_IMODE(os.stat(wal_file).st_mode) if wal_file.exists() else 0o600
+        observed_pre_open_modes.append((db_mode, wal_mode))
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_mod.sqlite3, "connect", _spying_connect)
+    reopened = Database(db_file)
+
+    assert observed_pre_open_modes
+    assert all(modes == (0o600, 0o600) for modes in observed_pre_open_modes)
+
+    # Verify live WAL and SHM files remain 0600 while an active WAL transaction holds them open
+    with reopened.connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS _perm_probe (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO _perm_probe (id) VALUES (1)")
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db_file}{suffix}")
+            if p.exists():
+                assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, suffix
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only apply on POSIX platforms")
+def test_database_fails_explicitly_when_private_file_creation_fails(tmp_path: Path, monkeypatch) -> None:
+    from evidentia.storage import database as db_mod
+
+    connect_called: list[Path] = []
+    monkeypatch.setattr(db_mod.sqlite3, "connect", lambda p, *a, **kw: connect_called.append(Path(p)))
+
+    def _fail_open(_path, _flags, _mode=0o777):
+        raise PermissionError("simulated os.open failure")
+
+    monkeypatch.setattr(security_mod.os, "open", _fail_open)
+    target = tmp_path / "open_fail_dir" / "evidentia.db"
+    with pytest.raises(PermissionError, match="simulated os.open failure"):
+        Database(target)
+
+    assert connect_called == []
+    assert not target.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Symlink DB test targets POSIX semantics")
+def test_database_rejects_symlinks_without_modifying_target(tmp_path: Path) -> None:
+    # 1. Symlink as main DB path must be rejected before SQLite opens or alters target
+    target = tmp_path / "victim_target.txt"
+    target.write_text("do-not-modify", encoding="utf-8")
+    os.chmod(target, 0o644)
+
+    db_dir = tmp_path / "symlink_case"
+    db_dir.mkdir(mode=0o700)
+    link_db = db_dir / "evidentia.db"
+    link_db.symlink_to(target)
+
+    with pytest.raises(PermissionError, match="symlink"):
+        Database(link_db)
+
+    assert target.read_text(encoding="utf-8") == "do-not-modify"
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644
+
+    # 2. Symlink as WAL sidecar must also be rejected before SQLite opens
+    wal_victim = tmp_path / "victim_wal.txt"
+    wal_victim.write_text("wal-untouched", encoding="utf-8")
+    os.chmod(wal_victim, 0o644)
+
+    real_db = db_dir / "real.db"
+    Path(f"{real_db}-wal").symlink_to(wal_victim)
+
+    with pytest.raises(PermissionError, match="symlink"):
+        Database(real_db)
+
+    assert wal_victim.read_text(encoding="utf-8") == "wal-untouched"
+    assert stat.S_IMODE(os.stat(wal_victim).st_mode) == 0o644
