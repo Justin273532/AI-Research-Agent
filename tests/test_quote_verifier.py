@@ -49,6 +49,31 @@ def test_verify_quote_rejects_negation_flip_number_change_and_scrambled_order() 
     ) is False
 
 
+def test_verify_quote_requires_whole_token_span() -> None:
+    assert not verify_quote_in_text("the rate was 50", "the rate was 500")
+    assert not verify_quote_in_text("rate increased significantly", "birthrate increased significantly")
+    assert verify_quote_in_text("the rate was 50", "At trial end, the rate was 50.")
+
+
+def test_verify_quote_preserves_numeric_punctuation() -> None:
+    for figure in (
+        "50.1", "50,1", "50,000", "50.000", "50 000", "50’000",
+        "-50", "−50", "+50", "- 50", "50%", "50 %", "50+", "50‰",
+    ):
+        assert not verify_quote_in_text("the rate was 50", f"The rate was {figure}.")
+        assert verify_quote_in_text(f"the rate was {figure}", f"“THE RATE WAS {figure}.”")
+    assert not verify_quote_in_text("the rate was -50", "The rate was 50.")
+    assert not verify_quote_in_text("the rate was 50.1", "The rate was 50.2.")
+    assert not verify_quote_in_text("the rate was 50", "The rate was .50.")
+
+
+def test_verify_quote_rejects_semantic_substitution() -> None:
+    source = "The total energy production increased significantly during the observation period."
+    quote = "The total energy production decreased significantly during the observation period."
+    assert not verify_quote_in_text(quote, source)
+    assert verify_quote_in_text(source, source)
+
+
 def test_html_extractor_strips_scripts_and_nav() -> None:
     html = """
     <html>
@@ -79,6 +104,13 @@ def test_authority_tier_classification() -> None:
     assert classify_authority_tier("https://news.ycombinator.com/item?id=12345", "hackernews") == AuthorityTier.COMMUNITY_OPINION
     assert classify_authority_tier("https://mydocs.spamsite.example/blog", "duckduckgo") == AuthorityTier.GENERAL_WEB
     assert classify_authority_tier("https://random-seo-blog.example/post", "duckduckgo") == AuthorityTier.GENERAL_WEB
+
+
+def test_authority_tier_does_not_trust_arbitrary_documentation_prefixes() -> None:
+    for prefix in ("docs", "developer", "documentation", "spec", "standards"):
+        assert classify_authority_tier(
+            f"https://{prefix}.example.com/article", "duckduckgo"
+        ) == AuthorityTier.GENERAL_WEB
 
 
 def test_safe_http_url_and_arxiv_query_builder() -> None:

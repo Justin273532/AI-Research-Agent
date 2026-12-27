@@ -43,6 +43,11 @@ def test_rank_search_hits_round_robins_queries_independent_of_completion_order()
     ]
 
 
+def test_rank_search_hits_skips_malformed_url() -> None:
+    valid = _hit("https://example.com/article")
+    assert rank_search_hits([[_hit("https://["), valid]]) == [valid]
+
+
 def test_rank_search_hits_defers_over_represented_domains() -> None:
     group = [_hit(f"https://en.wikipedia.org/wiki/{i}") for i in range(4)] + [_hit("https://nature.com/x")]
     ranked = rank_search_hits([group], max_per_domain=2)

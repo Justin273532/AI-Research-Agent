@@ -26,14 +26,6 @@ ACADEMIC_DOMAINS = (
     "rfc-editor.org",
 )
 
-OFFICIAL_PREFIXES = (
-    "docs.",
-    "developer.",
-    "documentation.",
-    "spec.",
-    "standards.",
-)
-
 OFFICIAL_DOMAINS = (
     "who.int",
     "cdc.gov",
@@ -44,6 +36,7 @@ OFFICIAL_DOMAINS = (
     "ietf.org",
     "python.org",
     "peps.python.org",
+    "docs.github.com",
 )
 
 ESTABLISHED_DOMAINS = (
@@ -106,7 +99,6 @@ def classify_authority_tier(url: str, provider: str = "") -> AuthorityTier:
     if (
         domain.endswith(".gov")
         or domain.endswith(".edu")
-        or any(domain.startswith(prefix) for prefix in OFFICIAL_PREFIXES)
         or _matches_domain(domain, OFFICIAL_DOMAINS)
     ):
         return AuthorityTier.OFFICIAL_PRIMARY
