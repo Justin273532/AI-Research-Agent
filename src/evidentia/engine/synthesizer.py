@@ -6,7 +6,14 @@ import re
 from pydantic import BaseModel, Field
 
 from evidentia.engine.context import current_date_line
-from evidentia.engine.evidence_graph import compute_consensus_score, select_claims_for_context
+from evidentia.engine.evidence_graph import (
+    _claim_priority_key,
+    compute_consensus_score,
+    format_bounded_id_list,
+    pack_bounded_lines,
+    sanitize_prompt_field,
+    select_claims_for_context,
+)
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
 from evidentia.security import wrap_untrusted_content
@@ -16,6 +23,22 @@ from evidentia.models.schemas import (
     ResearchReport,
     SourceDocument,
 )
+
+SYNTH_MAX_CLAIMS = 60
+SYNTH_SOURCES_MAX_CHARS = 3400
+SYNTH_CLAIMS_MAX_CHARS = 9800
+SYNTH_CONFLICTS_MAX_CHARS = 4400
+SYNTH_TOTAL_EVIDENCE_MAX_CHARS = 18000
+
+_SYNTH_SOURCE_TITLE_MAX_CHARS = 120
+_SYNTH_SOURCE_DOMAIN_MAX_CHARS = 60
+_SYNTH_CLAIM_STATEMENT_MAX_CHARS = 240
+_SYNTH_CLAIM_QUOTE_MAX_CHARS = 140
+_SYNTH_CLAIM_CLUSTER_MAX_CHARS = 50
+_SYNTH_CONFLICT_TOPIC_MAX_CHARS = 140
+_SYNTH_CONFLICT_SIDE_MAX_CHARS = 200
+_SYNTH_CONFLICT_VERDICT_MAX_CHARS = 180
+_SYNTH_CONFLICT_MAX_IDS_PER_SIDE = 6
 
 _INLINE_CITATION_RE = re.compile(r"\[(S\d+)\]")
 # Matches bracket groups that contain only source IDs, e.g. "[S1]", "[S1, S3]", "[S2; S9]"
@@ -50,12 +73,68 @@ def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[st
     return cleaned, removed
 
 
-def _sort_source_ids(source_ids: list[str]) -> list[str]:
-    def _key(sid: str) -> tuple[int, str]:
-        m = re.match(r"^S(\d+)$", sid)
-        return (int(m.group(1)), sid) if m else (10**9, sid)
+def _source_sort_key(sid: str) -> tuple[int, str]:
+    m = re.match(r"^S(\d+)$", sid)
+    return (int(m.group(1)), sid) if m else (10**9, sid)
 
-    return sorted(set(source_ids), key=_key)
+
+def _sort_source_ids(source_ids: list[str]) -> list[str]:
+    return sorted(set(source_ids), key=_source_sort_key)
+
+
+def _prioritize_sources_for_context(
+    sources: list[SourceDocument],
+    graph: EvidenceGraph,
+) -> list[SourceDocument]:
+    """Order sources so both sides of every conflict survive source-registry budget caps."""
+    source_map = {s.source_id: s for s in sources}
+    claim_map = {c.claim_id: c for c in graph.claims}
+    ordered: list[SourceDocument] = []
+    seen: set[str] = set()
+
+    def _add(sid: str) -> None:
+        if sid not in seen and sid in source_map:
+            seen.add(sid)
+            ordered.append(source_map[sid])
+
+    # 1. Paired conflict sources first: at least one Side A source and one Side B source per conflict.
+    for conflict in graph.conflicts:
+        side_a = sorted(
+            (claim_map[cid] for cid in dict.fromkeys(conflict.claim_a_ids) if cid in claim_map and claim_map[cid].source_id in source_map),
+            key=_claim_priority_key,
+            reverse=True,
+        )
+        side_b = sorted(
+            (claim_map[cid] for cid in dict.fromkeys(conflict.claim_b_ids) if cid in claim_map and claim_map[cid].source_id in source_map),
+            key=_claim_priority_key,
+            reverse=True,
+        )
+        if side_a:
+            _add(side_a[0].source_id)
+        if side_b:
+            rep_b_sid = (
+                next((c.source_id for c in side_b if c.source_id != side_a[0].source_id), side_b[0].source_id)
+                if side_a
+                else side_b[0].source_id
+            )
+            _add(rep_b_sid)
+
+    # 2. Remaining conflict-referenced sources.
+    for conflict in graph.conflicts:
+        for cid in (*conflict.claim_a_ids, *conflict.claim_b_ids):
+            claim = claim_map.get(cid)
+            if claim is not None:
+                _add(claim.source_id)
+
+    # 3. Remaining sources that back extracted claims, then any unreferenced sources.
+    claimed_source_ids = {c.source_id for c in graph.claims}
+    for s in sources:
+        if s.source_id in claimed_source_ids:
+            _add(s.source_id)
+    for s in sources:
+        _add(s.source_id)
+
+    return ordered
 
 
 class SectionDraft(BaseModel):
@@ -77,42 +156,163 @@ async def synthesize_report_sections(
     topic: str,
     sources: list[SourceDocument],
     graph: EvidenceGraph,
+    *,
+    max_sources_chars: int = SYNTH_SOURCES_MAX_CHARS,
+    max_claims_chars: int = SYNTH_CLAIMS_MAX_CHARS,
+    max_conflicts_chars: int = SYNTH_CONFLICTS_MAX_CHARS,
 ) -> tuple[str, list[ReportSection], float, LLMResponse, list[str]]:
     """Compile grounded report sections directly from the Signed Evidence Graph.
 
     Returns (executive_summary, sections, overall_consensus, llm_response, removed_citation_ids).
     """
-    valid_source_ids = {s.source_id for s in sources}
-    valid_claim_ids = {c.claim_id for c in claims} if (claims := graph.claims) else set()
     claim_map = {c.claim_id: c for c in graph.claims}
 
+    # 1. Pack Source Registry within its dedicated budget (conflict-bearing sources prioritized).
+    prioritized_sources = _prioritize_sources_for_context(sources, graph)
+    source_items: list[tuple[str, str]] = []
+    for s in prioritized_sources:
+        title = sanitize_prompt_field(
+            s.title,
+            max_chars=_SYNTH_SOURCE_TITLE_MAX_CHARS,
+            tag="untrusted_evidence",
+        )
+        domain = sanitize_prompt_field(
+            s.domain,
+            max_chars=_SYNTH_SOURCE_DOMAIN_MAX_CHARS,
+            tag="untrusted_evidence",
+        )
+        published = sanitize_prompt_field(
+            s.published_date or "n/a",
+            max_chars=32,
+            tag="untrusted_evidence",
+        )
+        source_items.append(
+            (
+                s.source_id,
+                f"- {s.source_id}: {title} ({domain}, tier={s.authority_tier.value}, date={published})",
+            )
+        )
+
+    sources_block_raw, sent_source_id_list, omitted_sources = pack_bounded_lines(
+        source_items,
+        max_chars=max_sources_chars,
+        item_label="source",
+        tag="untrusted_evidence",
+    )
+    sent_source_ids = set(sent_source_id_list)
+    if sent_source_id_list:
+        line_by_sid = dict(zip(sent_source_id_list, sources_block_raw.splitlines()[: len(sent_source_id_list)]))
+        ordered_source_lines = [line_by_sid[sid] for sid in _sort_source_ids(sent_source_id_list)]
+        if omitted_sources > 0:
+            footer_lines = sources_block_raw.splitlines()[len(sent_source_id_list) :]
+            ordered_source_lines.extend(footer_lines)
+        sources_block = "\n".join(ordered_source_lines)
+    else:
+        sources_block = sources_block_raw or "No sources available."
+
+    # 2. Pack Claims within their dedicated budget, limited strictly to claims backed by sent sources.
+    eligible_claims = [c for c in graph.claims if c.source_id in sent_source_ids]
+    conflict_sides = [(k.claim_a_ids, k.claim_b_ids) for k in graph.conflicts]
     required_claim_ids: set[str] = set()
     for k in graph.conflicts:
         required_claim_ids.update(k.claim_a_ids)
         required_claim_ids.update(k.claim_b_ids)
-    selected_claims = select_claims_for_context(
-        graph.claims, limit=60, required_claim_ids=required_claim_ids
-    )
 
-    sources_block = "\n".join(
-        f"- {s.source_id}: {s.title} ({s.domain}, tier={s.authority_tier.value}, date={s.published_date or 'n/a'})"
-        for s in sources
+    selected_claims = select_claims_for_context(
+        eligible_claims,
+        limit=SYNTH_MAX_CLAIMS,
+        required_claim_ids=required_claim_ids,
+        required_conflict_sides=conflict_sides,
     )
-    claims_block = "\n".join(
-        f"- {c.claim_id} [{c.source_id} | cluster={c.topic_cluster} | verified={c.quote_verified}]: "
-        f"{c.statement} (Quote: \"{c.verbatim_quote[:160]}\")"
-        for c in selected_claims
-    )
-    conflicts_block = (
-        "\n".join(
-            f"- {k.conflict_id} ({k.conflict_type.value}): {k.topic} | "
-            f"Side A ({', '.join(k.claim_a_ids)}): {k.side_a_summary} VS "
-            f"Side B ({', '.join(k.claim_b_ids)}): {k.side_b_summary} | "
-            f"Verdict: {k.resolution_verdict or 'Unresolved debate'}"
-            for k in graph.conflicts
+    claim_items: list[tuple[str, str]] = []
+    for c in selected_claims:
+        cluster = sanitize_prompt_field(
+            c.topic_cluster,
+            max_chars=_SYNTH_CLAIM_CLUSTER_MAX_CHARS,
+            tag="untrusted_evidence",
         )
-        or "No material source contradictions detected."
+        statement = sanitize_prompt_field(
+            c.statement,
+            max_chars=_SYNTH_CLAIM_STATEMENT_MAX_CHARS,
+            tag="untrusted_evidence",
+        )
+        quote = sanitize_prompt_field(
+            c.verbatim_quote,
+            max_chars=_SYNTH_CLAIM_QUOTE_MAX_CHARS,
+            tag="untrusted_evidence",
+        )
+        claim_items.append(
+            (
+                c.claim_id,
+                f"- {c.claim_id} [{c.source_id} | cluster={cluster} | verified={c.quote_verified}]: "
+                f'{statement} (Quote: "{quote}")',
+            )
+        )
+
+    claims_block, sent_claim_id_list, _ = pack_bounded_lines(
+        claim_items,
+        max_chars=max_claims_chars,
+        item_label="claim",
+        pre_omitted=max(0, len(graph.claims) - len(selected_claims)),
+        tag="untrusted_evidence",
     )
+    if not claims_block:
+        claims_block = "No claims available."
+    sent_claim_ids = set(sent_claim_id_list)
+
+    # 3. Pack Conflicts within their dedicated budget so large claims/sources can never truncate them.
+    sent_conflict_ids: set[str] = set()
+    if graph.conflicts:
+        conflict_items: list[tuple[str, str]] = []
+        for k in graph.conflicts:
+            side_a_label, _, _ = format_bounded_id_list(
+                k.claim_a_ids,
+                sent_ids=sent_claim_ids,
+                max_ids=_SYNTH_CONFLICT_MAX_IDS_PER_SIDE,
+            )
+            side_b_label, _, _ = format_bounded_id_list(
+                k.claim_b_ids,
+                sent_ids=sent_claim_ids,
+                max_ids=_SYNTH_CONFLICT_MAX_IDS_PER_SIDE,
+            )
+            c_topic = sanitize_prompt_field(
+                k.topic,
+                max_chars=_SYNTH_CONFLICT_TOPIC_MAX_CHARS,
+                tag="untrusted_evidence",
+            )
+            side_a_sum = sanitize_prompt_field(
+                k.side_a_summary,
+                max_chars=_SYNTH_CONFLICT_SIDE_MAX_CHARS,
+                tag="untrusted_evidence",
+            )
+            side_b_sum = sanitize_prompt_field(
+                k.side_b_summary,
+                max_chars=_SYNTH_CONFLICT_SIDE_MAX_CHARS,
+                tag="untrusted_evidence",
+            )
+            verdict = sanitize_prompt_field(
+                k.resolution_verdict or "Unresolved debate",
+                max_chars=_SYNTH_CONFLICT_VERDICT_MAX_CHARS,
+                tag="untrusted_evidence",
+            )
+            conflict_items.append(
+                (
+                    k.conflict_id,
+                    f"- {k.conflict_id} ({k.conflict_type.value}): {c_topic} | "
+                    f"Side A ({side_a_label}): {side_a_sum} VS "
+                    f"Side B ({side_b_label}): {side_b_sum} | "
+                    f"Verdict: {verdict}",
+                )
+            )
+        conflicts_block, sent_conflict_id_list, _ = pack_bounded_lines(
+            conflict_items,
+            max_chars=max_conflicts_chars,
+            item_label="conflict",
+            tag="untrusted_evidence",
+        )
+        sent_conflict_ids = set(sent_conflict_id_list)
+    else:
+        conflicts_block = "No material source contradictions detected."
 
     system_prompt = (
         "You are a rigorous investigative research writer compiling a report strictly from a verified Evidence Graph.\n"
@@ -133,12 +333,16 @@ async def synthesize_report_sections(
         "claim IDs, the evidence graph, or conflict dossiers) in the prose.\n"
         f"{current_date_line()}"
     )
+    combined_evidence = (
+        f"SOURCE REGISTRY ({len(sent_source_ids)} of {len(sources)} shown):\n{sources_block}\n\n"
+        f"EXTRACTED ATOMIC CLAIMS ({len(sent_claim_ids)} of {len(graph.claims)} shown):\n{claims_block}\n\n"
+        f"DETECTED SOURCE DISAGREEMENTS ({len(sent_conflict_ids)} of {len(graph.conflicts)} shown):\n{conflicts_block}"
+    )
+    total_envelope_chars = max_sources_chars + max_claims_chars + max_conflicts_chars + 400
     framed_evidence = wrap_untrusted_content(
         "untrusted_evidence",
-        f"SOURCE REGISTRY:\n{sources_block}\n\n"
-        f"EXTRACTED ATOMIC CLAIMS:\n{claims_block}\n\n"
-        f"DETECTED SOURCE DISAGREEMENTS:\n{conflicts_block}",
-        max_chars=18000,
+        combined_evidence,
+        max_chars=total_envelope_chars,
     )
     user_prompt = (
         f"Research Topic: {topic}\n\n"
@@ -155,23 +359,23 @@ async def synthesize_report_sections(
     )
 
     removed_citations: list[str] = []
-    summary_text, removed = sanitize_inline_citations(draft.executive_summary, valid_source_ids)
+    summary_text, removed = sanitize_inline_citations(draft.executive_summary, sent_source_ids)
     removed_citations.extend(removed)
 
     sections: list[ReportSection] = []
     for idx, sec in enumerate(draft.sections, start=1):
-        content, removed = sanitize_inline_citations(sec.content_markdown, valid_source_ids)
+        content, removed = sanitize_inline_citations(sec.content_markdown, sent_source_ids)
         removed_citations.extend(removed)
-        sec_claim_ids = list(dict.fromkeys(cid for cid in sec.claim_ids if cid in valid_claim_ids))
-        sec_source_ids = [sid for sid in sec.source_ids if sid in valid_source_ids]
+        sec_claim_ids = list(dict.fromkeys(cid for cid in sec.claim_ids if cid in sent_claim_ids))
+        sec_source_ids = [sid for sid in sec.source_ids if sid in sent_source_ids]
         # Reconcile every valid inline [S#] citation in prose with sec.source_ids
         for cited_sid in _INLINE_CITATION_RE.findall(content):
-            if cited_sid in valid_source_ids and cited_sid not in sec_source_ids:
+            if cited_sid in sent_source_ids and cited_sid not in sec_source_ids:
                 sec_source_ids.append(cited_sid)
         # Ensure every source referenced by a section's claims is included
         for cid in sec_claim_ids:
             sid = claim_map[cid].source_id
-            if sid in valid_source_ids and sid not in sec_source_ids:
+            if sid in sent_source_ids and sid not in sec_source_ids:
                 sec_source_ids.append(sid)
         sec_source_ids = _sort_source_ids(sec_source_ids)
 
