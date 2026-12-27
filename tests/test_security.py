@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 from pathlib import Path
 import re
 
@@ -177,6 +178,15 @@ def test_fastapi_rate_limiting_blocks_write_flood(tmp_path: Path, monkeypatch) -
     _write_timestamps.clear()
 
 
+def _parse_csp(csp: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for part in csp.split(";"):
+        tokens = part.strip().split()
+        if tokens:
+            directives[tokens[0].lower()] = tokens[1:]
+    return directives
+
+
 def _assert_security_headers(headers) -> None:
     lowered = {k.lower(): v for k, v in headers.items()}
     assert lowered.get("x-content-type-options") == "nosniff"
@@ -184,9 +194,15 @@ def _assert_security_headers(headers) -> None:
     assert lowered.get("referrer-policy") == "no-referrer"
     assert lowered.get("permissions-policy") == "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     assert lowered.get("cross-origin-resource-policy") == "same-origin"
-    csp = lowered.get("content-security-policy", "")
-    assert "frame-ancestors 'none'" in csp
-    assert "object-src 'none'" in csp
+    csp = _parse_csp(lowered.get("content-security-policy", ""))
+    assert csp.get("default-src") == ["'self'"]
+    assert csp.get("script-src") == ["'self'"]
+    assert "'unsafe-inline'" not in csp.get("script-src", [])
+    assert "'unsafe-eval'" not in csp.get("script-src", [])
+    assert csp.get("object-src") == ["'none'"]
+    assert csp.get("frame-ancestors") == ["'none'"]
+    assert csp.get("base-uri") == ["'self'"]
+    assert csp.get("form-action") == ["'self'"]
 
 
 def test_local_host_bind_and_origin_validators() -> None:
@@ -376,6 +392,70 @@ def test_fastapi_unhandled_500_retains_security_headers(monkeypatch) -> None:
     assert res.json() == {"detail": "Internal server error"}
     assert "sensitive internal trace" not in res.text
     _assert_security_headers(res.headers)
+
+
+def test_packaged_index_has_no_inline_scripts_and_assets_serve_under_strict_csp(tmp_path: Path, monkeypatch) -> None:
+    _write_timestamps.clear()
+    monkeypatch.setenv("EVIDENTIA_DB_PATH", str(tmp_path / "csp_assets.db"))
+
+    static_dir = Path(__file__).resolve().parents[1] / "src/evidentia/api/static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+
+    class _ScriptAuditParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scripts: list[tuple[dict[str, str | None], str]] = []
+            self.inline_handlers: list[tuple[str, str]] = []
+            self._in_script = False
+            self._script_attrs: dict[str, str | None] = {}
+            self._script_chunks: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            for attr_name, _ in attrs:
+                if attr_name.lower().startswith("on"):
+                    self.inline_handlers.append((tag, attr_name))
+            if tag.lower() == "script":
+                self._in_script = True
+                self._script_attrs = {k.lower(): v for k, v in attrs}
+                self._script_chunks = []
+
+        def handle_data(self, data: str) -> None:
+            if self._in_script:
+                self._script_chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script" and self._in_script:
+                self.scripts.append((self._script_attrs, "".join(self._script_chunks)))
+                self._in_script = False
+
+    parser = _ScriptAuditParser()
+    parser.feed(html)
+    assert parser.inline_handlers == []
+    assert len(parser.scripts) >= 2
+
+    # First script must be the blocking same-origin theme bootstrap before module bundle
+    first_attrs, first_body = parser.scripts[0]
+    assert first_attrs.get("src") == "/assets/theme-init.js"
+    assert first_body.strip() == ""
+    assert "async" not in first_attrs and "defer" not in first_attrs
+    assert first_attrs.get("type") != "module"
+
+    client = TestClient(fastapi_app, base_url="http://127.0.0.1:8000")
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    _assert_security_headers(root_res.headers)
+    csp = _parse_csp(root_res.headers["content-security-policy"])
+    assert csp.get("style-src") == ["'self'", "'unsafe-inline'"]
+
+    for attrs, body in parser.scripts:
+        assert body.strip() == "", f"Inline script body must be empty: {attrs}"
+        src = attrs.get("src") or ""
+        assert src.startswith("/assets/"), f"Expected same-origin /assets/ script, got {src!r}"
+        asset_res = client.get(src)
+        assert asset_res.status_code == 200, src
+        assert "javascript" in asset_res.headers.get("content-type", "").lower(), src
+        assert len(asset_res.content) > 0, src
+        _assert_security_headers(asset_res.headers)
 
 
 async def test_asgi_missing_and_duplicate_host_or_origin_rejected_with_headers(tmp_path: Path, monkeypatch) -> None:
