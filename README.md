@@ -86,6 +86,11 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   reports and in-flight progress live in local SQLite and process memory respectively;
   a server restart cannot resume an in-flight provider request. A copied local link
   does not publish the report.
+- In-memory write rate-limiter buckets (60 s sliding window, bounded client map) and
+  terminal live-run / evaluation-job entries (10 min / 30 min TTL with bounded counts)
+  are evicted automatically via a debounced one-shot event-loop timer (no busy polling)
+  as well as on run/job access; active in-flight jobs are never evicted, and `/api/health`
+  reads a side-effect-free snapshot on the owning event loop.
 - On POSIX systems, newly created dedicated local data directories (such as `data/` or
   new subdirectories under a custom `EVIDENTIA_DB_PATH`) are restricted to mode `0700`
   immediately upon creation, and local SQLite database files (including WAL/SHM

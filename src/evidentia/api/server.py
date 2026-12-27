@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import time
@@ -34,10 +35,19 @@ from evidentia.storage.cache import ResearchCache
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        _cancel_housekeeping_timer()
+
+
 app = FastAPI(
     title="EVIDENTIA API",
     version="0.1.0",
     description="Adversarial Evidence-Graph AI Research Engine API",
+    lifespan=_lifespan,
 )
 
 _ALLOWED_LOCAL_HOSTS = ALLOWED_LOCAL_REQUEST_HOSTS
@@ -71,10 +81,16 @@ _CSP_HEADER = (
 # Sliding-window rate limiter & concurrency caps (anti-DoS & quota protection)
 _RATE_WINDOW_SECONDS = 60.0
 _RATE_MAX_WRITES_PER_WINDOW = 20
+_RATE_MAX_TRACKED_CLIENTS = 1024
 _MAX_CONCURRENT_RESEARCH = 2
 _MAX_CONCURRENT_EVALS = 1
 _write_timestamps: dict[str, deque[float]] = {}
 _running_eval_ids: set[str] = set()
+
+
+def _monotonic() -> float:
+    """Monotonic clock indirection so offline tests can advance time deterministically."""
+    return time.monotonic()
 
 # Strong references to fire-and-forget tasks. asyncio only keeps weak references to tasks,
 # so an unreferenced background task can be garbage-collected mid-run.
@@ -88,14 +104,34 @@ def _spawn_background(coro: Any) -> asyncio.Task[Any]:
     return task
 
 
+def _prune_write_rate_limiter(now: float) -> int:
+    """Evict expired timestamps and remove empty client buckets from the rate limiter."""
+    evicted_keys = 0
+    for ip in list(_write_timestamps.keys()):
+        bucket = _write_timestamps.get(ip)
+        if bucket is None:
+            continue
+        while bucket and (now - bucket[0]) > _RATE_WINDOW_SECONDS:
+            bucket.popleft()
+        if not bucket:
+            _write_timestamps.pop(ip, None)
+            evicted_keys += 1
+    return evicted_keys
+
+
 def _check_write_rate_limit(client_ip: str) -> bool:
-    now = time.monotonic()
-    bucket = _write_timestamps.setdefault(client_ip, deque())
-    while bucket and (now - bucket[0]) > _RATE_WINDOW_SECONDS:
-        bucket.popleft()
+    now = _monotonic()
+    _prune_write_rate_limiter(now)
+    bucket = _write_timestamps.get(client_ip)
+    if bucket is None:
+        if len(_write_timestamps) >= _RATE_MAX_TRACKED_CLIENTS:
+            return False
+        bucket = deque()
+        _write_timestamps[client_ip] = bucket
     if len(bucket) >= _RATE_MAX_WRITES_PER_WINDOW:
         return False
     bucket.append(now)
+    _schedule_housekeeping()
     return True
 
 
@@ -172,6 +208,7 @@ async def security_middleware(request: Request, call_next):
 # Live research runs: each keeps an append-only event log so any number of SSE clients can
 # subscribe, reconnect (via Last-Event-ID), or replay a run after a page refresh.
 _FINISHED_RUN_TTL_SECONDS = 600.0
+_MAX_FINISHED_RUNS = 64
 _SSE_KEEPALIVE_SECONDS = 15.0
 
 
@@ -186,7 +223,7 @@ class LiveRun:
         self.events: list[dict[str, Any]] = []
         self.task: asyncio.Task[Any] | None = None
         self.started_at = time.time()
-        self.updated_at = time.monotonic()
+        self.updated_at = _monotonic()
         self._changed = asyncio.Event()
 
     @property
@@ -201,9 +238,10 @@ class LiveRun:
         self.status = status
         self.error = error
         self._touch()
+        _schedule_housekeeping()
 
     def _touch(self) -> None:
-        self.updated_at = time.monotonic()
+        self.updated_at = _monotonic()
         # Wake every current waiter, then arm a fresh event for future waiters
         previous, self._changed = self._changed, asyncio.Event()
         previous.set()
@@ -223,7 +261,13 @@ _live_runs: dict[str, LiveRun] = {}
 
 # In-memory background evaluation job registry (prevents HTTP timeouts on multi-case benchmarks)
 _EVAL_JOB_TTL_SECONDS = 1800.0
+_MAX_FINISHED_EVAL_JOBS = 32
 _eval_jobs: dict[str, dict[str, Any]] = {}
+
+# Debounced one-shot housekeeping timer owned by the running asyncio loop (no busy loop)
+_housekeeping_handle: asyncio.TimerHandle | None = None
+_housekeeping_due_at: float | None = None
+_housekeeping_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _running_research_count() -> int:
@@ -231,22 +275,116 @@ def _running_research_count() -> int:
 
 
 def _cleanup_stale_state() -> None:
-    now = time.monotonic()
+    now = _monotonic()
+    _prune_write_rate_limiter(now)
+
     stale_runs = [
         rid
         for rid, run in _live_runs.items()
-        if run.status != "running" and now - run.updated_at > _FINISHED_RUN_TTL_SECONDS
+        if run.status != "running" and (now - run.updated_at) > _FINISHED_RUN_TTL_SECONDS
     ]
     for rid in stale_runs:
         _live_runs.pop(rid, None)
 
+    finished_runs = [
+        (run.updated_at, rid) for rid, run in _live_runs.items() if run.status != "running"
+    ]
+    if len(finished_runs) > _MAX_FINISHED_RUNS:
+        finished_runs.sort()
+        for _, rid in finished_runs[: len(finished_runs) - _MAX_FINISHED_RUNS]:
+            _live_runs.pop(rid, None)
+
     stale_evals = [
         jid
         for jid, info in _eval_jobs.items()
-        if info.get("status") != "running" and (now - info.get("updated_at", now) > _EVAL_JOB_TTL_SECONDS)
+        if info.get("status") != "running"
+        and jid not in _running_eval_ids
+        and (now - float(info.get("updated_at", now))) > _EVAL_JOB_TTL_SECONDS
     ]
     for jid in stale_evals:
         _eval_jobs.pop(jid, None)
+
+    finished_evals = [
+        (float(info.get("updated_at", now)), jid)
+        for jid, info in _eval_jobs.items()
+        if info.get("status") != "running" and jid not in _running_eval_ids
+    ]
+    if len(finished_evals) > _MAX_FINISHED_EVAL_JOBS:
+        finished_evals.sort()
+        for _, jid in finished_evals[: len(finished_evals) - _MAX_FINISHED_EVAL_JOBS]:
+            _eval_jobs.pop(jid, None)
+
+
+def _next_housekeeping_due(now: float) -> float | None:
+    """Return the earliest monotonic deadline when any tracked entry expires, or None."""
+    earliest: float | None = None
+
+    def _consider(ts: float) -> None:
+        nonlocal earliest
+        if earliest is None or ts < earliest:
+            earliest = ts
+
+    for bucket in _write_timestamps.values():
+        if bucket:
+            _consider(bucket[0] + _RATE_WINDOW_SECONDS)
+    for run in _live_runs.values():
+        if run.status != "running":
+            _consider(run.updated_at + _FINISHED_RUN_TTL_SECONDS)
+    for jid, info in _eval_jobs.items():
+        if info.get("status") != "running" and jid not in _running_eval_ids:
+            _consider(float(info.get("updated_at", now)) + _EVAL_JOB_TTL_SECONDS)
+
+    return earliest
+
+
+def _cancel_housekeeping_timer() -> None:
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    if _housekeeping_handle is not None:
+        _housekeeping_handle.cancel()
+        _housekeeping_handle = None
+    _housekeeping_due_at = None
+    _housekeeping_loop = None
+
+
+def _schedule_housekeeping() -> None:
+    """Arm one debounced event-loop timer for the next expiry; stops completely when idle."""
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if _housekeeping_loop is not loop:
+        _cancel_housekeeping_timer()
+
+    now = _monotonic()
+    due = _next_housekeeping_due(now)
+    if due is None:
+        _cancel_housekeeping_timer()
+        return
+
+    if (
+        _housekeeping_handle is not None
+        and not _housekeeping_handle.cancelled()
+        and _housekeeping_due_at is not None
+        and _housekeeping_due_at <= due
+    ):
+        return
+
+    _cancel_housekeeping_timer()
+    delay = max(0.0, due - now) + 0.05
+    _housekeeping_due_at = due
+    _housekeeping_loop = loop
+    _housekeeping_handle = loop.call_later(delay, _on_housekeeping_timer)
+
+
+def _on_housekeeping_timer() -> None:
+    global _housekeeping_handle, _housekeeping_due_at, _housekeeping_loop
+    _housekeeping_handle = None
+    _housekeeping_due_at = None
+    _housekeeping_loop = None
+    _cleanup_stale_state()
+    _schedule_housekeeping()
 
 
 class ResearchRequest(BaseModel):
@@ -316,10 +454,22 @@ def _pdf_support_available() -> bool:
     return True
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    settings = get_settings()
+def _snapshot_running_research() -> list[dict[str, Any]]:
+    """Capture a read-only snapshot of active research runs on the owning event loop."""
+    return [r.summary() for r in tuple(_live_runs.values()) if r.status == "running"]
+
+
+def _read_health_storage() -> tuple[dict[str, Any], int]:
     cache, store = _get_storage()
+    return cache.stats(), store.count_runs()
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    # Capture active runs on the owning event loop without mutating shared registries.
+    running_research = _snapshot_running_research()
+    settings = get_settings()
+    cache_stats, saved_runs_count = await asyncio.to_thread(_read_health_storage)
     return {
         "status": "ok",
         "today": today_iso(),
@@ -327,9 +477,9 @@ def health() -> dict[str, Any]:
         "tavily_enabled": bool(settings.tavily_api_key.strip()),
         "keyless_connectors": ["duckduckgo", "wikipedia", "arxiv", "hackernews"],
         "pdf_support": _pdf_support_available(),
-        "cache_stats": cache.stats(),
-        "saved_runs_count": store.count_runs(),
-        "running_research": [r.summary() for r in _live_runs.values() if r.status == "running"],
+        "cache_stats": cache_stats,
+        "saved_runs_count": saved_runs_count,
+        "running_research": running_research,
     }
 
 
@@ -420,15 +570,20 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
 
 
 @app.get("/api/research/{run_id}/status")
-def research_status(run_id: str) -> dict[str, Any]:
+async def research_status(run_id: str) -> dict[str, Any]:
     """Report whether a run is live, finished, failed, or cancelled (works after a page refresh)."""
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is not None:
         return live.summary()
-    _, store = _get_storage()
-    if store.get_report(run_id) is not None:
+
+    def _has_saved_report() -> bool:
+        _, store = _get_storage()
+        return store.get_report(run_id) is not None
+
+    if await asyncio.to_thread(_has_saved_report):
         return {"run_id": run_id, "status": "completed", "error": None, "event_count": 0}
     raise HTTPException(status_code=404, detail="Research run not found")
 
@@ -437,6 +592,7 @@ def research_status(run_id: str) -> dict[str, Any]:
 async def cancel_research(run_id: str) -> dict[str, str]:
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is None:
         raise HTTPException(status_code=404, detail="No active research run with this id")
@@ -460,6 +616,7 @@ async def stream_research(
     """
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is None:
         raise HTTPException(status_code=404, detail="No active stream for this run_id")
@@ -519,16 +676,23 @@ def get_run(run_id: str) -> dict[str, Any]:
 
 
 @app.delete("/api/runs/{run_id}")
-def delete_run(run_id: str) -> dict[str, Any]:
+async def delete_run(run_id: str) -> dict[str, Any]:
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _cleanup_stale_state()
     live = _live_runs.get(run_id)
     if live is not None and live.status == "running":
         raise HTTPException(status_code=409, detail="This run is still in progress. Cancel it first.")
-    _, store = _get_storage()
-    if not store.delete_run(run_id):
+
+    def _delete_saved() -> bool:
+        _, store = _get_storage()
+        return store.delete_run(run_id)
+
+    if not await asyncio.to_thread(_delete_saved):
         raise HTTPException(status_code=404, detail="Research run not found")
-    _live_runs.pop(run_id, None)
+    current = _live_runs.get(run_id)
+    if current is None or current.status != "running":
+        _live_runs.pop(run_id, None)
     return {"run_id": run_id, "deleted": True}
 
 
@@ -568,7 +732,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
         "status": "running",
         "result": None,
         "error": None,
-        "updated_at": time.monotonic(),
+        "updated_at": _monotonic(),
     }
 
     async def _run_eval_job() -> None:
@@ -585,7 +749,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "completed",
                 "result": result.model_dump(),
                 "error": None,
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         except asyncio.CancelledError:
             _eval_jobs[job_id] = {
@@ -593,7 +757,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": "Evaluation was cancelled.",
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         except Exception as exc:
             _eval_jobs[job_id] = {
@@ -601,10 +765,11 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": redact_secrets(str(exc), secrets)[:400],
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
         finally:
             _running_eval_ids.discard(job_id)
+            _schedule_housekeeping()
 
     eval_task = _spawn_background(_run_eval_job())
 
@@ -616,18 +781,20 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
                 "status": "failed",
                 "result": None,
                 "error": "Evaluation was cancelled.",
-                "updated_at": time.monotonic(),
+                "updated_at": _monotonic(),
             }
+            _schedule_housekeeping()
 
     eval_task.add_done_callback(_on_eval_done)
     return {"job_id": job_id, "status": "running"}
 
 
 @app.get("/api/evals/jobs/{job_id}")
-def get_eval_job(job_id: str) -> dict[str, Any]:
+async def get_eval_job(job_id: str) -> dict[str, Any]:
     """Poll status and results of a background evaluation suite run."""
     if not is_valid_identifier(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id format")
+    _cleanup_stale_state()
     job = _eval_jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Evaluation job not found")
