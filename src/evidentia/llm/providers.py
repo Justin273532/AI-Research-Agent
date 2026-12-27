@@ -88,14 +88,32 @@ def _is_retryable_provider_error(exc: Exception, message: str) -> bool:
 def _safe_token_count(usage: Any, attr: str) -> int:
     if usage is None:
         return 0
-    raw = getattr(usage, attr, 0)
+    try:
+        raw = getattr(usage, attr, 0)
+    except Exception:
+        return 0
     if raw is None or isinstance(raw, bool):
         return 0
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return 0
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or len(cleaned) > 20:
+            return 0
+        raw = cleaned
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, value)
+
+
+def _safe_usage_tokens(response: Any, usage_attr: str, input_attr: str, output_attr: str) -> tuple[int, int]:
+    try:
+        usage = getattr(response, usage_attr, None)
+    except Exception:
+        return 0, 0
+    return _safe_token_count(usage, input_attr), _safe_token_count(usage, output_attr)
 
 
 def _extract_openai_content_text(content: Any) -> tuple[str | None, bool]:
@@ -333,10 +351,16 @@ class GeminiProvider(BaseLLMProvider):
             ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-        text = _extract_gemini_response_text(self.name, response, self.api_key)
-        usage = getattr(response, "usage_metadata", None)
-        input_tokens = _safe_token_count(usage, "prompt_token_count")
-        output_tokens = _safe_token_count(usage, "candidates_token_count")
+        try:
+            text = _extract_gemini_response_text(self.name, response, self.api_key)
+            input_tokens, output_tokens = _safe_usage_tokens(
+                response, "usage_metadata", "prompt_token_count", "candidates_token_count"
+            )
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            msg = redact_secrets(f"Malformed Gemini response payload: {exc}", [self.api_key])
+            raise LLMProviderError(self.name, msg, retryable=False) from exc
 
         return LLMResponse(
             text=text,
@@ -427,10 +451,16 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-        text = _extract_openai_completion_text(self.name, completion, self.api_key)
-        usage = getattr(completion, "usage", None)
-        input_tokens = _safe_token_count(usage, "prompt_tokens")
-        output_tokens = _safe_token_count(usage, "completion_tokens")
+        try:
+            text = _extract_openai_completion_text(self.name, completion, self.api_key)
+            input_tokens, output_tokens = _safe_usage_tokens(
+                completion, "usage", "prompt_tokens", "completion_tokens"
+            )
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            msg = redact_secrets(f"Malformed completion response payload: {exc}", [self.api_key])
+            raise LLMProviderError(self.name, msg, retryable=False) from exc
 
         return LLMResponse(
             text=text,
