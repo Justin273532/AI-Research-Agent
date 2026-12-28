@@ -319,6 +319,99 @@ async def test_stage6_re_arbitration_zero_conflicts_emits_empty_authoritative_sn
     assert events[-1].counters is not None and events[-1].counters.conflicts == 0
 
 
+async def test_re_arbitration_replacing_conflict_ids_emits_snapshot_before_individual_events_and_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing [K1, K2] with [K3] must emit conflicts_updated([K3]) BEFORE conflict_found(K3) and record_step."""
+    from evidentia.engine import pipeline as pipeline_mod
+    from evidentia.models.schemas import ConflictDossier, ConflictType, EvidenceGraph
+
+    db = Database(tmp_path / "replace_k3.db")
+    settings = Settings(
+        _env_file=None,
+        evidentia_db_path=str(tmp_path / "replace_k3.db"),
+        evidentia_max_sources=10,
+    )
+    events: list[ProgressEvent] = []
+
+    orig_build_graph = pipeline_mod.build_evidence_graph
+    calls = {"n": 0}
+
+    async def _re_arbitrate_to_k3(router, topic, claims, sources, prior_conflicts=None):
+        calls["n"] += 1
+        graph, resp = await orig_build_graph(
+            router, topic, claims, sources, prior_conflicts=prior_conflicts
+        )
+        if calls["n"] >= 2:
+            replacement = ConflictDossier(
+                conflict_id="K3",
+                topic="Consolidated energy density finding",
+                claim_a_ids=["C1"],
+                claim_b_ids=["C2", "C3"],
+                side_a_summary="Lab A measured 410 Wh/kg.",
+                side_b_summary="Labs B and C measured 420–430 Wh/kg.",
+                conflict_type=ConflictType.UNRESOLVED_DEBATE,
+                explanation="Consolidated after tie-breaker.",
+                resolved=True,
+            )
+            return EvidenceGraph(claims=graph.claims, edges=graph.edges, conflicts=[replacement]), resp
+        return graph, resp
+
+    monkeypatch.setattr(pipeline_mod, "build_evidence_graph", _re_arbitrate_to_k3)
+
+    llm = _ProgressScriptedLLM(revised_conflicts_mode="prune_one")
+    router = LLMRouter(fast_providers=[llm], deep_providers=[llm], min_interval_seconds=0.0, retry_base_delay=0.0)
+    pipeline = ResearchPipeline(
+        settings=settings,
+        router=router,
+        retrieval=RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _ScriptedWeb()}),
+        trace_store=TraceStore(db),
+    )
+
+    await pipeline.run(
+        "Solid-state battery progress",
+        depth="standard",
+        use_cache=False,
+        enable_skeptic=True,
+        on_progress=events.append,
+    )
+
+    # Simulate live client reduction frame by frame: conflict list length MUST equal counters.conflicts on every event!
+    live_conflicts: list[str] = []
+    seen_re_arb_snapshot = False
+    for ev in events:
+        if ev.event_type == "conflicts_updated":
+            live_conflicts = [c["conflict_id"] for c in ev.payload["conflicts"]]
+            if live_conflicts == ["K3"]:
+                seen_re_arb_snapshot = True
+        elif ev.event_type == "conflict_found":
+            cid = ev.payload["conflict_id"]
+            if cid not in live_conflicts:
+                live_conflicts.append(cid)
+        assert ev.counters is not None
+        assert len(live_conflicts) == ev.counters.conflicts, (
+            f"Mismatch on {ev.event_type} ({ev.stage}): list={live_conflicts} vs counter={ev.counters.conflicts}"
+        )
+        # Never show 3 transient conflicts [K1, K2, K3]
+        assert len(live_conflicts) <= 2
+
+    assert seen_re_arb_snapshot is True
+    # Confirm ordering: conflicts_updated([K3]) came strictly BEFORE conflict_found(K3) and Re-arbitrate step
+    idx_snap = next(
+        i for i, e in enumerate(events)
+        if e.event_type == "conflicts_updated" and [c["conflict_id"] for c in e.payload["conflicts"]] == ["K3"]
+    )
+    idx_found = next(
+        i for i, e in enumerate(events)
+        if e.event_type == "conflict_found" and e.payload.get("conflict_id") == "K3"
+    )
+    idx_step = next(
+        i for i, e in enumerate(events)
+        if e.event_type == "step_logged" and e.step is not None and e.step.action.startswith("Re-arbitrate")
+    )
+    assert idx_snap < idx_found < idx_step
+
+
 def test_sse_stream_serializes_typed_counters_and_conflicts_updated_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

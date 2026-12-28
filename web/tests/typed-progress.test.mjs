@@ -182,6 +182,79 @@ test("applyProgressEvent tracks extract stage, typed cumulative counters, and at
   assert.equal(state.counters.conflicts, 0);
 });
 
+test("applyProgressEvent keeps conflict counter synchronized on legacy conflict_found and atomic [K1,K2]->[K3] transitions", () => {
+  // 1. Legacy conflict_found events without typed counters still keep counters.conflicts in sync
+  let legacy = createInitialLiveProgress(1000);
+  legacy = applyProgressEvent(legacy, {
+    run_id: "r_legacy",
+    event_type: "conflict_found",
+    stage: "graph",
+    message: "Conflict: Density",
+    timestamp: "2026-12-28T00:00:01Z",
+    payload: { conflict_id: "K1", topic: "Density", conflict_type: "unresolved_debate", resolved: false },
+  });
+  assert.deepEqual(
+    legacy.conflicts.map((c) => c.conflict_id),
+    ["K1"]
+  );
+  assert.equal(legacy.counters.conflicts, 1);
+
+  legacy = applyProgressEvent(legacy, {
+    run_id: "r_legacy",
+    event_type: "conflict_found",
+    stage: "graph",
+    message: "Conflict: Timeline",
+    timestamp: "2026-12-28T00:00:02Z",
+    payload: { conflict_id: "K2", topic: "Timeline", conflict_type: "temporal_shift", resolved: false },
+  });
+  assert.equal(legacy.conflicts.length, 2);
+  assert.equal(legacy.counters.conflicts, 2);
+
+  // 2. Atomic transition [K1, K2] -> [K3]: snapshot precedes conflict_found(K3) & step_logged so UI never sees 3 conflicts
+  const transitionEvents = [
+    {
+      run_id: "r_legacy",
+      event_type: "conflicts_updated",
+      stage: "graph",
+      message: "1 source disagreement(s) tracked",
+      timestamp: "2026-12-28T00:00:03Z",
+      payload: {
+        conflicts: [
+          { conflict_id: "K3", topic: "Consolidated", conflict_type: "unresolved_debate", resolved: true },
+        ],
+      },
+      counters: { searches: 5, sources: 4, claims: 6, conflicts: 1 },
+    },
+    {
+      run_id: "r_legacy",
+      event_type: "conflict_found",
+      stage: "graph",
+      message: "Updated Conflict: Consolidated",
+      timestamp: "2026-12-28T00:00:03Z",
+      payload: { conflict_id: "K3", topic: "Consolidated", conflict_type: "unresolved_debate", resolved: true },
+      counters: { searches: 5, sources: 4, claims: 6, conflicts: 1 },
+    },
+    {
+      run_id: "r_legacy",
+      event_type: "step_logged",
+      stage: "graph",
+      message: "Re-arbitrate Evidence Graph",
+      timestamp: "2026-12-28T00:00:03Z",
+      counters: { searches: 5, sources: 4, claims: 6, conflicts: 1 },
+    },
+  ];
+
+  for (const ev of transitionEvents) {
+    legacy = applyProgressEvent(legacy, ev);
+    assert.deepEqual(
+      legacy.conflicts.map((c) => c.conflict_id),
+      ["K3"]
+    );
+    assert.equal(legacy.counters.conflicts, 1);
+    assert.equal(legacy.conflicts.length, legacy.counters.conflicts);
+  }
+});
+
 test("subscribeResearchStream subscribes to conflicts_updated SSE events", () => {
   const previous = globalThis.EventSource;
   let source;
