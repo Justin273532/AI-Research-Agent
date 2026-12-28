@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS research_steps (
     FOREIGN KEY (run_id) REFERENCES research_runs(run_id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_page_cache_expires ON page_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_steps_run_id ON research_steps(run_id, step_index);
 
 CREATE TABLE IF NOT EXISTS eval_runs (
@@ -150,5 +152,8 @@ class Database:
             conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
