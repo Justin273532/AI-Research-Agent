@@ -107,7 +107,15 @@ export function RunProgress({
 
         {active && (
           <p className="text-base" style={{ color: "var(--text-muted)" }} aria-live="polite">
-            {message || "Getting started…"}
+            {phase === "cancelling"
+              ? "Stopping research and preventing any further steps…"
+              : message || "Getting started…"}
+          </p>
+        )}
+
+        {phase === "cancelling" && (
+          <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+            Requests already sent to AI or search providers may finish briefly and still count toward provider usage.
           </p>
         )}
 
@@ -129,7 +137,8 @@ export function RunProgress({
         )}
         {phase === "cancelled" && (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            You stopped this research. Nothing was saved.
+            You stopped this research. No report was saved and no further steps were started. Provider requests
+            already in flight before stopping may still count toward usage.
           </p>
         )}
         {phase === "lost" && (
