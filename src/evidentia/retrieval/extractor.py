@@ -6,7 +6,8 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date as calendar_date, datetime, timezone
+from email.utils import parsedate_to_datetime
 import io
 import json
 import re
@@ -14,6 +15,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import httpx
 
+from evidentia.models.schemas import DateProvenance
 from evidentia.security import (
     MAX_FETCH_BYTES,
     MAX_PDF_FETCH_BYTES,
@@ -28,12 +30,34 @@ from evidentia.security import (
 MAX_PAGE_CHARS = 20000
 
 
+# Documented historical date acceptance range for source metadata normalization:
+# Gregorian calendar dates from 1900-01-01 through (current UTC year + 1).
+MIN_SUPPORTED_DATE_YEAR = 1900
+
+VALID_DATE_PROVENANCES: frozenset[str] = frozenset({"published", "modified", "created", "unknown"})
+_DATE_PROVENANCE_RANK: dict[DateProvenance, int] = {
+    "published": 3,
+    "created": 2,
+    "modified": 1,
+    "unknown": 0,
+}
+
+
+@dataclass(frozen=True)
+class ExtractedDate:
+    """Normalized calendar date paired with its metadata provenance."""
+
+    date: str | None = None
+    provenance: DateProvenance = "unknown"
+
+
 @dataclass
 class FetchedPage:
     """Result of fetching and cleaning one URL."""
 
     text: str = ""
     published_date: str | None = None
+    date_provenance: DateProvenance = "unknown"
     content_kind: str = "html"  # html | text | pdf
 
 USER_AGENT = (
@@ -75,125 +99,354 @@ def extract_clean_text_from_html(html: str, max_chars: int = MAX_PAGE_CHARS) -> 
     return "\n\n".join(chunks)[:max_chars]
 
 
-_DATE_META_KEYS = (
+_PUBLISHED_META_KEYS = (
     ("property", "article:published_time"),
     ("name", "article:published_time"),
     ("property", "og:published_time"),
+    ("name", "og:published_time"),
     ("name", "citation_publication_date"),
     ("name", "citation_date"),
-    ("name", "dc.date"),
     ("name", "dc.date.issued"),
-    ("name", "dcterms.date"),
-    ("name", "date"),
+    ("name", "dcterms.issued"),
     ("name", "pubdate"),
     ("name", "publish-date"),
     ("name", "publication_date"),
+    ("name", "publishdate"),
     ("itemprop", "datePublished"),
+)
+_CREATED_META_KEYS = (
+    ("name", "dc.date.created"),
+    ("name", "dcterms.created"),
+    ("itemprop", "dateCreated"),
+    ("name", "creation_date"),
+)
+_MODIFIED_META_KEYS = (
     ("property", "article:modified_time"),
+    ("name", "article:modified_time"),
+    ("property", "og:updated_time"),
+    ("name", "og:updated_time"),
+    ("name", "dc.date.modified"),
+    ("name", "dcterms.modified"),
+    ("name", "last-modified"),
+    ("name", "revised"),
+    ("itemprop", "dateModified"),
+)
+_GENERIC_DATE_META_KEYS = (
+    ("name", "dc.date"),
+    ("name", "dcterms.date"),
+    ("name", "date"),
 )
 
-_ISO_DATE_RE = re.compile(r"((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})")
-_YEAR_MONTH_RE = re.compile(r"((?:19|20)\d{2})[-/.](\d{1,2})(?![-/.\d])")
+_FULL_DATE_RE = re.compile(
+    r"^([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})(?:[Zz]|(?:[Tt]|[ \t]+)(.+))?$",
+    re.ASCII,
+)
+_TIME_SUFFIX_RE = re.compile(
+    r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,9})?)?"
+    r"(?:[ \t]*(?:[Zz]|UTC|GMT|([+-])([0-9]{2})(?::?([0-9]{2}))?))?$",
+    re.ASCII | re.IGNORECASE,
+)
+_YEAR_MONTH_RE = re.compile(r"^([0-9]{4})([-/.])([0-9]{1,2})$", re.ASCII)
+_PDF_DATE_RE = re.compile(
+    r"^D:([0-9]{4})([0-9]{2})(?:([0-9]{2})(?:([0-9]{2})(?:([0-9]{2})(?:([0-9]{2}))?)?)?)?"
+    r"(?:([Zz])|([+-])([0-9]{2})(?:'?([0-9]{2})'?)?)?$",
+    re.ASCII,
+)
+_RFC2822_FOUR_DIGIT_YEAR_RE = re.compile(r"\b[0-9]{4}\b", re.ASCII)
 
 
-def normalize_date(raw: str | None) -> str | None:
-    """Normalize assorted date strings to YYYY-MM-DD (or YYYY-MM), rejecting implausible values."""
-    if not raw:
+def _is_valid_time_suffix(raw_time: str) -> bool:
+    m = _TIME_SUFFIX_RE.match(raw_time.strip())
+    if not m:
+        return False
+    hour, minute = int(m.group(1)), int(m.group(2))
+    second = int(m.group(3)) if m.group(3) is not None else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 60):
+        return False
+    if m.group(4) is not None:
+        off_h = int(m.group(5))
+        off_m = int(m.group(6)) if m.group(6) is not None else 0
+        if not (0 <= off_h <= 23 and 0 <= off_m <= 59):
+            return False
+    return True
+
+
+def _validate_calendar_ymd(year: int, month: int, day: int, max_year: int) -> str | None:
+    if not (MIN_SUPPORTED_DATE_YEAR <= year <= max_year):
         return None
-    text = str(raw).strip()
-    max_year = datetime.now(timezone.utc).year + 1
-    m = _ISO_DATE_RE.search(text)
+    try:
+        return calendar_date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def normalize_date(raw: str | None, *, now: datetime | None = None) -> str | None:
+    """Validate and normalize date metadata to YYYY-MM-DD (or YYYY-MM).
+
+    Supported historical range: Gregorian calendar dates from `MIN_SUPPORTED_DATE_YEAR` (1900)
+    through `current_utc_year + 1`. Impossible calendar dates (e.g. Feb 31, non-leap Feb 29,
+    century non-leap 1900-02-29), malformed timestamps, and out-of-range years are rejected
+    rather than falling back to partial or raw strings.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > 128:
+        return None
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    max_year = ref_now.year + 1
+
+    # 1. Full YYYY-MM-DD (also allowing consistent / or . separators) with optional valid time suffix.
+    m = _FULL_DATE_RE.match(text)
     if m:
-        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 1990 <= year <= max_year and 1 <= month <= 12 and 1 <= day <= 31:
-            return f"{year:04d}-{month:02d}-{day:02d}"
-    m = _YEAR_MONTH_RE.search(text)
+        year, month, day = int(m.group(1)), int(m.group(3)), int(m.group(4))
+        time_part = m.group(5)
+        if time_part is not None and not _is_valid_time_suffix(time_part):
+            return None
+        return _validate_calendar_ymd(year, month, day, max_year)
+
+    # 2. Explicit year-month only (YYYY-MM / YYYY/MM / YYYY.MM), never a prefix of a bad full date.
+    m = _YEAR_MONTH_RE.match(text)
     if m:
-        year, month = int(m.group(1)), int(m.group(2))
-        if 1990 <= year <= max_year and 1 <= month <= 12:
+        year, month = int(m.group(1)), int(m.group(3))
+        if MIN_SUPPORTED_DATE_YEAR <= year <= max_year and 1 <= month <= 12:
             return f"{year:04d}-{month:02d}"
-    # PDF metadata style: D:20240115...
-    m = re.search(r"D:((?:19|20)\d{2})(\d{2})(\d{2})", text)
-    if m:
-        return normalize_date(f"{m.group(1)}-{m.group(2)}-{m.group(3)}")
+        return None
+
+    # 3. PDF metadata date format: D:YYYYMM[DD[HH[mm[SS[Z|[+-]HH'mm']]]]]
+    if text.startswith("D:"):
+        m = _PDF_DATE_RE.match(text)
+        if not m:
+            return None
+        year, month = int(m.group(1)), int(m.group(2))
+        day_s, hour_s, min_s, sec_s = m.group(3), m.group(4), m.group(5), m.group(6)
+        if m.group(8) is not None:
+            off_h = int(m.group(9))
+            off_m = int(m.group(10)) if m.group(10) is not None else 0
+            if not (0 <= off_h <= 23 and 0 <= off_m <= 59):
+                return None
+        if hour_s is not None and not (0 <= int(hour_s) <= 23):
+            return None
+        if min_s is not None and not (0 <= int(min_s) <= 59):
+            return None
+        if sec_s is not None and not (0 <= int(sec_s) <= 60):
+            return None
+        if day_s is not None:
+            return _validate_calendar_ymd(year, month, int(day_s), max_year)
+        if MIN_SUPPORTED_DATE_YEAR <= year <= max_year and 1 <= month <= 12:
+            return f"{year:04d}-{month:02d}"
+        return None
+
+    # 4. RFC 2822 / HTTP-date strings with an explicit 4-digit year (e.g. "Mon, 14 Nov 2025 10:00:00 GMT").
+    if _RFC2822_FOUR_DIGIT_YEAR_RE.search(text):
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        return _validate_calendar_ymd(dt.year, dt.month, dt.day, max_year)
+
     return None
 
 
-def _json_ld_dates(node: object) -> list[str]:
+def coerce_date_provenance(raw: str | None) -> DateProvenance:
+    """Return a validated `DateProvenance` token, defaulting unrecognized values to `'unknown'`."""
+    if isinstance(raw, str) and raw in VALID_DATE_PROVENANCES:
+        return raw  # type: ignore[return-value]
+    return "unknown"
+
+
+def select_preferred_date(
+    candidates: list[tuple[str | None, DateProvenance | None]],
+    *,
+    now: datetime | None = None,
+) -> ExtractedDate:
+    """Choose the highest-provenance valid calendar date without ever keeping invalid raw strings.
+
+    Precedence: `published` > `created` > `modified` > `unknown`. Ties keep the first valid candidate.
+    """
+    best_date: str | None = None
+    best_prov: DateProvenance = "unknown"
+    best_rank = -1
+
+    for raw_date, raw_prov in candidates:
+        valid = normalize_date(raw_date, now=now)
+        if valid is None:
+            continue
+        prov = coerce_date_provenance(raw_prov)
+        rank = _DATE_PROVENANCE_RANK[prov]
+        if rank > best_rank:
+            best_date = valid
+            best_prov = prov
+            best_rank = rank
+
+    if best_date is None:
+        return ExtractedDate(date=None, provenance="unknown")
+    return ExtractedDate(date=best_date, provenance=best_prov)
+
+
+def _json_ld_dates_by_key(node: object, keys: tuple[str, ...]) -> list[str]:
     found: list[str] = []
     if isinstance(node, dict):
-        for key in ("datePublished", "dateCreated", "uploadDate"):
+        for key in keys:
             val = node.get(key)
             if isinstance(val, str):
                 found.append(val)
         for val in node.values():
             if isinstance(val, (dict, list)):
-                found.extend(_json_ld_dates(val))
+                found.extend(_json_ld_dates_by_key(val, keys))
     elif isinstance(node, list):
         for item in node:
-            found.extend(_json_ld_dates(item))
+            found.extend(_json_ld_dates_by_key(item, keys))
     return found
 
 
-def extract_published_date(html: str) -> str | None:
-    """Detect a page's publication date from meta tags, JSON-LD, or <time> elements."""
-    try:
-        soup = BeautifulSoup(html, "html.parser")
-    except Exception:
-        return None
-
-    for attr, key in _DATE_META_KEYS:
-        tag = soup.find("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.IGNORECASE)})
-        if tag and tag.get("content"):
-            date = normalize_date(tag.get("content"))
-            if date:
-                return date
-
+def _parse_json_ld_blocks(soup: BeautifulSoup) -> list[object]:
+    blocks: list[object] = []
     for script in soup.find_all("script", attrs={"type": "application/ld+json"})[:6]:
         raw = script.string or script.get_text() or ""
         if not raw.strip() or len(raw) > 200_000:
             continue
         try:
-            data = json.loads(raw)
+            blocks.append(json.loads(raw))
         except (ValueError, TypeError):
             continue
-        for candidate in _json_ld_dates(data):
-            date = normalize_date(candidate)
-            if date:
-                return date
+    return blocks
 
-    time_tag = soup.find("time", attrs={"datetime": True})
-    if time_tag:
-        return normalize_date(time_tag.get("datetime"))
+
+def _time_tag_provenance(tag: object) -> DateProvenance:
+    itemprop = str(getattr(tag, "get", lambda *_: "")("itemprop") or "").strip().lower()
+    prop = str(getattr(tag, "get", lambda *_: "")("property") or "").strip().lower()
+    if itemprop == "datepublished" or prop in {"article:published_time", "og:published_time"}:
+        return "published"
+    if itemprop == "datecreated":
+        return "created"
+    if itemprop == "datemodified" or prop in {"article:modified_time", "og:updated_time"}:
+        return "modified"
+    return "unknown"
+
+
+def _first_valid_meta_date(
+    soup: BeautifulSoup,
+    keys: tuple[tuple[str, str], ...],
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    for attr, key in keys:
+        for tag in soup.find_all("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.IGNORECASE)}):
+            content = tag.get("content")
+            if isinstance(content, str):
+                valid = normalize_date(content, now=now)
+                if valid:
+                    return valid
     return None
 
 
-def extract_text_from_pdf(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None]:
-    """Extract plain text (and creation date) from a PDF using the optional `pypdf` package."""
+def _first_valid_json_ld_date(
+    blocks: list[object],
+    keys: tuple[str, ...],
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    for block in blocks:
+        for candidate in _json_ld_dates_by_key(block, keys):
+            valid = normalize_date(candidate, now=now)
+            if valid:
+                return valid
+    return None
+
+
+def _first_valid_time_tag_date(
+    time_tags: list[object],
+    target_provenance: DateProvenance,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    for tag in time_tags:
+        if _time_tag_provenance(tag) != target_provenance:
+            continue
+        raw = getattr(tag, "get", lambda *_: None)("datetime")
+        if isinstance(raw, str):
+            valid = normalize_date(raw, now=now)
+            if valid:
+                return valid
+    return None
+
+
+def extract_date_metadata(html: str, *, now: datetime | None = None) -> ExtractedDate:
+    """Detect a page's date metadata with explicit provenance and provenance-first precedence.
+
+    Precedence across HTML `<meta>`, JSON-LD, and `<time>` elements:
+    1. `published` (`article:published_time`, `datePublished`, `citation_publication_date`, ...)
+    2. `created` (`dc.date.created`, JSON-LD `dateCreated`/`uploadDate`, ...)
+    3. `modified` (`article:modified_time`, `og:updated_time`, JSON-LD `dateModified`, ...)
+    4. `unknown` (generic `<meta name="date">`/`dc.date` or unqualified `<time datetime="...">`)
+    """
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return ExtractedDate(date=None, provenance="unknown")
+
+    json_ld_blocks = _parse_json_ld_blocks(soup)
+    time_tags = list(soup.find_all("time", attrs={"datetime": True}))
+
+    tiers: tuple[tuple[DateProvenance, tuple[tuple[str, str], ...], tuple[str, ...]], ...] = (
+        ("published", _PUBLISHED_META_KEYS, ("datePublished",)),
+        ("created", _CREATED_META_KEYS, ("dateCreated", "uploadDate")),
+        ("modified", _MODIFIED_META_KEYS, ("dateModified",)),
+        ("unknown", _GENERIC_DATE_META_KEYS, ()),
+    )
+
+    for provenance, meta_keys, json_ld_keys in tiers:
+        date = _first_valid_meta_date(soup, meta_keys, now=now)
+        if date:
+            return ExtractedDate(date=date, provenance=provenance)
+        if json_ld_keys:
+            date = _first_valid_json_ld_date(json_ld_blocks, json_ld_keys, now=now)
+            if date:
+                return ExtractedDate(date=date, provenance=provenance)
+        date = _first_valid_time_tag_date(time_tags, provenance, now=now)
+        if date:
+            return ExtractedDate(date=date, provenance=provenance)
+
+    return ExtractedDate(date=None, provenance="unknown")
+
+
+def extract_published_date(html: str) -> str | None:
+    """Detect a page's normalized date string from meta tags, JSON-LD, or <time> elements."""
+    return extract_date_metadata(html).date
+
+
+def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, ExtractedDate]:
+    """Extract plain text and date metadata (`created`/`modified`/`unknown`) from a PDF."""
     try:
         from pypdf import PdfReader  # type: ignore
     except ImportError:
-        return "", None
+        return "", ExtractedDate(date=None, provenance="unknown")
 
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            return "", None
+            return "", ExtractedDate(date=None, provenance="unknown")
         pages: list[str] = []
         for page in reader.pages[:max_pages]:
             try:
                 pages.append(page.extract_text() or "")
             except Exception:
                 continue
-        date = None
+        extracted_date = ExtractedDate(date=None, provenance="unknown")
         try:
             meta = reader.metadata
             if meta is not None:
-                date = normalize_date(str(meta.get("/CreationDate") or ""))
+                created_raw = meta.get("/CreationDate")
+                mod_raw = meta.get("/ModDate")
+                extracted_date = select_preferred_date([
+                    (str(created_raw) if created_raw is not None else None, "created"),
+                    (str(mod_raw) if mod_raw is not None else None, "modified"),
+                ])
         except Exception:
-            date = None
+            extracted_date = ExtractedDate(date=None, provenance="unknown")
     except Exception:
-        return "", None
+        return "", ExtractedDate(date=None, provenance="unknown")
 
     # Re-flow hard-wrapped PDF lines into paragraphs and repair hyphenated line breaks
     text = "\n".join(pages)
@@ -201,7 +454,13 @@ def extract_text_from_pdf(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tup
     text = re.sub(r"(?<![.!?:])\n(?=[a-z0-9(])", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip(), date
+    return text.strip(), extracted_date
+
+
+def extract_text_from_pdf(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None]:
+    """Extract plain text (and creation/modification date) from a PDF using optional `pypdf`."""
+    text, extracted_date = extract_pdf_content(data, max_pages=max_pages)
+    return text, extracted_date.date
 
 
 def _looks_like_pdf(url: str, content_type: str) -> bool:
@@ -290,12 +549,13 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                 content_type = (resp.headers.get("content-type") or "").lower()
                 if _looks_like_pdf(current_url, content_type):
                     data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
-                    text, date = await asyncio.wait_for(
-                        asyncio.to_thread(extract_text_from_pdf, data), timeout=max(10.0, timeout * 2)
+                    text, extracted_date = await asyncio.wait_for(
+                        asyncio.to_thread(extract_pdf_content, data), timeout=max(10.0, timeout * 2)
                     )
                     return FetchedPage(
                         text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
-                        published_date=date,
+                        published_date=extracted_date.date,
+                        date_provenance=extracted_date.provenance,
                         content_kind="pdf",
                     )
 
@@ -313,12 +573,14 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                         text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
                         content_kind="text",
                     )
+                extracted_date = extract_date_metadata(raw_text)
                 return FetchedPage(
                     text=sanitize_untrusted_text(
                         extract_clean_text_from_html(raw_text, max_chars=MAX_PAGE_CHARS),
                         max_chars=MAX_PAGE_CHARS,
                     ),
-                    published_date=extract_published_date(raw_text),
+                    published_date=extracted_date.date,
+                    date_provenance=extracted_date.provenance,
                     content_kind="html",
                 )
         return FetchedPage()
