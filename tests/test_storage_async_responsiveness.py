@@ -337,3 +337,186 @@ async def test_fetch_and_extract_page_offloads_html_parsing_with_bounded_concurr
     assert 1 <= max_active <= extractor.EXTRACT_MAX_CONCURRENCY
     assert ticks >= 5
     assert max_gap_ms < 80.0
+
+
+def test_server_parallel_initial_get_storage_returns_single_atomic_handle_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Database.reset_schema_cache()
+    server.clear_storage_cache()
+    db_path = tmp_path / "atomic_storage_init.db"
+    monkeypatch.setenv("EVIDENTIA_DB_PATH", str(db_path))
+
+    # Synchronize all threads at the exact start of _get_storage() and add a brief delay inside
+    # ResearchCache.__init__ so any non-atomic publication race reliably manifests.
+    workers = 8
+    start_barrier = threading.Barrier(workers)
+    orig_cache_init = server.ResearchCache.__init__
+    cache_inits = 0
+    cache_init_lock = threading.Lock()
+
+    def _slow_cache_init(self, *args, **kwargs):
+        nonlocal cache_inits
+        time.sleep(0.03)
+        with cache_init_lock:
+            cache_inits += 1
+        orig_cache_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(server.ResearchCache, "__init__", _slow_cache_init)
+
+    def _caller(_idx: int):
+        start_barrier.wait(timeout=5.0)
+        return server._get_storage()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pairs = list(pool.map(_caller, range(workers)))
+
+    caches = {id(c) for c, _ in pairs}
+    stores = {id(s) for _, s in pairs}
+    dbs = {id(c.db) for c, _ in pairs}
+    assert len(caches) == 1
+    assert len(stores) == 1
+    assert len(dbs) == 1
+    assert cache_inits == 1
+
+
+async def test_extraction_worker_cap_holds_across_cancellation_and_pdf_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling or timing out 4 extractions must NOT allow 4 new tasks to exceed max 4 workers."""
+    sample_html = b"<html><head><title>Cap Test</title></head><body><p>Valid body text here.</p></body></html>"
+    sample_pdf = b"%PDF-1.4 synthetic"
+
+    class _FakeResp:
+        status_code = 200
+        encoding = "utf-8"
+
+        def __init__(self, body: bytes, content_type: str) -> None:
+            self._body = body
+            self.headers = {"content-type": content_type, "content-encoding": "identity"}
+
+        async def aiter_bytes(self):
+            yield self._body
+
+    @asynccontextmanager
+    async def _fake_pinned_get(logical_url, *args, **kwargs):
+        if str(logical_url).endswith(".pdf"):
+            yield _FakeResp(sample_pdf, "application/pdf")
+        else:
+            yield _FakeResp(sample_html, "text/html; charset=utf-8")
+
+    async def _fake_resolve(url: str):
+        return ("example.org", ("93.184.216.34",))
+
+    monkeypatch.setattr(extractor, "_pinned_get", _fake_pinned_get)
+    monkeypatch.setattr(extractor, "resolve_public_url", _fake_resolve)
+
+    # --- Part 1: Cancel 4 in-flight HTML extractions, then immediately launch 4 more ---
+    first_wave_gate = threading.Event()
+    all_four_entered = threading.Event()
+    active_lock = threading.Lock()
+    active = 0
+    max_active = 0
+    started_count = 0
+
+    def _gated_html_bundle(raw_text: str, max_chars: int = extractor.MAX_PAGE_CHARS):
+        nonlocal active, max_active, started_count
+        with active_lock:
+            active += 1
+            started_count += 1
+            my_seq = started_count
+            max_active = max(max_active, active)
+            if started_count == extractor.EXTRACT_MAX_CONCURRENCY:
+                all_four_entered.set()
+        try:
+            if my_seq <= extractor.EXTRACT_MAX_CONCURRENCY:
+                first_wave_gate.wait(timeout=5.0)
+            return ("Extracted body text from worker.", "Cap Test", extractor.ExtractedDate("2026-01-01", "published"))
+        finally:
+            with active_lock:
+                active -= 1
+
+    monkeypatch.setattr(extractor, "_extract_html_bundle", _gated_html_bundle)
+
+    first_tasks = [
+        asyncio.create_task(extractor.fetch_and_extract_page(f"https://example.org/cancel-{i}"))
+        for i in range(extractor.EXTRACT_MAX_CONCURRENCY)
+    ]
+    assert await asyncio.to_thread(all_four_entered.wait, 5.0)
+
+    # Cancel all 4 tasks; cancellation must return promptly without waiting for first_wave_gate!
+    t_cancel = time.perf_counter()
+    for t in first_tasks:
+        t.cancel()
+    cancelled_results = await asyncio.gather(*first_tasks, return_exceptions=True)
+    cancel_ms = (time.perf_counter() - t_cancel) * 1000
+    assert all(isinstance(r, asyncio.CancelledError) for r in cancelled_results)
+    assert cancel_ms < 200.0
+
+    # Launch 4 new HTML extractions while the first 4 worker threads are STILL blocked on first_wave_gate
+    second_tasks = [
+        asyncio.create_task(extractor.fetch_and_extract_page(f"https://example.org/next-{i}"))
+        for i in range(extractor.EXTRACT_MAX_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.05)
+    with active_lock:
+        assert max_active == extractor.EXTRACT_MAX_CONCURRENCY
+        assert active == extractor.EXTRACT_MAX_CONCURRENCY
+
+    # Release first wave -> second wave runs and completes without ever exceeding EXTRACT_MAX_CONCURRENCY
+    first_wave_gate.set()
+    second_pages = await asyncio.gather(*second_tasks)
+    assert all(p.title == "Cap Test" for p in second_pages)
+    assert max_active == extractor.EXTRACT_MAX_CONCURRENCY
+
+    # --- Part 2: Time out 4 in-flight PDF extractions, then immediately launch 4 more ---
+    monkeypatch.setattr(extractor, "_PDF_EXTRACT_MIN_TIMEOUT", 0.04)
+    pdf_gate = threading.Event()
+    pdf_four_entered = threading.Event()
+    pdf_active = 0
+    pdf_max_active = 0
+    pdf_started = 0
+
+    def _gated_pdf_bundle(data: bytes, *, max_pages: int = extractor.MAX_PDF_PAGES):
+        nonlocal pdf_active, pdf_max_active, pdf_started
+        with active_lock:
+            pdf_active += 1
+            pdf_started += 1
+            my_seq = pdf_started
+            pdf_max_active = max(pdf_max_active, pdf_active)
+            if pdf_started == extractor.EXTRACT_MAX_CONCURRENCY:
+                pdf_four_entered.set()
+        try:
+            if my_seq <= extractor.EXTRACT_MAX_CONCURRENCY:
+                pdf_gate.wait(timeout=5.0)
+            return ("Extracted PDF text.", "PDF Cap", extractor.ExtractedDate("2026-01-01", "created"))
+        finally:
+            with active_lock:
+                pdf_active -= 1
+
+    monkeypatch.setattr(extractor, "_extract_pdf_bundle", _gated_pdf_bundle)
+
+    # First 4 PDF calls time out (returning empty FetchedPage) while threads remain occupied
+    timed_out_pages = await asyncio.gather(
+        *(
+            extractor.fetch_and_extract_page(f"https://example.org/slow-{i}.pdf", timeout=0.02)
+            for i in range(extractor.EXTRACT_MAX_CONCURRENCY)
+        )
+    )
+    assert await asyncio.to_thread(pdf_four_entered.wait, 5.0)
+    assert all(p.text == "" for p in timed_out_pages)
+
+    # Launch 4 new PDF extractions while the timed-out threads are STILL holding the 4 slots
+    next_pdf_tasks = [
+        asyncio.create_task(extractor.fetch_and_extract_page(f"https://example.org/ok-{i}.pdf", timeout=2.0))
+        for i in range(extractor.EXTRACT_MAX_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.05)
+    with active_lock:
+        assert pdf_max_active == extractor.EXTRACT_MAX_CONCURRENCY
+        assert pdf_active == extractor.EXTRACT_MAX_CONCURRENCY
+
+    pdf_gate.set()
+    next_pdf_pages = await asyncio.gather(*next_pdf_tasks)
+    assert all(p.title == "PDF Cap" for p in next_pdf_pages)
+    assert pdf_max_active == extractor.EXTRACT_MAX_CONCURRENCY
