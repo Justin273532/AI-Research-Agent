@@ -471,4 +471,38 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
   assert.match(snippetReaderHtml, /Search excerpt \(partial snippet\)/);
   assert.doesNotMatch(snippetReaderHtml, /Article intro extract \(partial\)/);
   assert.doesNotMatch(snippetReaderHtml, /Quote confirmed \(intro extract\)/);
+
+  // Mixed source (full_text retrieved -> content_kind="full_page", while excerpt came from
+  // a Wikipedia intro -> excerpt_kind="intro_extract"): an excerpt-only quote must still keep
+  // the intro extract label rather than degrading to generic search excerpt!
+  const mixedIntroSource = makeSource({
+    source_id: "S1",
+    title: "Solid-state battery — Wikipedia",
+    provider: "wikipedia",
+    full_text: "Full page body confirms laboratory cells achieved 400 Wh/kg in controlled tests across multiple automotive pilot lines.",
+    excerpt: "Intro summary notes pilot pack costs dropped below $75/kWh in manufacturing audits before scale-up.",
+    content_kind: "full_page",
+    excerpt_kind: "intro_extract",
+  });
+  const mixedReport = {
+    ...report,
+    sources: [mixedIntroSource],
+    evidence_graph: { ...report.evidence_graph, claims: [c1, c2] },
+  };
+  const mixedHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: mixedReport,
+      selectedSourceId: "S1",
+      selectedClaimId: "C2",
+      onSelect: () => {},
+    })
+  );
+  assert.match(mixedHtml, /Quote confirmed \(full text\)/);
+  assert.match(mixedHtml, /Quote confirmed \(intro extract\)/);
+  assert.match(mixedHtml, /Article intro extract \(partial\)/);
+  assert.match(mixedHtml, /Highlighted in intro extract below/);
+  assert.match(mixedHtml, /verified only in the article intro extract, not in the full page text/);
+  assert.match(mixedHtml, /Full page text/);
+  assert.doesNotMatch(mixedHtml, /Search excerpt \(partial snippet\)/);
+  assert.doesNotMatch(mixedHtml, /Quote confirmed \(excerpt only\)/);
 });

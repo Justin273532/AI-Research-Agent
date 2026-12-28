@@ -538,3 +538,79 @@ async def test_legacy_v2_search_and_page_caches_cannot_fabricate_wikipedia_full_
     md = render_report_markdown(report)
     assert "· intro extract" in md
     assert "· search snippet" in md
+
+
+async def test_mixed_source_preserves_intro_excerpt_kind_when_full_page_fetch_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intro_109 = (
+        "Intro summary notes pilot sulfide cells reached 400 Wh/kg in 2025 lab prototypes before scale-up challenges."
+    )
+    full_page_655 = (
+        "Full article body covers commercial manufacturing timelines, supply-chain bottlenecks, and electrolyte "
+        "interface stability across automotive pilot lines. Independent industry audits found pilot pack costs "
+        "dropped below $75/kWh in controlled trials during 2026 while cycle life exceeded 1,200 full charge cycles "
+        "under standard thermal conditions. Manufacturers reported that dry-room humidity controls and sulfide "
+        "separator yield remain key engineering constraints before mass-market deployment in high-volume vehicles, "
+        "even as automotive joint ventures expand pilot capacity across Japan, South Korea, and Europe."
+    )
+    assert len(intro_109) == 108 or 100 <= len(intro_109) <= 120
+    assert len(full_page_655) >= 600
+
+    async def _full_fetch(_url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(text=full_page_655, published_date="2026-02-01")
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _full_fetch)
+
+    cache = ResearchCache(Database(tmp_path / "mixed_intro.db"))
+    manager = RetrievalManager(cache=cache, connectors={})
+    hit = SearchResult(
+        title="Solid-state battery — Wikipedia",
+        url="https://en.wikipedia.org/wiki/Solid-state_battery",
+        snippet=intro_109,
+        raw_content=None,
+        provider="wikipedia",
+        content_kind="intro_extract",
+    )
+
+    docs, _ = await manager.hydrate_sources([hit], max_sources=2, use_cache=True)
+    assert len(docs) == 1
+    doc = docs[0]
+    assert doc.full_text == full_page_655
+    assert doc.excerpt == intro_109
+    assert doc.content_kind == "full_page"
+    assert doc.excerpt_kind == "intro_extract"
+
+    class _MixedClaimsLLM(BaseLLMProvider):
+        name = "mock-fast"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            return LLMResponse(
+                text=json.dumps({
+                    "claims": [
+                        {
+                            "statement": "Pilot pack costs dropped below $75/kWh in controlled trials.",
+                            "verbatim_quote": "pilot pack costs dropped below $75/kWh in controlled trials during 2026",
+                            "topic_cluster": "Cost",
+                            "confidence": 0.9,
+                        },
+                        {
+                            "statement": "Pilot sulfide cells reached 400 Wh/kg in 2025 lab prototypes.",
+                            "verbatim_quote": "pilot sulfide cells reached 400 Wh/kg in 2025 lab prototypes",
+                            "topic_cluster": "Performance",
+                            "confidence": 0.85,
+                        },
+                    ]
+                }),
+                provider=self.name,
+                model=self.model,
+            )
+
+    router = LLMRouter(fast_providers=[_MixedClaimsLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    claims, _ = await extract_claims_for_source(router, "solid-state battery", doc, ["Cost", "Performance"])
+    assert len(claims) == 2
+    assert claims[0].quote_verified is True and claims[0].receipt_source == "full_text"
+    assert claims[1].quote_verified is True and claims[1].receipt_source == "excerpt"
+    # Even though full_text succeeded, excerpt provenance remains explicitly intro_extract
+    assert doc.excerpt_kind == "intro_extract"
