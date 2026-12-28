@@ -158,9 +158,128 @@ export interface CitationRef {
   valid: boolean;
 }
 
-const CLAIM_REF_RE = /\s?\[\s*C\d+(?:\s*,\s*C\d+)*\s*\]/g;
-const GROUP_RE = /\[\s*(S\d+(?:\s*[,;]\s*S\d+)+)\s*\]/g;
-const SINGLE_RE = /\[(S\d+)\]/g;
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
+// Mirrors backend `_CITATION_GROUP_RE`: matches single, multi, mixed (S#/C#), and claim-only
+// citation groups using horizontal whitespace only (never crosses newlines or Markdown links).
+const CITATION_GROUP_RE = /(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()/g;
+const SOURCE_ID_TOKEN_RE = /\bS\d+\b/g;
+
+function splitInlineCodeSpans(text: string): Array<{ kind: "prose" | "code"; text: string }> {
+  const segments: Array<{ kind: "prose" | "code"; text: string }> = [];
+  const n = text.length;
+  let pos = 0;
+  let proseStart = 0;
+
+  while (pos < n) {
+    if (text[pos] !== "`") {
+      pos += 1;
+      continue;
+    }
+    let tickEnd = pos;
+    while (tickEnd < n && text[tickEnd] === "`") tickEnd += 1;
+    const tickLen = tickEnd - pos;
+    const ticks = text.slice(pos, tickEnd);
+
+    let searchFrom = tickEnd;
+    let closeIdx = -1;
+    while (searchFrom < n) {
+      const idx = text.indexOf(ticks, searchFrom);
+      if (idx === -1) break;
+      const after = idx + tickLen;
+      if ((idx === 0 || text[idx - 1] !== "`") && (after === n || text[after] !== "`")) {
+        closeIdx = idx;
+        break;
+      }
+      let runEnd = idx;
+      while (runEnd < n && text[runEnd] === "`") runEnd += 1;
+      searchFrom = runEnd;
+    }
+
+    if (closeIdx !== -1) {
+      if (pos > proseStart) segments.push({ kind: "prose", text: text.slice(proseStart, pos) });
+      const codeEnd = closeIdx + tickLen;
+      segments.push({ kind: "code", text: text.slice(pos, codeEnd) });
+      pos = codeEnd;
+      proseStart = pos;
+    } else {
+      pos = tickEnd;
+    }
+  }
+
+  if (proseStart < n) segments.push({ kind: "prose", text: text.slice(proseStart) });
+  return segments;
+}
+
+export function splitMarkdownCodeSegments(text: string): Array<{ kind: "prose" | "code"; text: string }> {
+  if (!text) return [];
+  const lines = text.match(/[^\n]*\n|[^\n]+/g) || [];
+  const rawSegments: Array<{ kind: "prose" | "code"; text: string }> = [];
+  let proseBuf: string[] = [];
+  let codeBuf: string[] = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceLen === 0) {
+      const match = line.replace(/\r?\n$/, "").match(FENCE_OPEN_RE);
+      if (match) {
+        const marker = match[1];
+        const info = match[2];
+        if (marker[0] === "`" && info.includes("`")) {
+          proseBuf.push(line);
+          continue;
+        }
+        if (proseBuf.length > 0) {
+          rawSegments.push({ kind: "prose", text: proseBuf.join("") });
+          proseBuf = [];
+        }
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        codeBuf = [line];
+        continue;
+      }
+      proseBuf.push(line);
+    } else {
+      codeBuf.push(line);
+      const stripped = line.trim();
+      if (stripped.length >= fenceLen && [...stripped].every((ch) => ch === fenceChar)) {
+        rawSegments.push({ kind: "code", text: codeBuf.join("") });
+        codeBuf = [];
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+
+  if (fenceLen > 0) {
+    rawSegments.push({ kind: "code", text: codeBuf.join("") });
+  } else if (proseBuf.length > 0) {
+    rawSegments.push({ kind: "prose", text: proseBuf.join("") });
+  }
+
+  const segments: Array<{ kind: "prose" | "code"; text: string }> = [];
+  for (const seg of rawSegments) {
+    if (seg.kind === "code") segments.push(seg);
+    else segments.push(...splitInlineCodeSpans(seg.text));
+  }
+  return segments;
+}
+
+/** Extract inline prose source IDs (`S#`) matching backend `extract_inline_citations`. */
+export function extractInlineCitations(text: string): string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  for (const seg of splitMarkdownCodeSegments(text)) {
+    if (seg.kind !== "prose") continue;
+    CITATION_GROUP_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = CITATION_GROUP_RE.exec(seg.text)) !== null) {
+      const uniqueIds = [...new Set(match[1].match(SOURCE_ID_TOKEN_RE) || [])];
+      found.push(...uniqueIds);
+    }
+  }
+  return found;
+}
 
 const MAX_SENTENCE_CONTEXT_CHARS = 500;
 
@@ -245,32 +364,91 @@ export function sentenceBefore(text: string, index: number): string {
 }
 
 /**
- * Turn `[S3]`-style citations into Markdown links (`[S3](#cite-c4)`) that the renderer
- * swaps for interactive chips, and remember the sentence each citation supports.
+ * Turn `[S3]`-style (and mixed `[S3, C5]`) citations into Markdown links (`[S3](#cite-c4)`)
+ * that the renderer swaps for interactive chips, stripping claim-only groups while leaving
+ * ordinary brackets, code spans/fences, Markdown links, and paragraph newlines intact.
  */
 export function prepareCitedMarkdown(
   text: string,
   validSourceIds: Set<string>,
   keyPrefix: string
 ): { markdown: string; refs: Map<string, CitationRef> } {
-  const normalized = (text || "")
-    .replace(CLAIM_REF_RE, "")
-    .replace(GROUP_RE, (_m, inner: string) =>
-      inner
-        .split(/[,;]/)
-        .map((s) => `[${s.trim()}]`)
-        .join("")
-    );
-
   const refs = new Map<string, CitationRef>();
+  if (!text) return { markdown: "", refs };
+
   let counter = 0;
-  const markdown = normalized.replace(SINGLE_RE, (_m, sid: string, offset: number) => {
-    const key = `${keyPrefix}-${counter++}`;
-    const valid = validSourceIds.has(sid);
-    refs.set(key, { key, sourceId: sid, sentence: sentenceBefore(normalized, offset), valid });
-    return `[${sid}](#cite-${key})`;
-  });
-  return { markdown, refs };
+  const outParts: string[] = [];
+  let plainPrefix = "";
+
+  for (const seg of splitMarkdownCodeSegments(text)) {
+    if (seg.kind === "code") {
+      outParts.push(seg.text);
+      plainPrefix += seg.text;
+      continue;
+    }
+
+    const chunk = seg.text;
+    const chunkAtLineStart = outParts.length === 0 || outParts[outParts.length - 1].endsWith("\n");
+    const pieces: string[] = [];
+    let cursor = 0;
+    let droppedAny = false;
+    let pendingSpaceEnd = -1;
+
+    CITATION_GROUP_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = CITATION_GROUP_RE.exec(chunk)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const beforeText = chunk.slice(cursor, start);
+      pieces.push(beforeText);
+      plainPrefix += beforeText;
+
+      const hasLead = match[0].startsWith(" ") || match[0].startsWith("\t");
+      const sourceIds = [...new Set(match[1].match(SOURCE_ID_TOKEN_RE) || [])];
+      if (sourceIds.length === 0) {
+        droppedAny = true;
+        pendingSpaceEnd = hasLead || start === pendingSpaceEnd ? end : -1;
+        const atLineStart = (start === 0 && chunkAtLineStart) || (start > 0 && chunk[start - 1] === "\n");
+        if (
+          !hasLead &&
+          atLineStart &&
+          end < chunk.length &&
+          (chunk[end] === " " || chunk[end] === "\t")
+        ) {
+          cursor = end + 1;
+        } else {
+          cursor = end;
+        }
+        continue;
+      }
+
+      const sentence = sentenceBefore(plainPrefix, plainPrefix.length);
+      const carrySpace = !hasLead && start === pendingSpaceEnd;
+      const lead = hasLead || carrySpace ? " " : "";
+      pendingSpaceEnd = -1;
+      const links = sourceIds
+        .map((sid) => {
+          const key = `${keyPrefix}-${counter++}`;
+          refs.set(key, { key, sourceId: sid, sentence, valid: validSourceIds.has(sid) });
+          return `[${sid}](#cite-${key})`;
+        })
+        .join("");
+      pieces.push(lead + links);
+      cursor = end;
+    }
+
+    const tail = chunk.slice(cursor);
+    pieces.push(tail);
+    plainPrefix += tail;
+
+    let renderedChunk = pieces.join("");
+    if (droppedAny) {
+      renderedChunk = renderedChunk.replace(/[ \t]+([.,;:!?])/g, "$1");
+    }
+    outParts.push(renderedChunk);
+  }
+
+  return { markdown: outParts.join(""), refs };
 }
 
 // ---------------------------------------------------------------------------
