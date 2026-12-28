@@ -477,6 +477,8 @@ async def health() -> dict[str, Any]:
         "tavily_enabled": bool(settings.tavily_api_key.strip()),
         "keyless_connectors": ["duckduckgo", "wikipedia", "arxiv", "hackernews"],
         "pdf_support": _pdf_support_available(),
+        "max_sources_cap": settings.evidentia_max_sources,
+        "depth_budgets": settings.effective_depth_budgets(),
         "cache_stats": cache_stats,
         "saved_runs_count": saved_runs_count,
         "running_research": running_research,

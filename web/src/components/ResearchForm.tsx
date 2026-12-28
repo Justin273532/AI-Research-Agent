@@ -1,7 +1,7 @@
 import { forwardRef, useId, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import type { Depth } from "../lib/api";
-import { DEPTH_OPTIONS } from "../lib/labels";
+import { getDepthOptions, type DepthBudgetStatus } from "../lib/labels";
 import { Button, Kbd, Segmented } from "./ui";
 
 export interface ResearchOptions {
@@ -17,6 +17,10 @@ interface ResearchFormProps {
   onOptionsChange: (options: ResearchOptions) => void;
   onSubmit: () => void;
   busy?: boolean;
+  /** Effective per-depth source budgets reported by `/api/health`. */
+  depthBudgets?: Partial<Record<Depth, number>> | null;
+  /** Whether `/api/health` depth budgets are still loading, ready, or unavailable. */
+  depthBudgetStatus?: DepthBudgetStatus;
   /** When set, the form is disabled and this explains why. */
   disabledReason?: string | null;
   variant: "hero" | "compact";
@@ -25,10 +29,22 @@ interface ResearchFormProps {
 export const MAX_TOPIC_LENGTH = 500;
 
 export const ResearchForm = forwardRef<HTMLInputElement, ResearchFormProps>(function ResearchForm(
-  { topic, onTopicChange, options, onOptionsChange, onSubmit, busy, disabledReason, variant },
+  {
+    topic,
+    onTopicChange,
+    options,
+    onOptionsChange,
+    onSubmit,
+    busy,
+    depthBudgets,
+    depthBudgetStatus,
+    disabledReason,
+    variant,
+  },
   inputRef
 ) {
   const id = useId();
+  const depthOptions = getDepthOptions(depthBudgets, depthBudgetStatus);
   const tooShort = topic.trim().length > 0 && topic.trim().length < 3;
   const disabled = Boolean(disabledReason) || busy;
 
@@ -75,9 +91,9 @@ export const ResearchForm = forwardRef<HTMLInputElement, ResearchFormProps>(func
           className="min-h-[44px] px-3 rounded-lg border text-sm"
           style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
         >
-          {DEPTH_OPTIONS.map((d) => (
+          {depthOptions.map((d) => (
             <option key={d.id} value={d.id}>
-              {d.label} ({d.hint.split(" · ")[1]})
+              {d.label} ({d.hint})
             </option>
           ))}
         </select>
@@ -145,7 +161,7 @@ export const ResearchForm = forwardRef<HTMLInputElement, ResearchFormProps>(func
           label="How thorough should the research be?"
           value={options.depth}
           onChange={(depth) => onOptionsChange({ ...options, depth })}
-          options={DEPTH_OPTIONS.map((d) => ({ id: d.id, label: d.label, hint: d.hint }))}
+          options={depthOptions.map((d) => ({ id: d.id, label: d.label, hint: d.hint }))}
         />
         <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm px-1" style={{ color: "var(--text-muted)" }}>
           <label className="min-h-[36px] inline-flex items-start gap-2">

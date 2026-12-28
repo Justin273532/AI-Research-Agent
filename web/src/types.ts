@@ -201,6 +201,12 @@ export interface HealthStatus {
   status: string;
   today?: string;
   pdf_support?: boolean;
+  max_sources_cap?: number;
+  depth_budgets?: {
+    quick: number;
+    standard: number;
+    deep: number;
+  };
   running_research?: RunStatusInfo[];
   configured_llm_providers: string[];
   tavily_enabled: boolean;

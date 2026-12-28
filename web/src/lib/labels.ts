@@ -54,11 +54,66 @@ export const STAGE_LABELS: Record<string, string> = {
 /** Pipeline stages in execution order (used for the live progress stepper). */
 export const STAGE_ORDER = ["planner", "search", "extract", "claims", "skeptic", "graph", "synthesize"] as const;
 
-export const DEPTH_OPTIONS: Array<{ id: "quick" | "standard" | "deep"; label: string; hint: string }> = [
-  { id: "quick", label: "Brief", hint: "~5 sources · about 1 min" },
-  { id: "standard", label: "Balanced", hint: "~10 sources · 2–3 min" },
-  { id: "deep", label: "Thorough", hint: "~14 sources · 3–5 min" },
+export type DepthId = "quick" | "standard" | "deep";
+export type DepthBudgetStatus = "loading" | "ready" | "unavailable";
+
+export const DEFAULT_DEPTH_BUDGETS: Record<DepthId, number> = {
+  quick: 5,
+  standard: 10,
+  deep: 14,
+};
+
+export interface DepthOption {
+  id: DepthId;
+  label: string;
+  maxSources: number | null;
+  defaultSources: number;
+  duration: string;
+  hint: string;
+}
+
+const DEPTH_META: Array<{ id: DepthId; label: string; duration: string }> = [
+  { id: "quick", label: "Brief", duration: "about 1 min" },
+  { id: "standard", label: "Balanced", duration: "2–3 min" },
+  { id: "deep", label: "Thorough", duration: "3–5 min" },
 ];
+
+export function resolveDepthBudgetStatus(
+  health: { depth_budgets?: Partial<Record<DepthId, number>> | null } | null | undefined,
+  healthError: boolean
+): DepthBudgetStatus {
+  if (health?.depth_budgets) return "ready";
+  if (healthError || health) return "unavailable";
+  return "loading";
+}
+
+export function getDepthOptions(
+  depthBudgets?: Partial<Record<DepthId, number>> | null,
+  status: DepthBudgetStatus = depthBudgets ? "ready" : "unavailable"
+): DepthOption[] {
+  return DEPTH_META.map((meta) => {
+    const raw = depthBudgets?.[meta.id];
+    const hasEffective = typeof raw === "number" && Number.isFinite(raw) && raw >= 1;
+    const maxSources = hasEffective ? Math.floor(raw) : null;
+    const defaultSources = DEFAULT_DEPTH_BUDGETS[meta.id];
+    const limitLabel =
+      maxSources !== null
+        ? `up to ${pluralize(maxSources, "source")}`
+        : status === "loading"
+        ? "loading source limit"
+        : "source limit unavailable";
+    return {
+      id: meta.id,
+      label: meta.label,
+      maxSources,
+      defaultSources,
+      duration: meta.duration,
+      hint: `${limitLabel} · ${meta.duration}`,
+    };
+  });
+}
+
+export const DEPTH_OPTIONS: DepthOption[] = getDepthOptions(DEFAULT_DEPTH_BUDGETS, "ready");
 
 export function depthLabel(depth: string): string {
   return DEPTH_OPTIONS.find((d) => d.id === depth)?.label || depth;

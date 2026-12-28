@@ -12,7 +12,7 @@ import { SourceDrawer } from "./components/SourceDrawer";
 import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
-import { ACCENT_OPTIONS, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
+import { ACCENT_OPTIONS, resolveDepthBudgetStatus, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
 import { linkProps, parseRoute, runPath, useRoute } from "./lib/router";
 import { loadCurrentReport, StreamGeneration } from "./lib/run-state";
 import type {
@@ -671,6 +671,8 @@ export default function App() {
                 onOptionsChange={setOptions}
                 onSubmit={() => startResearch()}
                 busy={starting}
+                depthBudgets={health?.depth_budgets}
+                depthBudgetStatus={resolveDepthBudgetStatus(health, healthError)}
                 disabledReason={canResearch ? null : "Add an API key to research"}
               />
             </div>

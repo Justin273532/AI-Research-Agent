@@ -437,3 +437,185 @@ async def test_pipeline_does_not_synthesize_without_claims(tmp_path: Path) -> No
     with pytest.raises(RuntimeError, match="Insufficient evidence"):
         await pipeline.run("No sources", depth="quick", enable_skeptic=False)
     assert router.call_count == 1  # planner only, not writer
+
+
+@pytest.mark.parametrize(
+    ("cap", "depth", "enable_skeptic", "expected_total"),
+    [
+        # Default cap (14): quick=5, standard=10, deep=14 (with and without skeptic)
+        (14, "quick", False, 5),
+        (14, "quick", True, 5),
+        (14, "standard", False, 10),
+        (14, "standard", True, 10),
+        (14, "deep", False, 14),
+        (14, "deep", True, 14),
+        # Lower caps (10 and 2): never exceed configured cap even with skeptic + tie-breaker
+        (10, "quick", False, 5),
+        (10, "standard", False, 10),
+        (10, "deep", False, 10),
+        (10, "deep", True, 10),
+        (2, "quick", True, 2),
+        (2, "standard", True, 2),
+        (2, "deep", True, 2),
+        # Higher cap (18): quick/standard stay consistent while deep respects explicit higher cap
+        (18, "quick", False, 5),
+        (18, "standard", False, 10),
+        (18, "deep", False, 18),
+    ],
+)
+async def test_depth_effective_source_budgets_and_cap_enforcement(
+    tmp_path: Path,
+    cap: int,
+    depth: str,
+    enable_skeptic: bool,
+    expected_total: int,
+) -> None:
+    db_path = tmp_path / f"budget_{cap}_{depth}_{int(enable_skeptic)}.db"
+    db = Database(db_path)
+    settings = Settings(evidentia_db_path=str(db_path), evidentia_max_sources=cap)
+    assert settings.effective_max_sources(depth) == expected_total
+
+    class _BudgetLLM(BaseLLMProvider):
+        name = "mock-budget"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            sp = system_prompt.lower()
+            if "investigative research planner" in sp:
+                payload = {
+                    "topic_summary": "Depth budget verification",
+                    "queries": [
+                        {"query": f"budget query {i}", "angle": f"Angle {i}", "connectors": ["web", "wikipedia"]}
+                        for i in range(1, 6)
+                    ],
+                    "target_clusters": ["Core"],
+                }
+            elif "atomic fact-extraction engine" in sp:
+                import re as _re
+
+                m = _re.search(r"Source ID:\s*(S\d+)", user_prompt)
+                sid = m.group(1) if m else "S1"
+                # Quote matches the unique body generated for each source below
+                q_m = _re.search(r"Verified finding from source [^\n.]+", user_prompt)
+                quote = q_m.group(0) if q_m else "Verified finding from source"
+                payload = {
+                    "claims": [{
+                        "statement": f"Claim derived from {sid}.",
+                        "verbatim_quote": quote,
+                        "topic_cluster": "Core",
+                        "confidence": 0.9,
+                    }]
+                }
+            elif "red-team skeptic" in sp:
+                payload = {
+                    "vulnerabilities_noticed": "Test counter-evidence slots",
+                    "counter_queries": [
+                        {
+                            "query": "skeptic counter 1",
+                            "hypothesis": "Challenge initial claim 1",
+                            "target_claim_ids": ["C1"],
+                            "connectors": ["web"],
+                        },
+                        {
+                            "query": "skeptic counter 2",
+                            "hypothesis": "Challenge initial claim 2",
+                            "target_claim_ids": ["C1"],
+                            "connectors": ["wikipedia"],
+                        },
+                    ],
+                }
+            elif "evidence graph & contradiction arbiter" in sp:
+                if "PREVIOUSLY DETECTED CONFLICTS" not in user_prompt:
+                    payload = {
+                        "edges": [{"source_claim_id": "C1", "target_claim_id": "C2", "relation": "contradicts", "rationale": "Diff"}],
+                        "conflicts": [{
+                            "topic": "Budget test conflict",
+                            "claim_a_ids": ["C1"],
+                            "claim_b_ids": ["C2"],
+                            "side_a_summary": "View A",
+                            "side_b_summary": "View B",
+                            "conflict_type": "unresolved_debate",
+                            "explanation": "Synthetic conflict to test tie-breaker cap",
+                            "tie_breaker_query": "tiebreaker primary study",
+                            "resolved": False,
+                        }],
+                    }
+                else:
+                    payload = {"edges": [], "conflicts": []}
+            else:
+                payload = {
+                    "executive_summary": "Budget run summary [S1].",
+                    "sections": [{
+                        "heading": "Findings",
+                        "content_markdown": "Supported finding [S1].",
+                        "source_ids": ["S1"],
+                        "claim_ids": ["C1"],
+                    }],
+                }
+            return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
+
+    class _AbundantSearch(BaseSearchConnector):
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self._counter = 0
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            hits: list[SearchResult] = []
+            for _ in range(max_results):
+                self._counter += 1
+                slug = f"{self.name}-{self._counter}"
+                hits.append(
+                    SearchResult(
+                        title=f"Source {slug}",
+                        url=f"https://domain-{self._counter}.example.org/{self.name}/{self._counter}",
+                        snippet=f"Verified finding from source {slug}.",
+                        provider=self.name,
+                        raw_content=f"Verified finding from source {slug}. " + ("Supporting technical context. " * 10),
+                    )
+                )
+            return hits
+
+    router = LLMRouter(fast_providers=[_BudgetLLM()], deep_providers=[_BudgetLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    retrieval = RetrievalManager(
+        cache=ResearchCache(db),
+        connectors={"duckduckgo": _AbundantSearch("duckduckgo"), "wikipedia": _AbundantSearch("wikipedia")},
+    )
+    pipeline = ResearchPipeline(settings=settings, router=router, retrieval=retrieval, trace_store=TraceStore(db))
+    report = await pipeline.run("Depth budget test topic", depth=depth, use_cache=False, enable_skeptic=enable_skeptic)
+    assert len(report.sources) == expected_total
+    assert report.metrics.sources_collected == expected_total
+
+
+async def test_deep_mode_with_fewer_available_sources_succeeds_without_fabricating(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sparse_deep.db")
+    settings = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "sparse_deep.db"))
+    assert settings.evidentia_max_sources == 14
+    assert settings.effective_max_sources("deep") == 14
+
+    class _SparseSearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return [
+                SearchResult(
+                    title="Only Source 1",
+                    url="https://arxiv.org/abs/2501.00001",
+                    snippet="Solid-state cells reached 400 Wh/kg in laboratory prototypes.",
+                    provider=self.name,
+                    raw_content="Solid-state cells reached 400 Wh/kg in laboratory prototypes. " * 6,
+                ),
+                SearchResult(
+                    title="Only Source 2",
+                    url="https://reuters.com/tech/battery-costs-2026",
+                    snippet="Manufacturing costs remain 3x higher than lithium-ion cells in 2026.",
+                    provider=self.name,
+                    raw_content="Manufacturing costs remain 3x higher than lithium-ion cells in 2026. " * 6,
+                ),
+            ]
+
+    router = LLMRouter(fast_providers=[MockLLMProvider()], deep_providers=[MockLLMProvider()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    retrieval = RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _SparseSearch()})
+    pipeline = ResearchPipeline(settings=settings, router=router, retrieval=retrieval, trace_store=TraceStore(db))
+    report = await pipeline.run("Sparse deep test", depth="deep", use_cache=False, enable_skeptic=False)
+    assert len(report.sources) == 2
+    assert len(report.sources) <= settings.effective_max_sources("deep")

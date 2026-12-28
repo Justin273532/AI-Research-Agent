@@ -17,7 +17,7 @@ import inspect
 import time
 import uuid
 
-from evidentia.config import Settings
+from evidentia.config import DEPTH_MAX_SOURCES, Settings
 from evidentia.engine.claim_extractor import extract_claims_batch
 from evidentia.engine.evidence_graph import build_evidence_graph
 from evidentia.engine.planner import create_research_plan
@@ -38,12 +38,6 @@ from evidentia.retrieval.manager import RetrievalManager, SearchExecutionResult,
 from evidentia.storage.cache import ResearchCache, canonicalize_url
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
-
-DEPTH_MAX_SOURCES = {
-    "quick": 5,
-    "standard": 10,
-    "deep": 14,
-}
 
 
 class ResearchPipeline:
@@ -102,7 +96,7 @@ class ResearchPipeline:
         skeptic_enabled = (
             self.settings.evidentia_enable_skeptic if enable_skeptic is None else enable_skeptic
         )
-        max_sources = min(self.settings.evidentia_max_sources, DEPTH_MAX_SOURCES.get(depth, 10))
+        max_sources = self.settings.effective_max_sources(depth)
         search_queries_total = 0
         search_cache_hits = 0
         page_cache_hits = 0
