@@ -175,7 +175,7 @@ const CONTINUATION_ABBREVIATIONS = new Set(["etc", "jr", "sr", "inc", "ltd", "co
 const DOTTED_INITIALISM_RE = /(?:^|[\s([{"'“‘])(?:[a-z]{1,2}\.){2,}$/i;
 const ALWAYS_MID_DOTTED_RE = /(?:^|[\s([{"'“‘])(?:e\.g|i\.e)\.$/i;
 const ET_AL_RE = /(?:^|[\s([{"'“‘])et\s+al\.$/i;
-const TITLE_INITIAL_RE = /(?:^|[\s([{"'“‘])(?:dr|mr|mrs|ms|prof)\.\s+[A-Z]\.$/;
+const TITLE_INITIAL_RE = /(?:^|[\s([{"'“‘])(?:[Dd]r|[Mm]rs?|[Mm]s|[Pp]rof)\.\s+[A-Z]\.$/;
 
 function isAbbreviationPeriod(prefixWithDot: string, afterDot: string): boolean {
   const nextNonSpace = afterDot[0] || "";
