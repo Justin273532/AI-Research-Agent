@@ -186,3 +186,12 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   lightweight quote verification (~7 ms/claim on 20 KB pages) remains inline. Note that
   pure-Python HTML parsing in threads remains bounded by the CPython GIL under concurrent
   CPU load.
+- LLM rate-limit pacing and retry cooldown boundaries are coordinated process-locally per
+  provider quota identity (hashed API key fingerprint + normalized endpoint + model via
+  `ProviderQuotaThrottle`) so concurrent research and evaluation jobs share pacing and
+  `429` cooldown windows without exposing raw API keys or stalling unrelated providers/accounts.
+  Usage accounting (`call_count`, token totals, `providers_used`) is isolated per run via
+  `LLMRouter.scoped()` so concurrent runs never reset or mix metrics. Direct `run_eval_suite()`
+  calls validate `limit` (`>= 1` or `None`) and `depth` before scheduling any provider work.
+  Pacing is process-local (not a cross-process quota service) and reduces burst rate-limit
+  errors rather than guaranteeing zero upstream `429` responses.
