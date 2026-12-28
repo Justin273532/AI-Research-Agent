@@ -19,6 +19,50 @@ from evidentia.retrieval.web_search import DuckDuckGoConnector, TavilyConnector
 from evidentia.security import redact_secrets, sanitize_untrusted_text
 from evidentia.storage.cache import ResearchCache, canonicalize_url
 
+# Minimum character length required for claim extraction (`claim_extractor.py` drops < 40 chars).
+MIN_USABLE_TEXT_CHARS = 40
+# Hard bounds for hydration concurrency and candidate backfill attempts per call.
+HYDRATION_MAX_CONCURRENCY = 4
+HYDRATION_MAX_ATTEMPTS_MULTIPLIER = 2
+HYDRATION_MIN_EXTRA_ATTEMPTS = 4
+HYDRATION_MAX_ATTEMPTS_CEILING = 30
+
+
+def _resolve_max_attempts(max_sources: int, candidate_count: int, max_attempts: int | None) -> int:
+    """Compute a bounded candidate attempt cap without allowing uncontrolled crawling."""
+    if max_sources <= 0 or candidate_count <= 0:
+        return 0
+    if max_attempts is not None:
+        if int(max_attempts) <= 0:
+            return 0
+        bounded = min(int(max_attempts), HYDRATION_MAX_ATTEMPTS_CEILING)
+        return min(candidate_count, bounded)
+    default_budget = min(
+        HYDRATION_MAX_ATTEMPTS_CEILING,
+        max(
+            max_sources * HYDRATION_MAX_ATTEMPTS_MULTIPLIER,
+            max_sources + HYDRATION_MIN_EXTRA_ATTEMPTS,
+        ),
+    )
+    return min(candidate_count, default_budget)
+
+
+def _evidence_tier(doc: SourceDocument) -> int | None:
+    """Classify a hydrated candidate's usability tier (lower is stronger; None = unusable).
+
+    - `0`: Full page text retrieved (`>= MIN_USABLE_TEXT_CHARS`)
+    - `1`: Article intro extract fallback (`>= MIN_USABLE_TEXT_CHARS`)
+    - `2`: Search snippet fallback (`>= MIN_USABLE_TEXT_CHARS`)
+    - `None`: Empty or too thin to support claim extraction
+    """
+    if len((doc.full_text or "").strip()) >= MIN_USABLE_TEXT_CHARS:
+        return 0
+    if len((doc.excerpt or "").strip()) >= MIN_USABLE_TEXT_CHARS:
+        if doc.excerpt_kind == "intro_extract" or doc.content_kind == "intro_extract":
+            return 1
+        return 2
+    return None
+
 
 def rank_search_hits(
     groups: list[list[SearchResult]],
@@ -154,10 +198,21 @@ class RetrievalManager:
         use_cache: bool = True,
         existing_urls: set[str] | None = None,
         start_index: int = 1,
+        max_attempts: int | None = None,
+        concurrency: int = HYDRATION_MAX_CONCURRENCY,
     ) -> tuple[list[SourceDocument], int]:
-        """Deduplicate URLs, fetch/clean full article text in parallel, and cache pages."""
+        """Deduplicate URLs, hydrate with bounded concurrency/backfill, and assign deterministic IDs.
+
+        Failed, empty, or too-thin candidates (`< MIN_USABLE_TEXT_CHARS`) are replaced by later
+        ranked candidates within a bounded attempt budget. Full-text sources take priority over
+        failed-fetch excerpt fallbacks, while final selected sources always preserve original
+        ranked order with contiguous `S#` identifiers.
+        """
+        if max_sources <= 0:
+            return [], 0
+
         seen = set(existing_urls or set())
-        unique_hits: list[SearchResult] = []
+        ranked_candidates: list[SearchResult] = []
         for hit in search_results:
             if not is_safe_http_url(hit.url):
                 continue
@@ -165,95 +220,151 @@ class RetrievalManager:
             if canon in seen:
                 continue
             seen.add(canon)
-            unique_hits.append(hit)
-            if len(unique_hits) >= max_sources:
-                break
+            ranked_candidates.append(hit)
 
-        page_cache_hits = 0
+        attempt_limit = _resolve_max_attempts(max_sources, len(ranked_candidates), max_attempts)
+        if attempt_limit <= 0:
+            return [], 0
 
-        async def _hydrate_one(idx: int, hit: SearchResult) -> SourceDocument:
-            nonlocal page_cache_hits
-            domain = extract_domain(hit.url)
-            tier = classify_authority_tier(hit.url, hit.provider)
-            from_cache = False
-            full_text = ""
-            published_date = normalize_date(hit.published_date) or hit.published_date
+        effective_concurrency = max(1, min(int(concurrency), HYDRATION_MAX_CONCURRENCY))
+        sem = asyncio.Semaphore(effective_concurrency)
 
-            if use_cache:
-                cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
-                if cached_page is not None:
-                    full_text = cached_page["cleaned_text"]
-                    published_date = published_date or cached_page.get("published_date")
-                    from_cache = True
-                    page_cache_hits += 1
+        async def _hydrate_candidate(rank_idx: int, hit: SearchResult) -> tuple[int, SourceDocument]:
+            async with sem:
+                domain = extract_domain(hit.url)
+                tier = classify_authority_tier(hit.url, hit.provider)
+                from_cache = False
+                full_text = ""
+                published_date = normalize_date(hit.published_date) or hit.published_date
 
-            snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
-            raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
+                if use_cache:
+                    try:
+                        cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
+                    except Exception:
+                        cached_page = None
+                    if cached_page is not None:
+                        cached_text = (cached_page.get("cleaned_text") or "").strip()
+                        if len(cached_text) >= MIN_USABLE_TEXT_CHARS:
+                            full_text = cached_text
+                            published_date = published_date or cached_page.get("published_date")
+                            from_cache = True
 
-            if not full_text:
-                # Only cache genuinely retrieved full content. Intro extracts, search snippets,
-                # and failed fetches stay in `excerpt` only so `full_text` provenance remains honest.
-                cacheable = False
-                raw_is_full_page = (
-                    len(raw_content) > 150
-                    and hit.content_kind not in {"intro_extract", "search_snippet"}
-                )
-                if raw_is_full_page:
-                    full_text = raw_content
-                    cacheable = True
-                else:
-                    page = await fetch_and_extract_page(hit.url, timeout=self.http_timeout)
-                    published_date = published_date or page.published_date
-                    page_text = (page.text or "").strip()
-                    if page_text and len(page_text) > len(snippet_text):
-                        full_text = page_text
+                snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
+                raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
+
+                if not full_text:
+                    # Only cache genuinely retrieved full content. Intro extracts, search snippets,
+                    # and failed fetches stay in `excerpt` only so `full_text` provenance remains honest.
+                    cacheable = False
+                    raw_is_full_page = (
+                        len(raw_content) > 150
+                        and hit.content_kind not in {"intro_extract", "search_snippet"}
+                    )
+                    if raw_is_full_page:
+                        full_text = raw_content
                         cacheable = True
+                    else:
+                        try:
+                            page = await fetch_and_extract_page(hit.url, timeout=self.http_timeout)
+                        except Exception:
+                            page = None
+                        if page is not None:
+                            published_date = published_date or page.published_date
+                            page_text = (page.text or "").strip()
+                            if len(page_text) >= MIN_USABLE_TEXT_CHARS and len(page_text) > len(snippet_text):
+                                full_text = page_text
+                                cacheable = True
 
-                if use_cache and cacheable and full_text:
-                    await asyncio.to_thread(
-                        self.cache.set_page,
-                        url=hit.url,
-                        title=hit.title,
-                        domain=domain,
-                        authority_tier=tier,
-                        cleaned_text=full_text,
-                        published_date=published_date,
-                    )
+                    if use_cache and cacheable and full_text:
+                        try:
+                            await asyncio.to_thread(
+                                self.cache.set_page,
+                                url=hit.url,
+                                title=hit.title,
+                                domain=domain,
+                                authority_tier=tier,
+                                cleaned_text=full_text,
+                                published_date=published_date,
+                            )
+                        except Exception:
+                            # Keep the fetched evidence even if a transient cache write fails.
+                            pass
 
-            if full_text:
-                if snippet_text:
-                    excerpt = snippet_text[:450]
-                    excerpt_kind = (
-                        "intro_extract" if hit.content_kind == "intro_extract" else "search_snippet"
-                    )
+                if full_text:
+                    if snippet_text:
+                        excerpt = snippet_text[:450]
+                        excerpt_kind = (
+                            "intro_extract" if hit.content_kind == "intro_extract" else "search_snippet"
+                        )
+                    else:
+                        excerpt = full_text[:350].strip()[:450]
+                        excerpt_kind = None
+                    doc_content_kind = "full_page"
                 else:
-                    excerpt = full_text[:350].strip()[:450]
-                    excerpt_kind = None
-                doc_content_kind = "full_page"
-            else:
-                excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
-                if hit.content_kind in {"intro_extract", "search_snippet"}:
-                    excerpt_kind = hit.content_kind
-                else:
-                    excerpt_kind = "search_snippet" if excerpt else None
-                doc_content_kind = excerpt_kind
-            return SourceDocument(
-                source_id=f"S{idx}",
-                url=hit.url,
-                title=hit.title,
-                domain=domain,
-                provider=hit.provider,
-                authority_tier=tier,
-                published_date=published_date,
-                excerpt=excerpt,
-                full_text=full_text[:MAX_PAGE_CHARS],
-                from_cache=from_cache,
-                word_count=len((full_text or excerpt).split()),
-                content_kind=doc_content_kind,
-                excerpt_kind=excerpt_kind,
+                    excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
+                    if hit.content_kind in {"intro_extract", "search_snippet"}:
+                        excerpt_kind = hit.content_kind
+                    else:
+                        excerpt_kind = "search_snippet" if excerpt else None
+                    doc_content_kind = excerpt_kind
+
+                doc = SourceDocument(
+                    source_id=f"S{start_index + rank_idx}",
+                    url=hit.url,
+                    title=hit.title,
+                    domain=domain,
+                    provider=hit.provider,
+                    authority_tier=tier,
+                    published_date=published_date,
+                    excerpt=excerpt,
+                    full_text=full_text[:MAX_PAGE_CHARS],
+                    from_cache=from_cache,
+                    word_count=len((full_text or excerpt).split()),
+                    content_kind=doc_content_kind,
+                    excerpt_kind=excerpt_kind,
+                )
+                return rank_idx, doc
+
+        # Hydrate in bounded waves until `max_sources` primary full-text sources are collected
+        # or `attempt_limit` ranked candidates have been tried.
+        primary_docs: list[tuple[int, SourceDocument]] = []
+        intro_fallbacks: list[tuple[int, SourceDocument]] = []
+        snippet_fallbacks: list[tuple[int, SourceDocument]] = []
+        cursor = 0
+
+        while cursor < attempt_limit and len(primary_docs) < max_sources:
+            open_primary_slots = max_sources - len(primary_docs)
+            remaining_attempts = attempt_limit - cursor
+            wave_size = min(open_primary_slots, remaining_attempts)
+            wave = ranked_candidates[cursor : cursor + wave_size]
+            wave_results = await asyncio.gather(
+                *[_hydrate_candidate(cursor + offset, hit) for offset, hit in enumerate(wave)]
             )
+            cursor += wave_size
 
-        docs = await asyncio.gather(
-            *[_hydrate_one(start_index + i, hit) for i, hit in enumerate(unique_hits)]
-        )
-        return list(docs), page_cache_hits
+            for rank_idx, doc in wave_results:
+                ev_tier = _evidence_tier(doc)
+                if ev_tier == 0:
+                    primary_docs.append((rank_idx, doc))
+                elif ev_tier == 1:
+                    intro_fallbacks.append((rank_idx, doc))
+                elif ev_tier == 2:
+                    snippet_fallbacks.append((rank_idx, doc))
+
+        selected: list[tuple[int, SourceDocument]] = list(primary_docs[:max_sources])
+        if len(selected) < max_sources:
+            need = max_sources - len(selected)
+            selected.extend(intro_fallbacks[:need])
+        if len(selected) < max_sources:
+            need = max_sources - len(selected)
+            selected.extend(snippet_fallbacks[:need])
+
+        # Restore deterministic candidate-rank ordering and assign contiguous `S#` IDs.
+        selected.sort(key=lambda item: item[0])
+        final_docs: list[SourceDocument] = []
+        page_cache_hits = 0
+        for offset, (_, doc) in enumerate(selected):
+            if doc.from_cache:
+                page_cache_hits += 1
+            final_docs.append(doc.model_copy(update={"source_id": f"S{start_index + offset}"}))
+        return final_docs, page_cache_hits

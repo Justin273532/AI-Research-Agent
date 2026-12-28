@@ -465,7 +465,7 @@ async def test_legacy_v2_search_and_page_caches_cannot_fabricate_wikipedia_full_
                     "query": {
                         "search": [
                             {"pageid": 1, "title": "Solid-state battery", "snippet": "Solid-state snippet."},
-                            {"pageid": 2, "title": "Lithium-ion battery", "snippet": "Lithium-ion search snippet fallback."},
+                            {"pageid": 2, "title": "Lithium-ion battery", "snippet": "Lithium-ion battery search snippet fallback describing rechargeable cell chemistry."},
                         ]
                     }
                 },

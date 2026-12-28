@@ -138,3 +138,10 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   `list=search` snippet fallback on extract failure. Intro extracts are labeled as
   `intro_extract` (never full-page text) so hydration either fetches the actual article
   or keeps honest excerpt-only provenance.
+- Source hydration (`RetrievalManager.hydrate_sources`) uses bounded concurrency
+  (default max 4 concurrent fetches) and bounded ranked candidate backfill (capped at
+  `min(30, max(2 * max_sources, max_sources + 4))` attempts by default). Failed, empty,
+  or too-thin fetches (`< 40` chars, below claim-extraction minimum) are never cached
+  and are backfilled by later ranked candidates while preserving deterministic rank
+  ordering, contiguous `S#` IDs, Stage 6 tie-breaker caps, and the fail-closed
+  no-evidence guard.
