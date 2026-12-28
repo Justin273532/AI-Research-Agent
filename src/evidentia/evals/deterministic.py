@@ -8,20 +8,20 @@ These programmatic checks verify structural trustworthiness before any LLM judge
 
 from __future__ import annotations
 
-import re
-
+from evidentia.engine.synthesizer import extract_inline_citations
 from evidentia.models.schemas import DeterministicEvalMetrics, ResearchReport
-
-CITATION_PATTERN = re.compile(r"\[(S\d+)\]")
 
 
 def evaluate_deterministic(report: ResearchReport) -> DeterministicEvalMetrics:
     """Compute objective, reproducible trust metrics with zero LLM calls."""
     valid_source_ids = {s.source_id for s in report.sources}
 
-    # 1. Check all inline [S#] citations across executive summary + sections
-    all_text = report.executive_summary + "\n" + "\n".join(s.content_markdown for s in report.sections)
-    found_citations = CITATION_PATTERN.findall(all_text)
+    # 1. Check all inline source citations across executive summary + each section independently
+    # using the shared code-aware mixed citation grammar (so [S99, C2] is caught while code
+    # literals and claim-only groups never inflate citation integrity).
+    found_citations: list[str] = list(extract_inline_citations(report.executive_summary))
+    for sec in report.sections:
+        found_citations.extend(extract_inline_citations(sec.content_markdown))
     invalid_citations = sorted({cid for cid in found_citations if cid not in valid_source_ids})
 
     if found_citations:
