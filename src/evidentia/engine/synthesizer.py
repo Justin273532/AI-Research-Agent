@@ -46,7 +46,15 @@ _INDENTED_CODE_RE = re.compile(r"^(?: {4}| {0,3}\t)")
 _HEADING_OR_HR_RE = re.compile(
     r"^(?:[ ]{0,3}#{1,6}(?:[ \t]|$)|[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)"
 )
-_LINK_REF_DEF_RE = re.compile(r"^[ ]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*(?:<[^\r\n>]+>|[^\s\r\n]+)")
+_LINK_REF_DEF_RE = re.compile(
+    r"^[ ]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*(?:<[^\r\n<>]*>|[^\s\r\n]+)"
+    r"(?:[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$"
+)
+_LINK_REF_LABEL_ONLY_RE = re.compile(r"^[ ]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*$")
+_LINK_REF_DEST_LINE_RE = re.compile(
+    r"^[ \t]*(?:<[^\r\n<>]*>|[^\s\r\n]+)"
+    r"(?:[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$"
+)
 # Matches citation bracket groups containing only S# and/or C# tokens separated by ',' or ';'.
 # Uses horizontal spaces only (never crosses newlines) and skips Markdown inline links `[S1](url)`.
 _CITATION_GROUP_RE = re.compile(
@@ -138,6 +146,7 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
     in_indented_code = False
     indented_bq_depth = 0
     prev_allows_indented_code = True
+    prev_bq_depth = 0
 
     def _flush_prose() -> None:
         if prose_buf:
@@ -177,17 +186,24 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
                         fence_len = 0
                         fence_bq_depth = 0
                         prev_allows_indented_code = True
+                prev_bq_depth = bq_depth
                 continue
 
         if in_indented_code:
             if is_blank and bq_depth >= indented_bq_depth:
                 code_buf.append(line)
+                prev_bq_depth = bq_depth
                 continue
             if not is_blank and bq_depth == indented_bq_depth and _INDENTED_CODE_RE.match(rest_no_nl):
                 code_buf.append(line)
+                prev_bq_depth = bq_depth
                 continue
             _flush_code()
             in_indented_code = False
+            prev_allows_indented_code = True
+
+        # Entering a deeper blockquote starts a new container where indented code is valid immediately.
+        if bq_depth > prev_bq_depth:
             prev_allows_indented_code = True
 
         # Check for fenced code opener (top-level or inside blockquote, 0-3 leading spaces).
@@ -201,6 +217,7 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
                 fence_len = len(marker)
                 fence_bq_depth = bq_depth
                 code_buf.append(line)
+                prev_bq_depth = bq_depth
                 continue
 
         # Check for CommonMark indented code block (4+ spaces or tab after blank/non-paragraph boundary).
@@ -209,6 +226,7 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
             in_indented_code = True
             indented_bq_depth = bq_depth
             code_buf.append(line)
+            prev_bq_depth = bq_depth
             continue
 
         prose_buf.append(line)
@@ -216,6 +234,7 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
             prev_allows_indented_code = True
         else:
             prev_allows_indented_code = False
+        prev_bq_depth = bq_depth
 
     if fence_len > 0 or in_indented_code:
         _flush_code()
@@ -231,17 +250,32 @@ def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
     return segments
 
 
+def _match_link_ref_def_label(line: str, next_line: str | None = None) -> str | None:
+    """Return normalized label if `line` (optionally with `next_line`) is a CommonMark link ref definition."""
+    bq_depth, rest = _strip_blockquote_prefix(line)
+    m = _LINK_REF_DEF_RE.match(rest)
+    if m:
+        return " ".join(m.group(1).strip().split()).lower()
+    m_label = _LINK_REF_LABEL_ONLY_RE.match(rest)
+    if m_label and next_line is not None:
+        next_depth, next_rest = _strip_blockquote_prefix(next_line)
+        if next_depth == bq_depth and _LINK_REF_DEST_LINE_RE.match(next_rest):
+            return " ".join(m_label.group(1).strip().split()).lower()
+    return None
+
+
 def _collect_defined_link_labels(segments: list[tuple[str, str]]) -> set[str]:
     """Collect normalized CommonMark link reference definition labels from prose segments."""
     labels: set[str] = set()
     for kind, chunk in segments:
         if kind != "prose":
             continue
-        for line in chunk.splitlines():
-            _, rest = _strip_blockquote_prefix(line)
-            m = _LINK_REF_DEF_RE.match(rest)
-            if m:
-                labels.add(" ".join(m.group(1).strip().split()).lower())
+        lines = chunk.splitlines()
+        for idx, line in enumerate(lines):
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else None
+            label = _match_link_ref_def_label(line, next_line)
+            if label is not None:
+                labels.add(label)
     return labels
 
 
@@ -256,10 +290,13 @@ def _is_link_ref_definition_at(chunk: str, bracket_pos: int, chunk_at_line_start
         line_start += 1
     line_end = chunk.find("\n", bracket_pos)
     line = chunk[line_start:] if line_end == -1 else chunk[line_start:line_end]
-    _, rest = _strip_blockquote_prefix(line)
-    m = _LINK_REF_DEF_RE.match(rest)
-    if not m:
+    next_line: str | None = None
+    if line_end != -1:
+        next_end = chunk.find("\n", line_end + 1)
+        next_line = chunk[line_end + 1 :] if next_end == -1 else chunk[line_end + 1 : next_end]
+    if _match_link_ref_def_label(line, next_line) is None:
         return False
+    _, rest = _strip_blockquote_prefix(line)
     prefix_len = len(line) - len(rest)
     def_bracket_pos = line_start + prefix_len + rest.find("[")
     return def_bracket_pos == bracket_pos
@@ -271,9 +308,8 @@ def _should_skip_citation_match(
     *,
     chunk_at_line_start: bool,
     defined_link_labels: set[str],
-    prev_citation_end: int,
 ) -> bool:
-    """Return True if a bracket match is escaped or part of a Markdown reference link."""
+    """Return True if a bracket match is escaped or part of a defined Markdown reference link."""
     start, end = match.span()
     has_lead = match.group(0).startswith((" ", "\t"))
     bracket_pos = start + (1 if has_lead else 0)
@@ -284,20 +320,16 @@ def _should_skip_citation_match(
         return True
 
     norm_label = " ".join(match.group(1).strip().split()).lower()
+    # Shortcut `[S1]`, collapsed `[S1][]`, or full `[guide][S1]` reference link when `[S1]: url` is defined.
     if norm_label in defined_link_labels:
         return True
-    # Collapsed reference link syntax `[S1][]` or full reference link `[S1][defined-ref]`
-    if chunk[end : end + 2] == "[]":
-        return True
+    # Full reference link `[S1][defined-ref]` where `[defined-ref]: url` is defined.
     if chunk[end : end + 1] == "[":
         close_ref = chunk.find("]", end + 1)
         if close_ref != -1 and "\n" not in chunk[end + 1 : close_ref]:
             next_label = " ".join(chunk[end + 1 : close_ref].strip().split()).lower()
             if next_label in defined_link_labels:
                 return True
-    # Full reference link `[guide][S1]` where the immediately preceding `]` was NOT a citation group
-    if not has_lead and bracket_pos > 0 and chunk[bracket_pos - 1] == "]" and bracket_pos != prev_citation_end:
-        return True
     return False
 
 
@@ -318,17 +350,14 @@ def extract_inline_citations(text: str) -> list[str]:
         if kind != "prose":
             prev_chunk_ended_nl = chunk.endswith("\n")
             continue
-        prev_citation_end = -1
         for match in _CITATION_GROUP_RE.finditer(chunk):
             if _should_skip_citation_match(
                 chunk,
                 match,
                 chunk_at_line_start=prev_chunk_ended_nl,
                 defined_link_labels=defined_link_labels,
-                prev_citation_end=prev_citation_end,
             ):
                 continue
-            prev_citation_end = match.end()
             group_ids = list(dict.fromkeys(_SOURCE_ID_TOKEN_RE.findall(match.group(1))))
             found.extend(group_ids)
         prev_chunk_ended_nl = chunk.endswith("\n")
@@ -359,7 +388,6 @@ def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[st
         cursor = 0
         dropped_any = False
         pending_space_end = -1
-        prev_citation_end = -1
         chunk_at_line_start = not out_parts or out_parts[-1].endswith("\n")
 
         for match in _CITATION_GROUP_RE.finditer(chunk):
@@ -368,12 +396,10 @@ def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[st
                 match,
                 chunk_at_line_start=chunk_at_line_start,
                 defined_link_labels=defined_link_labels,
-                prev_citation_end=prev_citation_end,
             ):
                 continue
 
             start, end = match.span()
-            prev_citation_end = end
             pieces.append(chunk[cursor:start])
             source_ids = list(dict.fromkeys(_SOURCE_ID_TOKEN_RE.findall(match.group(1))))
             kept: list[str] = []
