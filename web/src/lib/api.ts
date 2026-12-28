@@ -88,7 +88,15 @@ export interface StreamHandlers {
   onConnectionChange?: (reconnecting: boolean) => void;
 }
 
-const STREAM_EVENT_TYPES = ["stage_start", "step_logged", "conflict_found", "run_complete", "run_error", "run_cancelled"];
+const STREAM_EVENT_TYPES = [
+  "stage_start",
+  "step_logged",
+  "conflict_found",
+  "conflicts_updated",
+  "run_complete",
+  "run_error",
+  "run_cancelled",
+];
 const MAX_RECONNECT_ATTEMPTS = 8;
 
 /**
