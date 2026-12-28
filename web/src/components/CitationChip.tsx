@@ -186,7 +186,7 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
                     </Badge>
                   ) : best.quote_verified && bestReceipt?.provenance === "excerpt" ? (
                     <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
-                      {source.content_kind === "intro_extract"
+                      {source.excerpt_kind === "intro_extract" || source.content_kind === "intro_extract"
                         ? "Quote confirmed (intro extract)"
                         : "Quote confirmed (excerpt only)"}
                     </Badge>

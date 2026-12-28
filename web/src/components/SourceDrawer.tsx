@@ -162,7 +162,8 @@ function SourceReader({
   const next = idx < report.sources.length - 1 ? report.sources[idx + 1] : null;
   const fullText = source.full_text || "";
   const excerpt = source.excerpt || "";
-  const isIntroExtract = source.content_kind === "intro_extract";
+  const isIntroExtract =
+    source.excerpt_kind === "intro_extract" || source.content_kind === "intro_extract";
 
   const fullTextSpans = useMemo(() => (fullText ? tokenizeWithSpans(fullText) : []), [fullText]);
   const excerptSpans = useMemo(() => (excerpt ? tokenizeWithSpans(excerpt) : []), [excerpt]);
@@ -281,7 +282,9 @@ function SourceReader({
           <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
           {source.published_date && <Badge tone="neutral">{formatDateShort(source.published_date)}</Badge>}
           {!fullText && isIntroExtract && <Badge tone="neutral">Intro extract</Badge>}
-          {!fullText && source.content_kind === "search_snippet" && <Badge tone="neutral">Search snippet</Badge>}
+          {!fullText && !isIntroExtract && (source.excerpt_kind === "search_snippet" || source.content_kind === "search_snippet") && (
+            <Badge tone="neutral">Search snippet</Badge>
+          )}
           {source.from_cache && <Badge tone="neutral">Saved copy</Badge>}
         </div>
         <p className="text-xs" style={{ color: "var(--text-muted)" }}>
