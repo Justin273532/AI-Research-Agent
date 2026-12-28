@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from evidentia.models.schemas import DateProvenance, SearchResult
-from evidentia.retrieval.base import BaseSearchConnector, is_safe_http_url
+from evidentia.retrieval.base import BaseSearchConnector, extract_domain, is_safe_http_url
 from evidentia.retrieval.extractor import normalize_date
 from evidentia.security import is_safe_xml_payload, sanitize_untrusted_text
 
@@ -513,16 +513,18 @@ class HackerNewsConnector(BaseSearchConnector):
                     )
                 )
             elif linked_url:
-                # Linked external article discovered via HN: do NOT attach HN commentary or
-                # discussion snippets as article text/excerpt; hydration must fetch the real page.
+                # Linked external article discovered via HN: never attach HN submission titles,
+                # HN posting dates, or HN commentary as article metadata; hydration fetches the
+                # article's own title/date or falls back to neutral title + unknown date.
+                linked_domain = extract_domain(linked_url)
                 results.append(
                     SearchResult(
-                        title=title or linked_url,
+                        title=f"Linked article ({linked_domain})",
                         url=linked_url,
                         snippet="",
                         provider=self.name,
-                        published_date=created,
-                        date_provenance=date_provenance,
+                        published_date=None,
+                        date_provenance="unknown",
                         raw_content=None,
                         score=min(1.0, 0.35 + (points / 500.0)),
                     )
