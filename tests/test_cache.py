@@ -423,7 +423,7 @@ def test_deterministic_clock_boundary_and_mixed_timezone_expiry_pruning(tmp_path
         ("z_suffix_future", "2026-06-01T12:00:01Z", False),
         ("naive_exact", "2026-06-01T12:00:00", True),
         ("corrupt_alpha", "not-a-timestamp", True),
-        ("corrupt_numeric_prefix", "2026-99-99-corrupt", True),
+        ("corrupt_low", "0000-00-00-corrupt", True),
     ]
 
     with db.connect() as conn:
@@ -637,3 +637,173 @@ def test_cache_pruning_rolls_back_atomically_and_preserves_history_tables(
     assert len(store.get_report(demo.run_id).steps) == len(demo.steps)
     assert len(store.list_eval_runs()) == 1
     assert store.list_eval_runs()[0].eval_id == "eval_keep01"
+
+
+def test_pruning_never_deletes_concurrently_refreshed_cache_entry(tmp_path: Path) -> None:
+    import sqlite3
+    import pytest
+    from evidentia.storage.cache import _prune_table_in_conn
+
+    db = Database(tmp_path / "race.db")
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    expired_iso = (t0 - timedelta(hours=1)).isoformat()
+    fresh_iso = (t0 + timedelta(hours=24)).isoformat()
+    created_iso = (t0 - timedelta(hours=2)).isoformat()
+
+    key_refreshed = "v3::https://example.org/refreshed"
+    key_expired = "v3::https://example.org/still-expired"
+    with db.connect() as conn:
+        for k in (key_refreshed, key_expired):
+            conn.execute(
+                "INSERT INTO page_cache VALUES (?, 'Old', 'example.org', ?, NULL, 'Old body.', 2, ?, ?, 0)",
+                (k, AuthorityTier.GENERAL_WEB.value, created_iso, expired_iso),
+            )
+
+    # 1. Verify conditional DELETE: even if another connection refreshes `key_refreshed` after
+    #    SELECT and before DELETE, conditional DELETE on (pk, expires_at) deletes ONLY `key_expired`.
+    class _InterleavingConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            return self._inner.execute(sql, params)
+
+        def executemany(self, sql: str, seq):
+            # Simulate concurrent writer refreshing `key_refreshed` right before prune executes DELETE
+            other = sqlite3.connect(db.db_path, timeout=5.0, isolation_level=None)
+            try:
+                other.execute(
+                    "UPDATE page_cache SET title = 'Refreshed', cleaned_text = 'Fresh body.', expires_at = ? WHERE canonical_url = ?",
+                    (fresh_iso, key_refreshed),
+                )
+            finally:
+                other.close()
+            return self._inner.executemany(sql, seq)
+
+    raw_conn = sqlite3.connect(db.db_path, timeout=5.0)
+    raw_conn.row_factory = sqlite3.Row
+    try:
+        deleted, _ = _prune_table_in_conn(
+            _InterleavingConn(raw_conn),  # type: ignore[arg-type]
+            table="page_cache",
+            pk_col="canonical_url",
+            now=t0,
+            max_rows=10,
+            max_scan=10,
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    assert deleted == 1
+    cache = ResearchCache(db, ttl_hours=24, clock=lambda: t0, auto_prune=False)
+    kept = cache.get_page("https://example.org/refreshed")
+    assert kept is not None and kept["title"] == "Refreshed" and kept["cleaned_text"] == "Fresh body."
+    assert cache.get_page("https://example.org/still-expired") is None
+
+    # 2. Verify BEGIN IMMEDIATE acquires the write lock before SELECT so concurrent writers wait/serialize
+    with db.connect(immediate=True) as conn_a:
+        conn_a.execute("SELECT COUNT(*) FROM page_cache").fetchone()
+        conn_b = sqlite3.connect(db.db_path, timeout=0.05)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                conn_b.execute(
+                    "UPDATE page_cache SET expires_at = ? WHERE canonical_url = ?",
+                    (fresh_iso, key_refreshed),
+                )
+        finally:
+            conn_b.close()
+
+
+def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path) -> None:
+    import sqlite3
+    from evidentia.storage.cache import _prune_table_in_conn
+
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    created_iso = (t0 - timedelta(hours=1)).isoformat()
+    future_outside_window = (t0 + timedelta(hours=24)).isoformat()
+    future_inside_window = (t0 + timedelta(hours=1)).isoformat()
+
+    def _measure_vm_steps(row_count: int, expires_iso: str) -> tuple[int, str]:
+        db_path = tmp_path / f"scale_{row_count}_{expires_iso[11:13]}.db"
+        db = Database(db_path)
+        with db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO page_cache VALUES (?, 'T', 'example.org', ?, NULL, 'Body.', 1, ?, ?, 0)",
+                [
+                    (f"v3::https://example.org/{i:06d}", AuthorityTier.GENERAL_WEB.value, created_iso, expires_iso)
+                    for i in range(row_count)
+                ],
+            )
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT canonical_url, expires_at FROM page_cache "
+                "WHERE expires_at <= ? ORDER BY expires_at ASC, canonical_url ASC LIMIT 10",
+                ((t0 + timedelta(hours=15)).isoformat(),),
+            ).fetchone()[3]
+            steps = 0
+
+            def _count() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(_count, 1)
+            deleted, _ = _prune_table_in_conn(
+                conn,
+                table="page_cache",
+                pk_col="canonical_url",
+                now=t0,
+                max_rows=10,
+                max_scan=10,
+            )
+            assert deleted == 0
+            return steps, str(plan)
+        finally:
+            conn.close()
+
+    steps_1k_out, plan_1k = _measure_vm_steps(1000, future_outside_window)
+    steps_20k_out, plan_20k = _measure_vm_steps(20000, future_outside_window)
+    assert "COVERING INDEX" in plan_1k and "COVERING INDEX" in plan_20k
+    assert steps_20k_out <= max(steps_1k_out * 2, 500)
+
+    steps_1k_in, _ = _measure_vm_steps(1000, future_inside_window)
+    steps_20k_in, _ = _measure_vm_steps(20000, future_inside_window)
+    assert steps_20k_in <= max(steps_1k_in * 2, 500)
+
+
+def test_progressive_cursor_reaches_plus14_expired_row_behind_valid_rows(tmp_path: Path) -> None:
+    db = Database(tmp_path / "starvation.db")
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    created_iso = (t0 - timedelta(hours=2)).isoformat()
+    valid_1h_iso = (t0 + timedelta(hours=1)).isoformat()  # 2026-06-01T13:00:00+00:00 (valid)
+    # 2026-06-02T01:00:00+14:00 == 2026-06-01T11:00:00Z (EXPIRED 1h ago, but sorts AFTER 13:00+00:00!)
+    expired_plus14_iso = "2026-06-02T01:00:00+14:00"
+
+    with db.connect() as conn:
+        for i in range(25):
+            conn.execute(
+                "INSERT INTO page_cache VALUES (?, 'Valid', 'example.org', ?, NULL, 'Valid body.', 2, ?, ?, 0)",
+                (f"v3::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_1h_iso),
+            )
+        conn.execute(
+            "INSERT INTO page_cache VALUES (?, 'Expired +14', 'example.org', ?, NULL, 'Expired body.', 2, ?, ?, 0)",
+            ("v3::https://example.org/expired-plus14", AuthorityTier.GENERAL_WEB.value, created_iso, expired_plus14_iso),
+        )
+
+    cache = ResearchCache(db, ttl_hours=24, clock=lambda: t0, auto_prune=False)
+
+    # Three consecutive bounded passes with max_scan=10 must progress past the 25 valid rows
+    # and delete the +14:00 expired row (zero starvation!).
+    r1 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+    r2 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+    r3 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+
+    assert r1["deleted_page_entries"] == 0
+    assert r2["deleted_page_entries"] == 0
+    assert r3["deleted_page_entries"] == 1
+    assert cache.stats()["page_entries"] == 25
+    assert cache.get_page("https://example.org/expired-plus14") is None
+    assert cache.get_page("https://example.org/valid/000") is not None
