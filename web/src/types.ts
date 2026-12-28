@@ -25,6 +25,7 @@ export interface SourceDocument {
   full_text: string;
   from_cache: boolean;
   word_count: number;
+  content_kind?: "full_page" | "intro_extract" | "search_snippet" | null;
 }
 
 export interface AtomicClaim {
