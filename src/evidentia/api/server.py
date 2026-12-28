@@ -251,9 +251,19 @@ class LiveRun:
         return self._changed
 
     def request_cancel(self) -> bool:
+        """Non-blocking cancellation request safe for synchronous event-loop callbacks."""
         if self.is_terminal:
             return False
-        if not self.cancel_controller.request_cancel():
+        if not self.cancel_controller.try_request_cancel():
+            return False
+        self.cancel_requested = True
+        return True
+
+    async def request_cancel_async(self) -> bool:
+        """Async cancellation request that waits off-loop if SQLite COMMIT is already in flight."""
+        if self.is_terminal:
+            return False
+        if not await self.cancel_controller.request_cancel_async():
             return False
         self.cancel_requested = True
         return True
@@ -745,7 +755,7 @@ async def cancel_research(run_id: str) -> dict[str, str]:
         raise HTTPException(status_code=404, detail="No active research run with this id")
     if live.is_terminal:
         return {"run_id": run_id, "status": live.status}
-    if not live.request_cancel():
+    if not await live.request_cancel_async():
         if live.cancel_controller.is_committed and not live.is_terminal:
             if not any(ev.get("event_type") == "run_complete" for ev in live.events):
                 live.push(
