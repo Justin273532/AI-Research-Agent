@@ -59,6 +59,7 @@ class SourceDocument(BaseModel):
     from_cache: bool = False
     word_count: int = 0
     content_kind: Literal["full_page", "intro_extract", "search_snippet"] | None = None
+    excerpt_kind: Literal["intro_extract", "search_snippet"] | None = None
 
 
 class AtomicClaim(BaseModel):

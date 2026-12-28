@@ -221,14 +221,22 @@ class RetrievalManager:
                     )
 
             if full_text:
-                excerpt = (snippet_text or full_text[:350]).strip()[:450]
+                if snippet_text:
+                    excerpt = snippet_text[:450]
+                    excerpt_kind = (
+                        "intro_extract" if hit.content_kind == "intro_extract" else "search_snippet"
+                    )
+                else:
+                    excerpt = full_text[:350].strip()[:450]
+                    excerpt_kind = None
                 doc_content_kind = "full_page"
             else:
                 excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
                 if hit.content_kind in {"intro_extract", "search_snippet"}:
-                    doc_content_kind = hit.content_kind
+                    excerpt_kind = hit.content_kind
                 else:
-                    doc_content_kind = "search_snippet" if excerpt else None
+                    excerpt_kind = "search_snippet" if excerpt else None
+                doc_content_kind = excerpt_kind
             return SourceDocument(
                 source_id=f"S{idx}",
                 url=hit.url,
@@ -242,6 +250,7 @@ class RetrievalManager:
                 from_cache=from_cache,
                 word_count=len((full_text or excerpt).split()),
                 content_kind=doc_content_kind,
+                excerpt_kind=excerpt_kind,
             )
 
         docs = await asyncio.gather(
