@@ -12,6 +12,8 @@ from evidentia.evals.judge import evaluate_report_against_case
 from evidentia.models.schemas import BenchmarkCase, CaseEvalResult, EvalSuiteReport
 
 DEFAULT_BENCHMARK_PATH = Path(__file__).parent / "benchmarks.json"
+MIN_EVAL_LIMIT = 1
+MAX_EVAL_LIMIT = 10
 VALID_EVAL_DEPTHS = frozenset({"quick", "standard", "deep"})
 
 
@@ -31,9 +33,15 @@ async def run_eval_suite(
 ) -> EvalSuiteReport:
     """Run the research pipeline across benchmark questions with known answers and save scores."""
     if limit is not None:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < MIN_EVAL_LIMIT
+            or limit > MAX_EVAL_LIMIT
+        ):
             raise ValueError(
-                f"Invalid eval limit: {limit!r}. Must be a positive integer (>= 1) or None."
+                f"Invalid eval limit: {limit!r}. Must be an integer between "
+                f"{MIN_EVAL_LIMIT} and {MAX_EVAL_LIMIT}, or None for the full suite."
             )
     if depth not in VALID_EVAL_DEPTHS:
         raise ValueError(
