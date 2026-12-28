@@ -114,15 +114,15 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   calibrated probabilities or independent assessments of truth. A verified
   receipt is not by itself proof of a claim. If no usable claims are obtained,
   research fails explicitly rather than generating a purported sourced conclusion.
-- SQLite cache keys use a versioned contract (`v3::...` for search and
-  `v3::<canonical_url>` for pages) built from conservative URL normalization:
+- SQLite cache keys use a versioned contract (`v4::...` for search and
+  `v4::<canonical_url>` for pages) built from conservative URL normalization:
   scheme/host casing, empty origin paths (`/`), client-side `#fragment`s, and
   explicitly supported ad/campaign tracking parameters (`utm_source`, `utm_medium`,
   `utm_campaign`, `utm_term`, `utm_content`, `utm_id`, `fbclid`, `gclid`, `dclid`,
   `msclkid`, `mc_cid`, `mc_eid`, `igshid`) are normalized, while distinct origins
   (`http` vs `https`, `www.` vs apex, explicit ports), path slashes/casing, and
   ordered/repeated/blank or semantic query parameters (such as `ref`) remain distinct.
-  Legacy unversioned and `v2` cache rows are never read by `v3` lookups and are not
+  Legacy unversioned, `v2`, and `v3` cache rows are never read by `v4` lookups and are not
   destructively migrated or deleted on startup; they expire naturally via TTL
   (`clear(expired_only=True)`) or explicit cache clearing. Expired `search_cache` and
   `page_cache` rows are pruned transactionally using UTC datetime comparison via
@@ -160,3 +160,15 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   (`ON DELETE CASCADE`); pre-existing cached rows remain readable without migration,
   re-validate stored dates on read, and default unannotated legacy dates conservatively
   to `unknown`.
+- Source authority classification (`classify_authority_tier`) evaluates the actual linked
+  resource's normalized hostname (case-insensitive, port/userinfo/trailing-dot/`www.`
+  stripped) rather than inheriting the discovery connector's tier—so established media,
+  academic papers, and official documentation discovered via community connectors (such as
+  Hacker News) retain their true tier only when the linked article's actual content is
+  retrieved, while community discussions remain bound to `news.ycombinator.com`
+  (`community_opinion`) and never attach HN commentary to external articles, and arbitrary
+  prefixes (such as `docs.*`) are never auto-trusted. Independence and domain
+  diversity accounting (`extract_site_key` in backend ranking and frontend evidence ratings)
+  groups subdomains and port variants under one registrable site (preserving distinct
+  organizations under multi-part public suffixes such as `.co.uk`/`.ac.uk`) without altering
+  strict resource-identity cache keys.

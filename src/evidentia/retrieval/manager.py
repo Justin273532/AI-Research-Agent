@@ -11,6 +11,7 @@ from evidentia.retrieval.base import (
     BaseSearchConnector,
     classify_authority_tier,
     extract_domain,
+    extract_site_key,
     is_safe_http_url,
 )
 from evidentia.retrieval.extractor import (
@@ -94,14 +95,14 @@ def rank_search_hits(
 
     primary: list[SearchResult] = []
     deferred: list[SearchResult] = []
-    per_domain: dict[str, int] = {}
+    per_site: dict[str, int] = {}
     for hit in interleaved:
         if not is_safe_http_url(hit.url):
             continue
-        domain = extract_domain(hit.url)
-        if per_domain.get(domain, 0) < max_per_domain:
+        site_key = extract_site_key(hit.url)
+        if per_site.get(site_key, 0) < max_per_domain:
             primary.append(hit)
-            per_domain[domain] = per_domain.get(domain, 0) + 1
+            per_site[site_key] = per_site.get(site_key, 0) + 1
         else:
             deferred.append(hit)
     return primary + deferred
@@ -237,11 +238,22 @@ class RetrievalManager:
             async with sem:
                 domain = extract_domain(hit.url)
                 tier = classify_authority_tier(hit.url, hit.provider)
+                # Community discovery channels (e.g. Hacker News) linking to an external article
+                # must NEVER supply HN submission titles, posting dates, or discussion text as the
+                # linked article's metadata/evidence; article metadata comes only from the article.
+                is_community_linked_external = (
+                    (hit.provider or "").strip().lower() == "hackernews"
+                    and extract_site_key(hit.url) != "ycombinator.com"
+                )
+                neutral_title = f"Linked article ({domain})"
+                resolved_title = neutral_title if is_community_linked_external else hit.title
                 from_cache = False
                 full_text = ""
-                date_candidates: list[tuple[str | None, DateProvenance | None]] = [
-                    (hit.published_date, hit.date_provenance)
-                ]
+                date_candidates: list[tuple[str | None, DateProvenance | None]] = (
+                    []
+                    if is_community_linked_external
+                    else [(hit.published_date, hit.date_provenance)]
+                )
 
                 if use_cache:
                     try:
@@ -252,13 +264,21 @@ class RetrievalManager:
                         cached_text = (cached_page.get("cleaned_text") or "").strip()
                         if len(cached_text) >= MIN_USABLE_TEXT_CHARS:
                             full_text = cached_text
+                            if is_community_linked_external:
+                                cached_title = (cached_page.get("title") or "").strip()
+                                if cached_title and "://" not in cached_title:
+                                    resolved_title = cached_title
                             date_candidates.append(
                                 (cached_page.get("published_date"), cached_page.get("date_provenance"))
                             )
                             from_cache = True
 
-                snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
-                raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
+                if is_community_linked_external:
+                    snippet_text = ""
+                    raw_content = ""
+                else:
+                    snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
+                    raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
                 if not full_text:
                     # Only cache genuinely retrieved full content. Intro extracts, search snippets,
@@ -277,6 +297,12 @@ class RetrievalManager:
                         except Exception:
                             page = None
                         if page is not None:
+                            if page.title and (
+                                is_community_linked_external
+                                or not (resolved_title or "").strip()
+                                or (resolved_title or "").strip() == hit.url.strip()
+                            ):
+                                resolved_title = page.title
                             date_candidates.append((page.published_date, page.date_provenance))
                             page_text = (page.text or "").strip()
                             if len(page_text) >= MIN_USABLE_TEXT_CHARS and len(page_text) > len(snippet_text):
@@ -289,7 +315,7 @@ class RetrievalManager:
                             await asyncio.to_thread(
                                 self.cache.set_page,
                                 url=hit.url,
-                                title=hit.title,
+                                title=resolved_title,
                                 domain=domain,
                                 authority_tier=tier,
                                 cleaned_text=full_text,
@@ -326,7 +352,7 @@ class RetrievalManager:
                 doc = SourceDocument(
                     source_id=f"S{start_index + rank_idx}",
                     url=hit.url,
-                    title=hit.title,
+                    title=resolved_title,
                     domain=domain,
                     provider=hit.provider,
                     authority_tier=tier,

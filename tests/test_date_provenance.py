@@ -253,12 +253,22 @@ async def test_connectors_validate_dates_and_label_provenance(monkeypatch) -> No
                         "hits": [
                             {
                                 "objectID": "123",
-                                "title": "Battery Discussion",
-                                "url": "https://example.org/article",
+                                "title": "Ask HN: Battery Discussion",
+                                "url": "",
+                                "story_text": "How are solid-state electrolytes holding up in production?",
                                 "created_at": "2025-04-01T12:00:00Z",
                                 "points": 80,
                                 "num_comments": 5,
-                            }
+                            },
+                            {
+                                "objectID": "124",
+                                "title": "Editorialized HN Link Title",
+                                "url": "https://example.org/article",
+                                "story_text": "",
+                                "created_at": "2025-04-02T12:00:00Z",
+                                "points": 40,
+                                "num_comments": 0,
+                            },
                         ]
                     }
                 )
@@ -292,9 +302,13 @@ async def test_connectors_validate_dates_and_label_provenance(monkeypatch) -> No
     assert arxiv_hits[1].published_date is None
     assert arxiv_hits[1].date_provenance == "unknown"
 
-    hn_hits = await HackerNewsConnector().search("battery", max_results=1)
+    hn_hits = await HackerNewsConnector().search("battery", max_results=2)
+    assert hn_hits[0].url == "https://news.ycombinator.com/item?id=123"
     assert hn_hits[0].published_date == "2025-04-01"
     assert hn_hits[0].date_provenance == "created"
+    assert hn_hits[1].url == "https://example.org/article"
+    assert hn_hits[1].published_date is None
+    assert hn_hits[1].date_provenance == "unknown"
 
     tavily_hits = await TavilyConnector("fake-key").search("leap", max_results=2)
     assert tavily_hits[0].published_date == "2024-02-29"

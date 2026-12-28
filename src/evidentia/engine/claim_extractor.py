@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
 from evidentia.models.schemas import AtomicClaim, DateProvenance, SourceDocument
+from evidentia.retrieval.base import extract_site_key
 from evidentia.retrieval.extractor import (
     coerce_date_provenance,
     find_ungrounded_numbers,
@@ -38,6 +39,27 @@ class ExtractedClaimDraft(BaseModel):
 
 class SourceClaimsPayload(BaseModel):
     claims: list[ExtractedClaimDraft] = Field(default_factory=list)
+
+
+_URL_LIKE_TITLE_RE = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
+
+
+def _is_url_like_title(title: str, url: str) -> bool:
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return True
+    if "://" in cleaned or _URL_LIKE_TITLE_RE.match(cleaned):
+        return True
+    return bool(url and cleaned.lower() == url.strip().lower())
+
+
+def _can_ground_numbers_from_title(source: SourceDocument) -> bool:
+    """Allow title-based numeric grounding only for non-URL titles not coming from HN external links."""
+    if _is_url_like_title(source.title, source.url):
+        return False
+    if (source.provider or "").strip().lower() == "hackernews" and extract_site_key(source.url) != "ycombinator.com":
+        return False
+    return True
 
 
 async def extract_claims_for_source(
@@ -121,17 +143,18 @@ async def extract_claims_for_source(
 
         quote_found = matched_source != "none"
         # Only confirmed, calendar-valid `published` metadata may ground publication-date numbers.
-        # Modified, created, unknown/unset, or invalid dates cannot verify a publication year.
+        # Never allow URLs or HN-discovered external submission titles to ground article figures.
         date_grounding: tuple[str, ...] = ()
         if normalized_date and effective_provenance == "published":
             published_year = normalized_date[:4] if re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", normalized_date) else ""
             date_grounding = (normalized_date, published_year)
+        title_grounding: tuple[str, ...] = (source.title,) if _can_ground_numbers_from_title(source) else ()
         ungrounded = (
             find_ungrounded_numbers(
                 draft.statement,
                 draft.verbatim_quote,
                 evidence_body,
-                source.title,
+                *title_grounding,
                 *date_grounding,
             )
             if quote_found

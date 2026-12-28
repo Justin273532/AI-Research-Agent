@@ -56,6 +56,7 @@ class FetchedPage:
     """Result of fetching and cleaning one URL."""
 
     text: str = ""
+    title: str | None = None
     published_date: str | None = None
     date_provenance: DateProvenance = "unknown"
     content_kind: str = "html"  # html | text | pdf
@@ -416,17 +417,52 @@ def extract_published_date(html: str) -> str | None:
     return extract_date_metadata(html).date
 
 
-def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, ExtractedDate]:
-    """Extract plain text and date metadata (`created`/`modified`/`unknown`) from a PDF."""
+def extract_page_title(html: str) -> str | None:
+    """Extract the article's own title from HTML metadata, `<title>`, or primary `<h1>`."""
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return None
+
+    for attr, key in (
+        ("name", "citation_title"),
+        ("property", "og:title"),
+        ("name", "og:title"),
+        ("name", "twitter:title"),
+    ):
+        tag = soup.find("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.IGNORECASE)})
+        if tag:
+            raw = tag.get("content")
+            if isinstance(raw, str):
+                cleaned = " ".join(sanitize_untrusted_text(raw, max_chars=300).split())
+                if cleaned:
+                    return cleaned
+
+    if soup.title and soup.title.string:
+        cleaned = " ".join(sanitize_untrusted_text(str(soup.title.string), max_chars=300).split())
+        if cleaned:
+            return cleaned
+
+    main = soup.find("article") or soup.find("main") or soup.body or soup
+    h1 = main.find("h1") if main else None
+    if h1 is not None:
+        cleaned = " ".join(sanitize_untrusted_text(h1.get_text(" ", strip=True), max_chars=300).split())
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _extract_pdf_bundle(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None, ExtractedDate]:
+    """Extract plain text, PDF `/Title` metadata, and date metadata (`created`/`modified`/`unknown`)."""
     try:
         from pypdf import PdfReader  # type: ignore
     except ImportError:
-        return "", ExtractedDate(date=None, provenance="unknown")
+        return "", None, ExtractedDate(date=None, provenance="unknown")
 
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            return "", ExtractedDate(date=None, provenance="unknown")
+            return "", None, ExtractedDate(date=None, provenance="unknown")
         pages: list[str] = []
         for page in reader.pages[:max_pages]:
             try:
@@ -434,9 +470,14 @@ def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple
             except Exception:
                 continue
         extracted_date = ExtractedDate(date=None, provenance="unknown")
+        pdf_title: str | None = None
         try:
             meta = reader.metadata
             if meta is not None:
+                raw_title = meta.get("/Title")
+                if raw_title is not None:
+                    cleaned_title = " ".join(sanitize_untrusted_text(str(raw_title), max_chars=300).split())
+                    pdf_title = cleaned_title or None
                 created_raw = meta.get("/CreationDate")
                 mod_raw = meta.get("/ModDate")
                 extracted_date = select_preferred_date([
@@ -445,8 +486,9 @@ def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple
                 ])
         except Exception:
             extracted_date = ExtractedDate(date=None, provenance="unknown")
+            pdf_title = None
     except Exception:
-        return "", ExtractedDate(date=None, provenance="unknown")
+        return "", None, ExtractedDate(date=None, provenance="unknown")
 
     # Re-flow hard-wrapped PDF lines into paragraphs and repair hyphenated line breaks
     text = "\n".join(pages)
@@ -454,7 +496,13 @@ def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple
     text = re.sub(r"(?<![.!?:])\n(?=[a-z0-9(])", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip(), extracted_date
+    return text.strip(), pdf_title, extracted_date
+
+
+def extract_pdf_content(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, ExtractedDate]:
+    """Extract plain text and date metadata (`created`/`modified`/`unknown`) from a PDF."""
+    text, _, extracted_date = _extract_pdf_bundle(data, max_pages=max_pages)
+    return text, extracted_date
 
 
 def extract_text_from_pdf(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None]:
@@ -549,11 +597,12 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                 content_type = (resp.headers.get("content-type") or "").lower()
                 if _looks_like_pdf(current_url, content_type):
                     data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
-                    text, extracted_date = await asyncio.wait_for(
-                        asyncio.to_thread(extract_pdf_content, data), timeout=max(10.0, timeout * 2)
+                    text, pdf_title, extracted_date = await asyncio.wait_for(
+                        asyncio.to_thread(_extract_pdf_bundle, data), timeout=max(10.0, timeout * 2)
                     )
                     return FetchedPage(
                         text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
+                        title=pdf_title,
                         published_date=extracted_date.date,
                         date_provenance=extracted_date.provenance,
                         content_kind="pdf",
@@ -579,6 +628,7 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                         extract_clean_text_from_html(raw_text, max_chars=MAX_PAGE_CHARS),
                         max_chars=MAX_PAGE_CHARS,
                     ),
+                    title=extract_page_title(raw_text),
                     published_date=extracted_date.date,
                     date_provenance=extracted_date.provenance,
                     content_kind="html",

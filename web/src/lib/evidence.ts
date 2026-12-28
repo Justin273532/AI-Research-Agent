@@ -13,6 +13,73 @@ export interface EvidenceLevel {
 
 const PRIMARY_TIERS = new Set(["primary_academic", "official_primary"]);
 
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "nhs.uk", "police.uk", "mod.uk", "sch.uk", "me.uk", "net.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp",
+  "co.nz", "org.nz", "govt.nz", "ac.nz", "net.nz",
+  "co.in", "org.in", "gov.in", "ac.in", "edu.in", "nic.in", "net.in",
+  "com.br", "org.br", "gov.br", "edu.br", "net.br",
+  "com.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "net.cn",
+  "com.sg", "org.sg", "gov.sg", "edu.sg",
+  "co.kr", "or.kr", "go.kr", "ac.kr",
+  "co.za", "org.za", "gov.za", "ac.za",
+  "com.mx", "org.mx", "gob.mx", "edu.mx",
+  "com.tw", "org.tw", "gov.tw", "edu.tw",
+  "com.hk", "org.hk", "gov.hk", "edu.hk",
+  "co.id", "or.id", "go.id", "ac.id", "sch.id", "web.id",
+  "com.ph", "org.ph", "net.ph", "gov.ph", "edu.ph",
+  "com.tr", "org.tr", "gov.tr", "edu.tr",
+  "com.ar", "org.ar", "gov.ar", "edu.ar",
+  "com.pl", "org.pl", "gov.pl", "edu.pl",
+  "co.il", "org.il", "gov.il", "ac.il",
+  "gc.ca", "europa.eu",
+]);
+
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+/**
+ * Normalize a source domain or URL to a registrable-site grouping key for independence accounting.
+ * Distinct subdomains, case variants, or explicit ports of the same site (e.g. `blog.example.com`
+ * vs `docs.example.com`, or `docs.python.org:443` vs `docs.python.org`) map to one site key.
+ */
+export function extractSiteKey(domainOrUrl: string | null | undefined): string {
+  const raw = (domainOrUrl || "").trim();
+  if (!raw || raw.toLowerCase() === "unknown") return "";
+  let host = "";
+  try {
+    const hasScheme = raw.includes("://");
+    let target = raw;
+    if (!hasScheme) {
+      const colonCount = (raw.match(/:/g) || []).length;
+      target = !raw.startsWith("[") && colonCount >= 2 ? `http://[${raw}]` : `http://${raw}`;
+    }
+    const parsed = new URL(target);
+    if (hasScheme && parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host || host === "unknown" || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+    return "";
+  }
+  if (host.includes(":") || IPV4_RE.test(host)) return host;
+  if (host.startsWith("www.") && host.split(".").length >= 3) {
+    host = host.slice(4);
+  }
+  const labels = host.split(".");
+  if (labels.length <= 2) return host;
+  const lastTwo = labels.slice(-2).join(".");
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+    return labels.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
 export const EVIDENCE_HELP: Array<{ label: string; tone: Tone; text: string }> = [
   { label: "Strong", tone: "ok", text: "Several independent sources agree and their quotes were confirmed." },
   { label: "Moderate", tone: "neutral", text: "Supported, but by fewer sources or with some unconfirmed quotes." },
@@ -33,11 +100,11 @@ function describe(
   claims: AtomicClaim[],
   resolvedCount: number
 ): string {
-  const domains = new Set(sources.map((s) => s.domain));
+  const sites = new Set(sources.map((s) => extractSiteKey(s.domain || s.url)).filter(Boolean));
   const primary = sources.filter((s) => PRIMARY_TIERS.has(s.authority_tier)).length;
   const verified = claims.filter((c) => c.quote_verified).length;
   const parts = [
-    `${pluralize(domains.size, "independent site")}`,
+    `${pluralize(sites.size, "independent site")}`,
     primary > 0 ? `${primary} primary (papers or official)` : "no primary sources",
   ];
   if (claims.length > 0) parts.push(`${verified} of ${claims.length} quotes confirmed`);
@@ -54,7 +121,7 @@ function levelFrom(
   edges: EvidenceEdge[]
 ): EvidenceLevel {
   const reason = describe(sources, claims, resolvedConflicts);
-  const domains = new Set(sources.map((s) => s.domain)).size;
+  const sites = new Set(sources.map((s) => extractSiteKey(s.domain || s.url)).filter(Boolean)).size;
   if (openConflicts > 0) {
     return {
       level: "contested",
@@ -64,16 +131,18 @@ function levelFrom(
     };
   }
   const byId = new Map(claims.map((claim) => [claim.claim_id, claim]));
-  const sourceDomains = new Map(sources.map((source) => [source.source_id, source.domain]));
+  const sourceSites = new Map(
+    sources.map((source) => [source.source_id, extractSiteKey(source.domain || source.url)])
+  );
   const hasVerifiedAgreement = edges.some((edge) => {
     if (edge.relation !== "supports") return false;
     const a = byId.get(edge.source_claim_id);
     const b = byId.get(edge.target_claim_id);
-    const aDomain = a && sourceDomains.get(a.source_id);
-    const bDomain = b && sourceDomains.get(b.source_id);
-    return Boolean(a?.quote_verified && b?.quote_verified && aDomain && bDomain && aDomain !== bDomain);
+    const aSite = a && sourceSites.get(a.source_id);
+    const bSite = b && sourceSites.get(b.source_id);
+    return Boolean(a?.quote_verified && b?.quote_verified && aSite && bSite && aSite !== bSite);
   });
-  if (score >= 0.8 && domains >= 2 && claims.every((claim) => claim.quote_verified) && hasVerifiedAgreement) {
+  if (score >= 0.8 && sites >= 2 && claims.every((claim) => claim.quote_verified) && hasVerifiedAgreement) {
     return { level: "strong", label: "Strong evidence", tone: "ok", reason };
   }
   if (score >= 0.6) return { level: "moderate", label: "Moderate evidence", tone: "neutral", reason };
