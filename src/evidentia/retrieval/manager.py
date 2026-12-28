@@ -238,6 +238,13 @@ class RetrievalManager:
             async with sem:
                 domain = extract_domain(hit.url)
                 tier = classify_authority_tier(hit.url, hit.provider)
+                # Community discovery channels (e.g. Hacker News) linking to an external article
+                # must NEVER supply HN discussion text/snippets as the linked article's evidence
+                # or cache payload; article authority applies only to actually retrieved article text.
+                is_community_linked_external = (
+                    (hit.provider or "").strip().lower() == "hackernews"
+                    and extract_site_key(hit.url) != "ycombinator.com"
+                )
                 from_cache = False
                 full_text = ""
                 date_candidates: list[tuple[str | None, DateProvenance | None]] = [
@@ -258,8 +265,12 @@ class RetrievalManager:
                             )
                             from_cache = True
 
-                snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
-                raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
+                if is_community_linked_external:
+                    snippet_text = ""
+                    raw_content = ""
+                else:
+                    snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
+                    raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
                 if not full_text:
                     # Only cache genuinely retrieved full content. Intro extracts, search snippets,
