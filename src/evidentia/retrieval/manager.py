@@ -191,14 +191,12 @@ class RetrievalManager:
             raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
             if not full_text:
-                # Only cache genuinely retrieved full content. Wikipedia extracts without explicit
-                # `full_page` provenance, intro extracts, and failed fetches stay in `excerpt` only
-                # so `full_text` provenance remains honest.
+                # Only cache genuinely retrieved full content. Intro extracts, search snippets,
+                # and failed fetches stay in `excerpt` only so `full_text` provenance remains honest.
                 cacheable = False
                 raw_is_full_page = (
                     len(raw_content) > 150
                     and hit.content_kind not in {"intro_extract", "search_snippet"}
-                    and not (hit.provider.lower() == "wikipedia" and hit.content_kind != "full_page")
                 )
                 if raw_is_full_page:
                     full_text = raw_content

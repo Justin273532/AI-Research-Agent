@@ -82,7 +82,7 @@ def _clean_wikipedia_text(
         soup = BeautifulSoup(unescaped, "html.parser")
         for tag in soup(["script", "style"]):
             tag.decompose()
-        plain = " ".join(soup.get_text(" ", strip=True).split())
+        plain = " ".join(soup.get_text().split())
     else:
         plain = raw_text
     return sanitize_untrusted_text(plain, max_chars=max_chars).strip()
