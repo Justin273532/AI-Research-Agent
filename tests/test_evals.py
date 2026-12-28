@@ -152,3 +152,34 @@ async def test_synthesizer_reconciles_mixed_citations_and_ignores_code_literals(
     assert sections[0].content_markdown == "Fact [S1] and. Code `[S2]` stays literal."
     assert sections[0].source_ids == ["S1"]  # S1 reconciled from [S1, C1]; `[S2]` in code NOT reconciled!
     assert sorted(removed) == ["S88", "S99"]
+
+
+def test_deterministic_eval_handles_indented_blockquoted_code_ref_links_and_escaped_backticks() -> None:
+    # 1. Indented code and blockquoted fenced/indented code must NOT pollute integrity or invalid_citations
+    report_code = build_demo_report()
+    report_code.executive_summary = "Summary [S1].\n\n    values = [S99, C2]\n"
+    report_code.sections = report_code.sections[:1]
+    report_code.sections[0].content_markdown = (
+        "> Quoted note [S1].\n>\n> ```python\n> values = [S99, C2]\n> ```\n>\n>     indented = [S88, C3]"
+    )
+    metrics_code = evaluate_deterministic(report_code)
+    assert metrics_code.invalid_citations == []
+    assert metrics_code.citation_integrity_rate == 1.0
+
+    # 2. Reference-style Markdown link `[guide][S1]` with `[S1]: url` must NOT inflate integrity
+    report_ref = build_demo_report()
+    report_ref.executive_summary = "Read the [guide][S1].\n\n[S1]: https://example.org/guide"
+    report_ref.sections = report_ref.sections[:1]
+    report_ref.sections[0].content_markdown = "Also see [S1][] and [alt][S1].\n\n[S1]: https://example.org/guide"
+    metrics_ref = evaluate_deterministic(report_ref)
+    assert metrics_ref.citation_integrity_rate == 0.0
+    assert metrics_ref.invalid_citations == []
+
+    # 3. Escaped backticks in prose must NOT hide invalid `[S99]` citations
+    report_escaped = build_demo_report()
+    report_escaped.executive_summary = "Valid [S1]."
+    report_escaped.sections = report_escaped.sections[:1]
+    report_escaped.sections[0].content_markdown = r"Use \`not code\` [S99, C2] and `code\` [S88]."
+    metrics_escaped = evaluate_deterministic(report_escaped)
+    assert sorted(metrics_escaped.invalid_citations) == ["S88", "S99"]
+    assert metrics_escaped.citation_integrity_rate == round(1 / 3, 3)

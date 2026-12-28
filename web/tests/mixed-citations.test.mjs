@@ -131,3 +131,103 @@ test("CitedMarkdown renders mixed citations as chips, flags invalid S99, strips 
   // Inline code `[S1, C5]` stays literal inside <code>
   assert.match(html, /<code>\[S1, C5\]<\/code>/);
 });
+
+test("CitedMarkdown preserves indented/blockquoted code, renders reference links, and flags citations after escaped backticks", async () => {
+  const { CitedMarkdown } = await loadBundledComponent("src/components/CitedMarkdown.tsx");
+  const report = {
+    run_id: "run_md_blockers",
+    topic: "Markdown Edge Cases",
+    depth: "quick",
+    created_at: "2026-01-01T00:00:00Z",
+    executive_summary: "",
+    overall_consensus: 0.8,
+    sections: [],
+    sources: [
+      {
+        source_id: "S1",
+        url: "https://example.org/study",
+        title: "Battery Study",
+        domain: "example.org",
+        provider: "tavily",
+        authority_tier: "primary_academic",
+        published_date: "2025-05-01",
+        excerpt: "Excerpt text.",
+        full_text: "Cells reached 400 Wh/kg in lab tests.",
+        from_cache: false,
+        word_count: 8,
+      },
+    ],
+    evidence_graph: { claims: [], edges: [], conflicts: [], clusters: [] },
+    steps: [],
+    metrics: {
+      total_duration_ms: 10,
+      llm_calls: 1,
+      total_input_tokens: 10,
+      total_output_tokens: 10,
+      search_queries_total: 1,
+      search_cache_hits: 0,
+      page_cache_hits: 0,
+      sources_collected: 1,
+      claims_extracted: 0,
+      claims_quote_verified: 0,
+      conflicts_detected: 0,
+      providers_used: [],
+    },
+    markdown: "",
+  };
+
+  // 1. Indented code and blockquoted fenced/indented code stay literal with no injected citation links
+  const codeMd = [
+    "Intro [S1].",
+    "",
+    "    values = [S99, C2]",
+    "",
+    "> ```python",
+    "> quoted = [S88, C3]",
+    "> ```",
+    ">",
+    ">     bq_indented = [S77, C4]",
+  ].join("\n");
+  const codeHtml = renderToStaticMarkup(
+    React.createElement(CitedMarkdown, {
+      text: codeMd,
+      report,
+      blockKey: "codeblock",
+      onOpenSource: () => {},
+    })
+  );
+  assert.match(codeHtml, /class="cite-chip[^"]*"[^>]*>1<\/button>/);
+  assert.match(codeHtml, /<code>values = \[S99, C2\]\n<\/code>/);
+  assert.match(codeHtml, /<code class="language-python">quoted = \[S88, C3\]\n<\/code>/);
+  assert.match(codeHtml, /<code>bq_indented = \[S77, C4\]\n<\/code>/);
+  assert.doesNotMatch(codeHtml, /#cite-/);
+  assert.doesNotMatch(codeHtml, /cite-missing/);
+
+  // 2. Reference-style Markdown link `[guide][S1]` renders as a normal external link, NOT a citation chip
+  const refMd = "Read the [guide][S1].\n\n[S1]: https://example.org/guide";
+  const refHtml = renderToStaticMarkup(
+    React.createElement(CitedMarkdown, {
+      text: refMd,
+      report,
+      blockKey: "reflink",
+      onOpenSource: () => {},
+    })
+  );
+  assert.match(refHtml, /<a[^>]*href="https:\/\/example\.org\/guide"[^>]*>guide<\/a>/);
+  assert.doesNotMatch(refHtml, /cite-chip/);
+  assert.doesNotMatch(refHtml, /cite-missing/);
+
+  // 3. Escaped backticks do NOT hide invalid `[S99]` from being flagged as missing
+  const escapedMd = "Literal \\`not code\\` [S99, C2] and `code\\` [S88].";
+  const escapedHtml = renderToStaticMarkup(
+    React.createElement(CitedMarkdown, {
+      text: escapedMd,
+      report,
+      blockKey: "escaped",
+      onOpenSource: () => {},
+    })
+  );
+  const missingMatches = escapedHtml.match(/class="cite-missing"[^>]*>\?<\/span>/g) || [];
+  assert.equal(missingMatches.length, 2);
+  assert.match(escapedHtml, /<code>code\\<\/code>/);
+});
