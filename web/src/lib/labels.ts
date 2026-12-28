@@ -126,62 +126,108 @@ export function sourceNumber(sid: string): string {
   return m ? m[1] : String(sid || "");
 }
 
-export function formatDateShort(iso: string | null | undefined): string {
-  if (!iso || typeof iso !== "string") return "";
-  const trimmed = iso.trim();
-  if (!trimmed) return "";
-  // Date-only strings (YYYY-MM-DD / YYYY-MM) must pass strict Gregorian calendar validation
-  // (preventing JS Date rollover such as 2025-02-31 -> Mar 3, 2025) and avoid timezone shifting.
-  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
-  if (ymdMatch) {
-    const y = Number(ymdMatch[1]);
-    const m = Number(ymdMatch[2]);
-    const day = ymdMatch[3] ? Number(ymdMatch[3]) : null;
-    if (m < 1 || m > 12) return "";
-    if (day !== null && (day < 1 || day > 31)) return "";
-    const local = new Date(y, m - 1, day ?? 1);
+const MIN_SUPPORTED_DATE_YEAR = 1900;
+const FULL_DATE_RE = /^([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})(?:[Zz]|(?:[Tt]|[ \t]+)(.+))?$/;
+const YEAR_MONTH_RE = /^([0-9]{4})([-/.])([0-9]{1,2})$/;
+const TIME_SUFFIX_RE =
+  /^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,9})?)?(?:[ \t]*(?:[Zz]|UTC|GMT|([+-])([0-9]{2})(?::?([0-9]{2}))?))?$/i;
+
+interface ParsedCalendarDate {
+  year: number;
+  month: number;
+  day: number | null;
+}
+
+function isValidTimeSuffix(rawTime: string): boolean {
+  const m = rawTime.trim().match(TIME_SUFFIX_RE);
+  if (!m) return false;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  const second = m[3] !== undefined ? Number(m[3]) : 0;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) {
+    return false;
+  }
+  if (m[4] !== undefined) {
+    const offH = Number(m[5]);
+    const offM = m[6] !== undefined ? Number(m[6]) : 0;
+    if (offH < 0 || offH > 23 || offM < 0 || offM > 59) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseStrictCalendarDate(
+  raw: string | null | undefined,
+  options?: { enforceSupportedRange?: boolean; now?: Date }
+): ParsedCalendarDate | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+
+  const enforceRange = options?.enforceSupportedRange ?? false;
+  const maxYear = (options?.now ?? new Date()).getUTCFullYear() + 1;
+  const yearInRange = (year: number) =>
+    !enforceRange || (year >= MIN_SUPPORTED_DATE_YEAR && year <= maxYear);
+
+  const fullMatch = trimmed.match(FULL_DATE_RE);
+  if (fullMatch) {
+    const year = Number(fullMatch[1]);
+    const month = Number(fullMatch[3]);
+    const day = Number(fullMatch[4]);
+    const timePart = fullMatch[5];
+    if (timePart !== undefined && !isValidTimeSuffix(timePart)) return null;
+    if (!yearInRange(year) || month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const local = new Date(year, month - 1, day);
     if (
       Number.isNaN(local.getTime()) ||
-      local.getFullYear() !== y ||
-      local.getMonth() !== m - 1 ||
-      (day !== null && local.getDate() !== day)
+      local.getFullYear() !== year ||
+      local.getMonth() !== month - 1 ||
+      local.getDate() !== day
     ) {
-      return "";
+      return null;
     }
-    return local.toLocaleDateString(
-      undefined,
-      day !== null ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", year: "numeric" }
-    );
+    return { year, month, day };
   }
-  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ]/);
-  if (isoPrefix) {
-    const y = Number(isoPrefix[1]);
-    const m = Number(isoPrefix[2]);
-    const day = Number(isoPrefix[3]);
-    const check = new Date(y, m - 1, day);
-    if (
-      m < 1 ||
-      m > 12 ||
-      day < 1 ||
-      day > 31 ||
-      check.getFullYear() !== y ||
-      check.getMonth() !== m - 1 ||
-      check.getDate() !== day
-    ) {
-      return "";
-    }
+
+  const ymMatch = trimmed.match(YEAR_MONTH_RE);
+  if (ymMatch) {
+    const year = Number(ymMatch[1]);
+    const month = Number(ymMatch[3]);
+    if (!yearInRange(year) || month < 1 || month > 12) return null;
+    return { year, month, day: null };
   }
-  const d = new Date(trimmed);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+  return null;
+}
+
+function formatParsedCalendarDate(parsed: ParsedCalendarDate): string {
+  const local = new Date(parsed.year, parsed.month - 1, parsed.day ?? 1);
+  return local.toLocaleDateString(
+    undefined,
+    parsed.day !== null
+      ? { month: "short", day: "numeric", year: "numeric" }
+      : { month: "short", year: "numeric" }
+  );
+}
+
+export function formatDateShort(iso: string | null | undefined): string {
+  const parsed = parseStrictCalendarDate(iso);
+  if (!parsed) return "";
+  return formatParsedCalendarDate(parsed);
 }
 
 export function formatSourceDate(
   publishedDate: string | null | undefined,
-  dateProvenance?: DateProvenance | null
+  dateProvenance?: DateProvenance | null,
+  now?: Date
 ): string {
-  const short = formatDateShort(publishedDate);
-  if (!short) return "";
+  const parsed = parseStrictCalendarDate(publishedDate, {
+    enforceSupportedRange: true,
+    now,
+  });
+  if (!parsed) return "";
+  const short = formatParsedCalendarDate(parsed);
   if (dateProvenance === "published") return `Published ${short}`;
   if (dateProvenance === "modified") return `Updated ${short}`;
   if (dateProvenance === "created") return `Created ${short}`;
