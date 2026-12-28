@@ -188,6 +188,7 @@ def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[st
         pieces: list[str] = []
         cursor = 0
         dropped_any = False
+        pending_space_end = -1
         chunk_at_line_start = not out_parts or out_parts[-1].endswith("\n")
 
         for match in _CITATION_GROUP_RE.finditer(chunk):
@@ -201,16 +202,23 @@ def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[st
                 else:
                     removed.append(sid)
 
+            has_lead = match.group(0).startswith((" ", "\t"))
             if kept:
-                lead = " " if match.group(0).startswith((" ", "\t")) else ""
+                carry_space = not has_lead and start == pending_space_end
+                lead = " " if (has_lead or carry_space) else ""
                 pieces.append(lead + "".join(f"[{sid}]" for sid in kept))
+                pending_space_end = -1
                 cursor = end
             else:
                 dropped_any = True
+                if has_lead or start == pending_space_end:
+                    pending_space_end = end
+                else:
+                    pending_space_end = -1
                 at_line_start = (start == 0 and chunk_at_line_start) or (start > 0 and chunk[start - 1] == "\n")
                 # If a dropped group started at line start without leading space, trim one trailing space.
                 if (
-                    not match.group(0).startswith((" ", "\t"))
+                    not has_lead
                     and at_line_start
                     and end < len(chunk)
                     and chunk[end] in (" ", "\t")
