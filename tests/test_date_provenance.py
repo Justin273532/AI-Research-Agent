@@ -528,3 +528,135 @@ async def test_claim_extractor_and_markdown_export_do_not_mislabel_modified_or_i
     assert "· modified 2025-03-05" in md
     assert "· published 1950-06-15" in md
     assert "2025-02-31" not in md
+
+
+@pytest.mark.parametrize(
+    ("raw_date", "raw_prov", "expected_prompt_line", "expected_date", "expected_prov"),
+    [
+        (
+            "2025-03-05",
+            "modified",
+            "Last Modified Date (publication date unknown): 2025-03-05",
+            "2025-03-05",
+            "modified",
+        ),
+        (
+            "2025-04-01",
+            "created",
+            "Created Date (publication date unknown): 2025-04-01",
+            "2025-04-01",
+            "created",
+        ),
+        (
+            "2025-07-01",
+            "unknown",
+            "Unclassified Source Date (publication date unknown): 2025-07-01",
+            "2025-07-01",
+            "unknown",
+        ),
+        (
+            "2025-07-01",
+            None,
+            "Unclassified Source Date (publication date unknown): 2025-07-01",
+            "2025-07-01",
+            "unknown",
+        ),
+        (
+            "2025-02-31",
+            "published",
+            "Publication Date: unknown",
+            None,
+            "unknown",
+        ),
+    ],
+)
+async def test_claim_verification_rejects_publication_year_from_non_published_or_invalid_metadata(
+    raw_date: str,
+    raw_prov: str | None,
+    expected_prompt_line: str,
+    expected_date: str | None,
+    expected_prov: str,
+) -> None:
+    captured_prompts: list[str] = []
+
+    class _YearClaimProvider(BaseLLMProvider):
+        name = "fake-year-check"
+        model = "fake-model"
+
+        async def generate(self, system_prompt, user_prompt, *, temperature=0.2, json_mode=False, max_tokens=2048):
+            captured_prompts.append(user_prompt)
+            return LLMResponse(
+                text=(
+                    '{"claims": [{"statement": "This research was published in 2025 and reached 400 Wh/kg.", '
+                    '"verbatim_quote": "laboratory prototypes reached 400 Wh/kg under controlled testing", '
+                    '"topic_cluster": "Performance", "confidence": 0.9}]}'
+                ),
+                provider=self.name,
+                model=self.model,
+            )
+
+    router = LLMRouter(fast_providers=[_YearClaimProvider()], min_interval_seconds=0.0)
+    source = SourceDocument(
+        source_id="S1",
+        url="https://example.org/non-published",
+        title="Battery Prototype Study",
+        domain="example.org",
+        provider="duckduckgo",
+        authority_tier=AuthorityTier.ESTABLISHED_MEDIA,
+        published_date=raw_date,
+        date_provenance=raw_prov,  # type: ignore[arg-type]
+        full_text="In recent reviews, laboratory prototypes reached 400 Wh/kg under controlled testing.",
+    )
+
+    claims, _ = await extract_claims_for_source(router, "solid state batteries", source, ["Performance"])
+    assert len(claims) == 1
+    claim = claims[0]
+    assert expected_prompt_line in captured_prompts[0]
+    assert "Published Date:" not in captured_prompts[0]
+    assert claim.quote_verified is False
+    assert claim.receipt_source == "none"
+    assert "2025" in claim.verification_note
+    assert claim.published_date == expected_date
+    assert claim.date_provenance == expected_prov
+
+
+async def test_claim_verification_grounds_publication_year_only_for_valid_published_metadata() -> None:
+    captured_prompts: list[str] = []
+
+    class _YearClaimProvider(BaseLLMProvider):
+        name = "fake-year-check"
+        model = "fake-model"
+
+        async def generate(self, system_prompt, user_prompt, *, temperature=0.2, json_mode=False, max_tokens=2048):
+            captured_prompts.append(user_prompt)
+            return LLMResponse(
+                text=(
+                    '{"claims": [{"statement": "This research was published in 2025 and reached 400 Wh/kg.", '
+                    '"verbatim_quote": "laboratory prototypes reached 400 Wh/kg under controlled testing", '
+                    '"topic_cluster": "Performance", "confidence": 0.9}]}'
+                ),
+                provider=self.name,
+                model=self.model,
+            )
+
+    router = LLMRouter(fast_providers=[_YearClaimProvider()], min_interval_seconds=0.0)
+    source = SourceDocument(
+        source_id="S1",
+        url="https://example.org/published-study",
+        title="Battery Prototype Study",
+        domain="example.org",
+        provider="arxiv",
+        authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
+        published_date="2025-03-04",
+        date_provenance="published",
+        full_text="In recent reviews, laboratory prototypes reached 400 Wh/kg under controlled testing.",
+    )
+
+    claims, _ = await extract_claims_for_source(router, "solid state batteries", source, ["Performance"])
+    assert len(claims) == 1
+    claim = claims[0]
+    assert "Published Date: 2025-03-04" in captured_prompts[0]
+    assert claim.quote_verified is True
+    assert claim.receipt_source == "full_text"
+    assert claim.published_date == "2025-03-04"
+    assert claim.date_provenance == "published"

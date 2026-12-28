@@ -183,6 +183,7 @@ async def test_claim_extractor_rejects_partial_numeric_statements_and_allows_iso
         provider="tavily",
         authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
         published_date="2025-03-04",
+        date_provenance="published",
         full_text="The reported rate was 50–100 with a pass rate of 50/100 at $50 per unit in benchmark trials.",
     )
     router = LLMRouter(fast_providers=[_FixedClaimsLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)

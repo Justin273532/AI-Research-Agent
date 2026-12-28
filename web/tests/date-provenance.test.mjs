@@ -35,11 +35,20 @@ async function loadBundledComponent(entryRelativePath) {
 test("formatDateShort and formatSourceDate reject impossible calendar dates without rollover", () => {
   for (const invalid of [
     "2025-02-31",
+    "2025/02/31",
+    "2025-2-31",
+    "2025.02.31",
+    "Feb 31, 2025",
     "2023-02-29",
+    "2023/02/29",
+    "2023-2-29",
+    "Feb 29, 2023",
     "1900-02-29",
     "2025-04-31",
     "2025-13-01",
     "2025-02-31T10:00:00Z",
+    "2025-03-04T25:00:00Z",
+    "2025-02/10",
     "not-a-date",
     "",
     null,
@@ -49,16 +58,25 @@ test("formatDateShort and formatSourceDate reject impossible calendar dates with
     assert.equal(formatSourceDate(invalid, "published"), "");
   }
 
+  // Supported historical range (1900..current_year+1) is enforced for source dates
+  const fixedNow = new Date("2026-06-01T12:00:00Z");
+  assert.equal(formatSourceDate("1850-01-01", "published", fixedNow), "");
+  assert.equal(formatSourceDate("1899-12-31", "published", fixedNow), "");
+  assert.equal(formatSourceDate("2028-01-01", "published", fixedNow), "");
+  assert.match(formatSourceDate("1900-01-01", "published", fixedNow), /^Published .*1900$/);
+  assert.match(formatSourceDate("2027-12-31", "published", fixedNow), /^Published .*2027$/);
+
   assert.ok(formatDateShort("2024-02-29").includes("2024"));
+  assert.ok(formatDateShort("2024/02/09").includes("2024"));
   assert.ok(formatDateShort("2000-02-29").includes("2000"));
   assert.ok(formatDateShort("1950-06-15").includes("1950"));
   assert.ok(formatDateShort("2025-03").includes("2025"));
 
-  assert.match(formatSourceDate("2024-02-29", "published"), /^Published /);
-  assert.match(formatSourceDate("2025-03-05", "modified"), /^Updated /);
-  assert.match(formatSourceDate("2023-01-15", "created"), /^Created /);
-  assert.match(formatSourceDate("2023-07-01", "unknown"), /^Date /);
-  assert.match(formatSourceDate("2023-07-01", null), /^Date /);
+  assert.match(formatSourceDate("2024-02-29", "published", fixedNow), /^Published /);
+  assert.match(formatSourceDate("2025-03-05", "modified", fixedNow), /^Updated /);
+  assert.match(formatSourceDate("2023-01-15", "created", fixedNow), /^Created /);
+  assert.match(formatSourceDate("2023-07-01", "unknown", fixedNow), /^Date /);
+  assert.match(formatSourceDate("2023-07-01", null, fixedNow), /^Date /);
 });
 
 test("SourceDrawer and ReportViewer preserve date provenance labels and omit invalid legacy dates", async () => {
@@ -122,6 +140,48 @@ test("SourceDrawer and ReportViewer preserve date provenance labels and omit inv
       from_cache: false,
       word_count: 4,
     },
+    {
+      source_id: "S5",
+      url: "https://example.org/bad-slash",
+      title: "Slash Invalid Date",
+      domain: "example.org",
+      provider: "tavily",
+      authority_tier: "general_web",
+      published_date: "2025/02/31",
+      date_provenance: "published",
+      excerpt: "Slash invalid excerpt.",
+      full_text: "Slash invalid full text body.",
+      from_cache: false,
+      word_count: 4,
+    },
+    {
+      source_id: "S6",
+      url: "https://example.org/bad-short-month",
+      title: "Unpadded Invalid Date",
+      domain: "example.org",
+      provider: "tavily",
+      authority_tier: "general_web",
+      published_date: "2025-2-31",
+      date_provenance: "published",
+      excerpt: "Unpadded invalid excerpt.",
+      full_text: "Unpadded invalid full text body.",
+      from_cache: false,
+      word_count: 4,
+    },
+    {
+      source_id: "S7",
+      url: "https://example.org/bad-month-name",
+      title: "Month Name Invalid Date",
+      domain: "example.org",
+      provider: "tavily",
+      authority_tier: "general_web",
+      published_date: "Feb 31, 2025",
+      date_provenance: "published",
+      excerpt: "Month name invalid excerpt.",
+      full_text: "Month name invalid full text body.",
+      from_cache: false,
+      word_count: 4,
+    },
   ];
 
   const report = {
@@ -170,7 +230,10 @@ test("SourceDrawer and ReportViewer preserve date provenance labels and omit inv
   assert.match(listHtml, /Updated [^<]*2025/);
   assert.match(listHtml, /Created [^<]*2024/);
   assert.doesNotMatch(listHtml, /2025-02-31/);
+  assert.doesNotMatch(listHtml, /2025\/02\/31/);
+  assert.doesNotMatch(listHtml, /Feb 31, 2025/);
   assert.doesNotMatch(listHtml, /Mar 3, 2025/);
+  assert.doesNotMatch(listHtml, /Published [^<]*2025/);
 
   const detailHtml = renderToStaticMarkup(
     React.createElement(SourceDrawer, {
@@ -195,5 +258,8 @@ test("SourceDrawer and ReportViewer preserve date provenance labels and omit inv
   assert.match(reportHtml, /Updated [^<]*2025/);
   assert.match(reportHtml, /Created [^<]*2024/);
   assert.doesNotMatch(reportHtml, /2025-02-31/);
+  assert.doesNotMatch(reportHtml, /2025\/02\/31/);
+  assert.doesNotMatch(reportHtml, /Feb 31, 2025/);
   assert.doesNotMatch(reportHtml, /Mar 3, 2025/);
+  assert.doesNotMatch(reportHtml, /Published [^<]*2025/);
 });
