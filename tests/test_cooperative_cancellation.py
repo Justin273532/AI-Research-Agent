@@ -822,3 +822,130 @@ async def test_cancel_after_sqlite_commit_preserves_completed_status_and_report(
     assert returned_report.run_id == "run_postcom2"
     assert store2.get_report("run_postcom2") is not None
     assert len(store2.get_steps("run_postcom2")) >= 1
+
+
+async def test_slow_commit_never_blocks_event_loop_heartbeat_during_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 350 ms slow SQLite COMMIT must never freeze the event loop while cancel is called."""
+    db_path = tmp_path / "slow_commit_heartbeat.db"
+    db = Database(db_path)
+    settings = Settings(_env_file=None, gemini_api_key="dummy", evidentia_db_path=str(db_path))
+    store = TraceStore(db)
+
+    commit_entered = threading.Event()
+    orig_save = store.save_report
+
+    def _slow_commit_save(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            def _slow_tx() -> None:
+                commit_entered.set()
+                time.sleep(0.35)
+                commit_tx()
+
+            assert commit_gate is not None
+            return commit_gate(_slow_tx)
+
+        return orig_save(report, commit_gate=_wrapped_gate)
+
+    store.save_report = _slow_commit_save  # type: ignore[method-assign]
+
+    class _InstantLLM(BaseLLMProvider):
+        name = "instant"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2) -> LLMResponse:
+            return LLMResponse(text=_make_stage_payload(system_prompt), provider=self.name, model=self.model)
+
+    class _InstantSearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return [
+                SearchResult(
+                    title="Solid Source",
+                    url="https://example.org/slow-commit",
+                    snippet="Solid summary.",
+                    provider=self.name,
+                    raw_content="Laboratory cells achieved 400 Wh/kg in controlled tests. " * 6,
+                )
+            ]
+
+    def _build_pipeline(_settings: Settings) -> ResearchPipeline:
+        router = LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        )
+        return ResearchPipeline(
+            settings=settings,
+            router=router,
+            retrieval=RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _InstantSearch()}),
+            trace_store=store,
+        )
+
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "get_settings", lambda: settings)
+    monkeypatch.setattr(server.ResearchPipeline, "from_settings", staticmethod(_build_pipeline))
+
+    started = await server.start_research(
+        server.ResearchRequest(topic="Slow commit non-blocking cancel", depth="quick", use_cache=False, enable_skeptic=False)
+    )
+    run_id = started["run_id"]
+    live = server._live_runs[run_id]
+
+    assert await asyncio.to_thread(commit_entered.wait, 5.0)
+
+    # Measure 10 ms event-loop heartbeat while cancel_research runs concurrently with the 350 ms COMMIT
+    ticks = 0
+    max_gap_ms = 0.0
+    stop_probe = False
+
+    async def _heartbeat() -> None:
+        nonlocal ticks, max_gap_ms
+        last = time.perf_counter()
+        while not stop_probe:
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            ticks += 1
+            max_gap_ms = max(max_gap_ms, (now - last) * 1000)
+            last = now
+
+    probe = asyncio.create_task(_heartbeat())
+    try:
+        cancel_resp = await server.cancel_research(run_id)
+    finally:
+        stop_probe = True
+        await probe
+
+    assert live.task is not None
+    await asyncio.wait_for(live.task, timeout=2.0)
+
+    # Event loop stayed completely responsive during the 350 ms slow commit (never frozen for 350 ms)
+    assert ticks >= 10
+    assert max_gap_ms < 150.0
+    # Commit won atomically: completed status and saved report preserved
+    assert cancel_resp == {"run_id": run_id, "status": "completed"}
+    assert live.status == "completed"
+    assert store.get_report(run_id) is not None
+
+    # Also verify: if an in-flight slow commit FAILS while cancel is pending, cancel wins cleanly
+    from evidentia.cancellation import RunCancelController
+
+    ctrl = RunCancelController()
+    entered_fail = threading.Event()
+
+    def _failing_commit() -> None:
+        entered_fail.set()
+        time.sleep(0.1)
+        raise RuntimeError("simulated commit failure")
+
+    worker = asyncio.create_task(asyncio.to_thread(ctrl.commit_transaction, _failing_commit))
+    assert await asyncio.to_thread(entered_fail.wait, 2.0)
+    cancel_won = await ctrl.request_cancel_async()
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        await worker
+    assert cancel_won is True
+    assert ctrl.is_cancelled is True
+    assert ctrl.is_committed is False
