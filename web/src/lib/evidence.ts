@@ -158,11 +158,39 @@ export interface CitationRef {
   valid: boolean;
 }
 
-const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
+const BQ_PREFIX_RE = /^(?:[ ]{0,3}>[ ]?)*/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const INDENTED_CODE_RE = /^(?: {4}| {0,3}\t)/;
+const HEADING_OR_HR_RE = /^(?:[ ]{0,3}#{1,6}(?:[ \t]|$)|[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)/;
+const LINK_REF_DEF_RE =
+  /^[ ]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*(?:<[^\r\n<>]*>|[^\s\r\n]+)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/;
+const LINK_REF_LABEL_ONLY_RE = /^[ ]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*$/;
+const LINK_REF_DEST_LINE_RE =
+  /^[ \t]*(?:<[^\r\n<>]*>|[^\s\r\n]+)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/;
 // Mirrors backend `_CITATION_GROUP_RE`: matches single, multi, mixed (S#/C#), and claim-only
-// citation groups using horizontal whitespace only (never crosses newlines or Markdown links).
-const CITATION_GROUP_RE = /(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()(?![ \t]*:[ \t]+(?:<|https?:\/\/))/g;
+// citation groups using horizontal whitespace only (never crosses newlines or inline Markdown links).
+const CITATION_GROUP_RE = /[ \t]?\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()/g;
 const SOURCE_ID_TOKEN_RE = /\bS\d+\b/g;
+
+function isBackslashEscaped(text: string, pos: number): boolean {
+  let backslashes = 0;
+  let i = pos - 1;
+  while (i >= 0 && text[i] === "\\") {
+    backslashes += 1;
+    i -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function stripBlockquotePrefix(line: string): { depth: number; rest: string } {
+  const match = line.match(BQ_PREFIX_RE);
+  const prefix = match ? match[0] : "";
+  let depth = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] === ">") depth += 1;
+  }
+  return { depth, rest: line.slice(prefix.length) };
+}
 
 function splitInlineCodeSpans(text: string): Array<{ kind: "prose" | "code"; text: string }> {
   const segments: Array<{ kind: "prose" | "code"; text: string }> = [];
@@ -175,11 +203,17 @@ function splitInlineCodeSpans(text: string): Array<{ kind: "prose" | "code"; tex
       pos += 1;
       continue;
     }
+    // Escaped backticks in prose do NOT open a CommonMark code span.
+    if (isBackslashEscaped(text, pos)) {
+      pos += 1;
+      continue;
+    }
     let tickEnd = pos;
     while (tickEnd < n && text[tickEnd] === "`") tickEnd += 1;
     const tickLen = tickEnd - pos;
     const ticks = text.slice(pos, tickEnd);
 
+    // CommonMark: inside an open code span, backslashes are literal and do NOT escape closing ticks.
     let searchFrom = tickEnd;
     let closeIdx = -1;
     while (searchFrom < n) {
@@ -218,44 +252,111 @@ export function splitMarkdownCodeSegments(text: string): Array<{ kind: "prose" |
   let codeBuf: string[] = [];
   let fenceChar = "";
   let fenceLen = 0;
+  let fenceBqDepth = 0;
+  let inIndentedCode = false;
+  let indentedBqDepth = 0;
+  let prevAllowsIndentedCode = true;
+  let prevBqDepth = 0;
+
+  const flushProse = () => {
+    if (proseBuf.length > 0) {
+      rawSegments.push({ kind: "prose", text: proseBuf.join("") });
+      proseBuf = [];
+    }
+  };
+  const flushCode = () => {
+    if (codeBuf.length > 0) {
+      rawSegments.push({ kind: "code", text: codeBuf.join("") });
+      codeBuf = [];
+    }
+  };
 
   for (const line of lines) {
-    if (fenceLen === 0) {
-      const match = line.replace(/\r?\n$/, "").match(FENCE_OPEN_RE);
-      if (match) {
-        const marker = match[1];
-        const info = match[2];
-        if (marker[0] === "`" && info.includes("`")) {
-          proseBuf.push(line);
-          continue;
-        }
-        if (proseBuf.length > 0) {
-          rawSegments.push({ kind: "prose", text: proseBuf.join("") });
-          proseBuf = [];
-        }
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-        codeBuf = [line];
-        continue;
-      }
-      proseBuf.push(line);
-    } else {
-      codeBuf.push(line);
-      const stripped = line.trim();
-      if (stripped.length >= fenceLen && [...stripped].every((ch) => ch === fenceChar)) {
-        rawSegments.push({ kind: "code", text: codeBuf.join("") });
-        codeBuf = [];
+    const { depth: bqDepth, rest } = stripBlockquotePrefix(line);
+    const restNoNl = rest.replace(/\r?\n$/, "");
+    const isBlank = restNoNl.trim() === "";
+
+    if (fenceLen > 0) {
+      if (bqDepth < fenceBqDepth) {
+        flushCode();
         fenceChar = "";
         fenceLen = 0;
+        fenceBqDepth = 0;
+        prevAllowsIndentedCode = true;
+      } else {
+        codeBuf.push(line);
+        if (bqDepth === fenceBqDepth) {
+          const closing = restNoNl.trim();
+          const leadingSpaces = restNoNl.length - restNoNl.replace(/^ +/, "").length;
+          if (
+            leadingSpaces <= 3 &&
+            closing.length >= fenceLen &&
+            [...closing].every((ch) => ch === fenceChar)
+          ) {
+            flushCode();
+            fenceChar = "";
+            fenceLen = 0;
+            fenceBqDepth = 0;
+            prevAllowsIndentedCode = true;
+          }
+        }
+        prevBqDepth = bqDepth;
+        continue;
       }
     }
+
+    if (inIndentedCode) {
+      if (isBlank && bqDepth >= indentedBqDepth) {
+        codeBuf.push(line);
+        prevBqDepth = bqDepth;
+        continue;
+      }
+      if (!isBlank && bqDepth === indentedBqDepth && INDENTED_CODE_RE.test(restNoNl)) {
+        codeBuf.push(line);
+        prevBqDepth = bqDepth;
+        continue;
+      }
+      flushCode();
+      inIndentedCode = false;
+      prevAllowsIndentedCode = true;
+    }
+
+    // Entering a deeper blockquote starts a new container where indented code is valid immediately.
+    if (bqDepth > prevBqDepth) {
+      prevAllowsIndentedCode = true;
+    }
+
+    const fenceMatch = restNoNl.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const info = fenceMatch[2];
+      if (!(marker[0] === "`" && info.includes("`"))) {
+        flushProse();
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        fenceBqDepth = bqDepth;
+        codeBuf.push(line);
+        prevBqDepth = bqDepth;
+        continue;
+      }
+    }
+
+    if (prevAllowsIndentedCode && !isBlank && INDENTED_CODE_RE.test(restNoNl)) {
+      flushProse();
+      inIndentedCode = true;
+      indentedBqDepth = bqDepth;
+      codeBuf.push(line);
+      prevBqDepth = bqDepth;
+      continue;
+    }
+
+    proseBuf.push(line);
+    prevAllowsIndentedCode = isBlank || HEADING_OR_HR_RE.test(restNoNl);
+    prevBqDepth = bqDepth;
   }
 
-  if (fenceLen > 0) {
-    rawSegments.push({ kind: "code", text: codeBuf.join("") });
-  } else if (proseBuf.length > 0) {
-    rawSegments.push({ kind: "prose", text: proseBuf.join("") });
-  }
+  if (fenceLen > 0 || inIndentedCode) flushCode();
+  else flushProse();
 
   const segments: Array<{ kind: "prose" | "code"; text: string }> = [];
   for (const seg of rawSegments) {
@@ -265,18 +366,108 @@ export function splitMarkdownCodeSegments(text: string): Array<{ kind: "prose" |
   return segments;
 }
 
+function matchLinkRefDefLabel(line: string, nextLine?: string): string | null {
+  const { depth: bqDepth, rest } = stripBlockquotePrefix(line);
+  const m = rest.match(LINK_REF_DEF_RE);
+  if (m) return m[1].trim().replace(/\s+/g, " ").toLowerCase();
+  const mLabel = rest.match(LINK_REF_LABEL_ONLY_RE);
+  if (mLabel && nextLine !== undefined) {
+    const { depth: nextDepth, rest: nextRest } = stripBlockquotePrefix(nextLine);
+    if (nextDepth === bqDepth && LINK_REF_DEST_LINE_RE.test(nextRest)) {
+      return mLabel[1].trim().replace(/\s+/g, " ").toLowerCase();
+    }
+  }
+  return null;
+}
+
+function collectDefinedLinkLabels(segments: Array<{ kind: "prose" | "code"; text: string }>): Set<string> {
+  const labels = new Set<string>();
+  for (const seg of segments) {
+    if (seg.kind !== "prose") continue;
+    const lines = seg.text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const label = matchLinkRefDefLabel(lines[i], lines[i + 1]);
+      if (label !== null) labels.add(label);
+    }
+  }
+  return labels;
+}
+
+function isLinkRefDefinitionAt(chunk: string, bracketPos: number, chunkAtLineStart: boolean): boolean {
+  const nlBefore = chunk.lastIndexOf("\n", bracketPos - 1);
+  let lineStart: number;
+  if (nlBefore === -1) {
+    if (!chunkAtLineStart) return false;
+    lineStart = 0;
+  } else {
+    lineStart = nlBefore + 1;
+  }
+  const nlAfter = chunk.indexOf("\n", bracketPos);
+  const line = nlAfter === -1 ? chunk.slice(lineStart) : chunk.slice(lineStart, nlAfter);
+  let nextLine: string | undefined;
+  if (nlAfter !== -1) {
+    const nextEnd = chunk.indexOf("\n", nlAfter + 1);
+    nextLine = nextEnd === -1 ? chunk.slice(nlAfter + 1) : chunk.slice(nlAfter + 1, nextEnd);
+  }
+  if (matchLinkRefDefLabel(line, nextLine) === null) return false;
+  const { rest } = stripBlockquotePrefix(line);
+  const prefixLen = line.length - rest.length;
+  const defBracketPos = lineStart + prefixLen + rest.indexOf("[");
+  return defBracketPos === bracketPos;
+}
+
+function shouldSkipCitationMatch(
+  chunk: string,
+  match: RegExpExecArray,
+  chunkAtLineStart: boolean,
+  definedLinkLabels: Set<string>
+): boolean {
+  const start = match.index;
+  const end = start + match[0].length;
+  const hasLead = match[0].startsWith(" ") || match[0].startsWith("\t");
+  const bracketPos = start + (hasLead ? 1 : 0);
+
+  if (isBackslashEscaped(chunk, bracketPos)) return true;
+  if (isLinkRefDefinitionAt(chunk, bracketPos, chunkAtLineStart)) return true;
+
+  const normLabel = match[1].trim().replace(/\s+/g, " ").toLowerCase();
+  // Shortcut `[S1]`, collapsed `[S1][]`, or full `[guide][S1]` reference link when `[S1]: url` is defined.
+  if (definedLinkLabels.has(normLabel)) return true;
+
+  // Full reference link `[S1][defined-ref]` where `[defined-ref]: url` is defined.
+  if (chunk[end] === "[") {
+    const closeRef = chunk.indexOf("]", end + 1);
+    if (closeRef !== -1 && !chunk.slice(end + 1, closeRef).includes("\n")) {
+      const nextLabel = chunk.slice(end + 1, closeRef).trim().replace(/\s+/g, " ").toLowerCase();
+      if (definedLinkLabels.has(nextLabel)) return true;
+    }
+  }
+  return false;
+}
+
 /** Extract inline prose source IDs (`S#`) matching backend `extract_inline_citations`. */
 export function extractInlineCitations(text: string): string[] {
   if (!text) return [];
+  const segments = splitMarkdownCodeSegments(text);
+  const definedLinkLabels = collectDefinedLinkLabels(segments);
   const found: string[] = [];
-  for (const seg of splitMarkdownCodeSegments(text)) {
-    if (seg.kind !== "prose") continue;
+  let prevChunkEndedNl = true;
+
+  for (const seg of segments) {
+    if (seg.kind !== "prose") {
+      prevChunkEndedNl = seg.text.endsWith("\n");
+      continue;
+    }
     CITATION_GROUP_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = CITATION_GROUP_RE.exec(seg.text)) !== null) {
+      if (shouldSkipCitationMatch(seg.text, match, prevChunkEndedNl, definedLinkLabels)) {
+        continue;
+      }
       const uniqueIds = [...new Set(match[1].match(SOURCE_ID_TOKEN_RE) || [])];
       found.push(...uniqueIds);
     }
+    prevChunkEndedNl = seg.text.endsWith("\n");
   }
   return found;
 }
@@ -376,11 +567,13 @@ export function prepareCitedMarkdown(
   const refs = new Map<string, CitationRef>();
   if (!text) return { markdown: "", refs };
 
+  const segments = splitMarkdownCodeSegments(text);
+  const definedLinkLabels = collectDefinedLinkLabels(segments);
   let counter = 0;
   const outParts: string[] = [];
   let plainPrefix = "";
 
-  for (const seg of splitMarkdownCodeSegments(text)) {
+  for (const seg of segments) {
     if (seg.kind === "code") {
       outParts.push(seg.text);
       plainPrefix += seg.text;
@@ -397,6 +590,10 @@ export function prepareCitedMarkdown(
     CITATION_GROUP_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = CITATION_GROUP_RE.exec(chunk)) !== null) {
+      if (shouldSkipCitationMatch(chunk, match, chunkAtLineStart, definedLinkLabels)) {
+        continue;
+      }
+
       const start = match.index;
       const end = start + match[0].length;
       const beforeText = chunk.slice(cursor, start);
