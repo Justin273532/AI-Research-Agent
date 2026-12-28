@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib import import_module
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 
 from rich.console import Console
@@ -111,3 +112,43 @@ def test_cli_serve_accepts_local_loopback_hosts(monkeypatch, raw_host: str, expe
     assert result.exit_code == 0, (raw_host, result.output, result.exception)
     assert captured == [("evidentia.api.server:app", expected_host, 8000, False)]
     assert expected_url in result.output
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected_summary"),
+    [
+        (14, "quick <= 5, standard <= 10, deep <= 14"),
+        (10, "quick <= 5, standard <= 10, deep <= 10"),
+        (2, "quick <= 2, standard <= 2, deep <= 2"),
+        (20, "quick <= 5, standard <= 10, deep <= 20"),
+    ],
+)
+def test_cli_doctor_and_research_display_effective_depth_budgets(
+    tmp_path: Path, monkeypatch, cap: int, expected_summary: str
+) -> None:
+    from evidentia.config import Settings
+
+    settings = Settings(
+        evidentia_db_path=str(tmp_path / f"cli_{cap}.db"),
+        evidentia_max_sources=cap,
+        gemini_api_key="dummy-key",
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=160, color_system=None))
+    doctor_res = CliRunner().invoke(cli.app, ["doctor"])
+    assert doctor_res.exit_code == 0, doctor_res.exception
+    assert f"max {cap}" in output.getvalue()
+    assert expected_summary in output.getvalue()
+
+    class FakePipeline:
+        async def run(self, topic, *, depth, use_cache, enable_skeptic, on_progress):
+            return build_demo_report()
+
+    monkeypatch.setattr(cli.ResearchPipeline, "from_settings", lambda _s: FakePipeline())
+    output.truncate(0)
+    output.seek(0)
+    res = CliRunner().invoke(cli.app, ["research", "test topic", "--depth", "deep"])
+    assert res.exit_code == 0, res.exception
+    assert f"Depth: deep (up to {cap} sources; cap {cap})" in output.getvalue()

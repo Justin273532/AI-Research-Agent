@@ -112,6 +112,52 @@ def test_health_counts_all_saved_runs(tmp_path: Path, monkeypatch) -> None:
     body = client.get("/api/health").json()
     assert body["saved_runs_count"] == 1
     assert "today" in body and "pdf_support" in body
+    assert isinstance(body["max_sources_cap"], int)
+    assert body["depth_budgets"]["deep"] == body["max_sources_cap"]
+
+
+def test_health_default_settings_exposes_deep_14_budget(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from evidentia.config import Settings
+
+    db_path = tmp_path / "health_default.db"
+    monkeypatch.setattr(
+        server,
+        "get_settings",
+        lambda: Settings(_env_file=None, evidentia_db_path=str(db_path)),
+    )
+    client = TestClient(server.app, base_url="http://127.0.0.1:8000")
+    body = client.get("/api/health").json()
+    assert body["max_sources_cap"] == 14
+    assert body["depth_budgets"] == {"quick": 5, "standard": 10, "deep": 14}
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected_budgets"),
+    [
+        (2, {"quick": 2, "standard": 2, "deep": 2}),
+        (6, {"quick": 5, "standard": 6, "deep": 6}),
+        (10, {"quick": 5, "standard": 10, "deep": 10}),
+        (14, {"quick": 5, "standard": 10, "deep": 14}),
+        (20, {"quick": 5, "standard": 10, "deep": 20}),
+    ],
+)
+def test_health_exposes_effective_depth_budgets_for_configured_cap(
+    tmp_path: Path, monkeypatch, cap: int, expected_budgets: dict[str, int]
+) -> None:
+    from fastapi.testclient import TestClient
+    from evidentia.config import Settings
+
+    db_path = tmp_path / f"health_cap_{cap}.db"
+    monkeypatch.setattr(
+        server,
+        "get_settings",
+        lambda: Settings(evidentia_db_path=str(db_path), evidentia_max_sources=cap),
+    )
+    client = TestClient(server.app, base_url="http://127.0.0.1:8000")
+    body = client.get("/api/health").json()
+    assert body["max_sources_cap"] == cap
+    assert body["depth_budgets"] == expected_budgets
 
 
 def test_live_run_wakes_waiters_on_new_events() -> None:
