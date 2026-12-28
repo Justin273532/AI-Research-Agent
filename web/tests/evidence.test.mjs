@@ -105,6 +105,26 @@ test("extractSiteKey and overallEvidence do not treat subdomains or port variant
   const multiOrgEv = overallEvidence(report([true, true], ["oxford.ac.uk", "cambridge.ac.uk"]));
   assert.equal(multiOrgEv.level, "strong");
   assert.match(multiOrgEv.reason, /2 independent sites/);
+
+  // Parity checks for com.ph, IPv6 (bracketed/bare/expanded), and UTS #46 IDN hostnames
+  assert.equal(extractSiteKey("https://news.inquirer.com.ph/article"), "inquirer.com.ph");
+  assert.equal(extractSiteKey("https://www.inquirer.com.ph/article"), "inquirer.com.ph");
+  assert.notEqual(extractSiteKey("site-a.com.ph"), extractSiteKey("site-b.com.ph"));
+  assert.equal(overallEvidence(report([true, true], ["news.inquirer.com.ph", "www.inquirer.com.ph"])).level, "moderate");
+
+  assert.equal(extractSiteKey("http://[2001:0db8:0000:0000::1]:443/path"), "2001:db8::1");
+  assert.equal(extractSiteKey("2001:0db8:0000:0000::1"), "2001:db8::1");
+  assert.equal(extractSiteKey("2001:db8::1"), "2001:db8::1");
+  assert.equal(overallEvidence(report([true, true], ["2001:0db8:0000:0000::1", "2001:db8::1"])).level, "moderate");
+
+  assert.equal(extractSiteKey("https://straße.de/a"), "xn--strae-oqa.de");
+  assert.equal(extractSiteKey("https://sub.straße.de/b"), "xn--strae-oqa.de");
+  assert.equal(extractSiteKey("https://xn--strae-oqa.de/c"), "xn--strae-oqa.de");
+  assert.equal(extractSiteKey("https://münchen.de./a"), "xn--mnchen-3ya.de");
+  assert.equal(extractSiteKey("https://münchen.de。/b"), "xn--mnchen-3ya.de");
+  assert.equal(extractSiteKey("https://sub.bücher.com.ph/a"), "xn--bcher-kva.com.ph");
+  assert.equal(extractSiteKey("https://www.bücher.com.ph/b"), "xn--bcher-kva.com.ph");
+  assert.equal(overallEvidence(report([true, true], ["straße.de", "sub.straße.de"])).level, "moderate");
 });
 
 test("a delayed report cannot overwrite a newer route", async () => {

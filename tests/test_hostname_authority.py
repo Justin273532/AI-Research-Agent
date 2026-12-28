@@ -164,3 +164,241 @@ async def test_hydration_classifies_linked_source_not_community_discovery_channe
     assert by_title["Reuters Linked via HN"].authority_tier == AuthorityTier.ESTABLISHED_MEDIA
     assert by_title["HN Discussion Thread"].domain == "news.ycombinator.com"
     assert by_title["HN Discussion Thread"].authority_tier == AuthorityTier.COMMUNITY_OPINION
+
+
+async def test_hn_connector_and_hydration_never_attribute_community_text_to_linked_articles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce and block all 3 false-authority attribution paths (arXiv, Nature, Reuters via HN)."""
+    import httpx
+    from evidentia.retrieval.specialist import HackerNewsConnector
+
+    hn_stories = [
+        # Case 1: HN story linking to arXiv WITH >150-char HN story_text and 0 comments
+        {
+            "objectID": "5001",
+            "title": "Sulfide Battery Preprint Discussion",
+            "url": "https://arxiv.org/abs/2409.00001",
+            "created_at": "2026-01-10T10:00:00Z",
+            "points": 140,
+            "num_comments": 25,
+            "story_text": (
+                "Community author commentary claiming speculative 900 Wh/kg performance that is NOT in the "
+                "actual arXiv preprint, padded past one hundred and fifty characters to trigger raw_content."
+            ),
+        },
+        # Case 2: HN story linking to Nature with no comments/story_text; Nature fetch will fail
+        {
+            "objectID": "5002",
+            "title": "Nature Solid-State Review",
+            "url": "https://www.nature.com/articles/s41586-026-00001-x",
+            "created_at": "2026-01-11T10:00:00Z",
+            "points": 210,
+            "num_comments": 60,
+            "story_text": "",
+        },
+        # Case 3: HN story linking to Reuters; Reuters fetch succeeds
+        {
+            "objectID": "5003",
+            "title": "Reuters Battery Manufacturing Report",
+            "url": "https://www.reuters.com/technology/battery-line-2026",
+            "created_at": "2026-01-12T10:00:00Z",
+            "points": 95,
+            "num_comments": 18,
+            "story_text": "",
+        },
+    ]
+
+    class _MockResp:
+        status_code = 200
+
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, params=None):
+            if (params or {}).get("tags") == "story":
+                return _MockResp({"hits": hn_stories})
+            return _MockResp({"hits": []})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _MockClient)
+    connector_hits = await HackerNewsConnector().search("solid-state batteries", max_results=3)
+
+    # Case 1 check at connector level: HN story_text stays bound to news.ycombinator.com, NOT arxiv.org
+    assert connector_hits[0].url == "https://news.ycombinator.com/item?id=5001"
+    assert "speculative 900 Wh/kg" in (connector_hits[0].raw_content or "")
+    # Cases 2 & 3 at connector level: linked external URLs carry NO HN discussion snippet or raw_content
+    assert connector_hits[1].url == "https://www.nature.com/articles/s41586-026-00001-x"
+    assert connector_hits[1].snippet == ""
+    assert connector_hits[1].raw_content is None
+    assert connector_hits[2].url == "https://www.reuters.com/technology/battery-line-2026"
+    assert connector_hits[2].snippet == ""
+    assert connector_hits[2].raw_content is None
+
+    async def _fake_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        if "nature.com" in url:
+            return FetchedPage()  # Paywall / fetch failure
+        if "reuters.com" in url:
+            return FetchedPage(
+                text="Reuters verified reporting states pilot solid-state lines target 2028 commercial trials.",
+                published_date="2026-01-12",
+                date_provenance="published",
+            )
+        if "arxiv.org" in url:
+            return FetchedPage()  # Simulate arXiv fetch failure to prove HN text is never cached as arXiv
+        return FetchedPage()
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch)
+
+    cache = ResearchCache(Database(tmp_path / "hn_separation.db"))
+    manager = RetrievalManager(cache=cache, connectors={})
+
+    # Hydrate connector output directly
+    docs, _ = await manager.hydrate_sources(connector_hits, max_sources=5, use_cache=True)
+    by_url = {d.url: d for d in docs}
+
+    # Case 1: HN discussion is strictly COMMUNITY_OPINION at news.ycombinator.com; arxiv.org is NOT cached!
+    assert "https://news.ycombinator.com/item?id=5001" in by_url
+    assert by_url["https://news.ycombinator.com/item?id=5001"].authority_tier == AuthorityTier.COMMUNITY_OPINION
+    assert "https://arxiv.org/abs/2409.00001" not in by_url
+    assert cache.get_page("https://arxiv.org/abs/2409.00001") is None
+
+    # Case 2: Failed Nature fetch produces NO PRIMARY_ACADEMIC doc from HN metadata
+    assert "https://www.nature.com/articles/s41586-026-00001-x" not in by_url
+    assert cache.get_page("https://www.nature.com/articles/s41586-026-00001-x") is None
+
+    # Case 3: Retrieved Reuters article gets ESTABLISHED_MEDIA and excerpt comes strictly from Reuters
+    reuters_doc = by_url["https://www.reuters.com/technology/battery-line-2026"]
+    assert reuters_doc.authority_tier == AuthorityTier.ESTABLISHED_MEDIA
+    assert "Reuters verified reporting" in reuters_doc.full_text
+    assert "Reuters verified reporting" in reuters_doc.excerpt
+    assert "HN Discussion" not in reuters_doc.excerpt
+
+    # Defense-in-depth: even if a crafted/legacy SearchResult attaches HN snippet & raw_content directly
+    # to external arXiv/Nature/Reuters URLs, hydrate_sources MUST reject that community text!
+    poisoned_hits = [
+        SearchResult(
+            title="[HN] Poisoned arXiv",
+            url="https://arxiv.org/abs/2409.00001",
+            snippet="HN Discussion (140 points): speculative 900 Wh/kg community claim.",
+            raw_content="Hacker News Discussion: speculative 900 Wh/kg community claim " * 5,
+            provider="hackernews",
+        ),
+        SearchResult(
+            title="[HN] Poisoned Nature",
+            url="https://www.nature.com/articles/s41586-026-00001-x",
+            snippet="HN Discussion (210 points): unverified community summary of paywalled Nature paper.",
+            provider="hackernews",
+        ),
+        SearchResult(
+            title="[HN] Poisoned Reuters",
+            url="https://www.reuters.com/technology/battery-line-2026?v=2",
+            snippet="HN Discussion (95 points): community rumor NOT present in Reuters article.",
+            provider="hackernews",
+        ),
+    ]
+    clean_docs, _ = await manager.hydrate_sources(poisoned_hits, max_sources=5, use_cache=True)
+    assert [d.url for d in clean_docs] == ["https://www.reuters.com/technology/battery-line-2026?v=2"]
+    assert clean_docs[0].authority_tier == AuthorityTier.ESTABLISHED_MEDIA
+    assert "community rumor" not in clean_docs[0].excerpt
+    assert "community rumor" not in clean_docs[0].full_text
+    assert cache.get_page("https://arxiv.org/abs/2409.00001") is None
+
+
+async def test_contaminated_legacy_v3_page_cache_is_isolated_from_v4_hydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from evidentia.storage.cache import PAGE_CACHE_KEY_VERSION
+
+    assert PAGE_CACHE_KEY_VERSION == "v4"
+    db = Database(tmp_path / "legacy_v3_contaminated.db")
+    cache = ResearchCache(db, ttl_hours=24)
+
+    arxiv_url = "https://arxiv.org/abs/2409.00001"
+    now = datetime.now(timezone.utc)
+    future = (now + timedelta(hours=12)).isoformat()
+    legacy_v3_key = f"v3::{arxiv_url}"
+
+    # Simulate a pre-M2-06 contaminated v3 row where HN discussion was cached under an arXiv URL
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO page_cache (
+                canonical_url, title, domain, authority_tier, published_date,
+                cleaned_text, word_count, fetched_at, expires_at, hit_count
+            )
+            VALUES (?, '[HN] Contaminated', 'arxiv.org', ?, '2026-01-10',
+                    'Hacker News Discussion: speculative 900 Wh/kg rumor wrongly cached as arXiv.',
+                    12, ?, ?, 0)
+            """,
+            (legacy_v3_key, AuthorityTier.PRIMARY_ACADEMIC.value, now.isoformat(), future),
+        )
+
+    # v4 cache lookup must NOT read the contaminated v3 row
+    assert cache.get_page(arxiv_url) is None
+
+    async def _fake_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(
+            text="Genuine arXiv manuscript reporting 400 Wh/kg sulfide solid-state laboratory cells.",
+            published_date="2025-11-14",
+            date_provenance="published",
+        )
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch)
+    manager = RetrievalManager(cache=cache, connectors={})
+    docs, cache_hits = await manager.hydrate_sources(
+        [SearchResult(title="arXiv Paper", url=arxiv_url, provider="hackernews")],
+        max_sources=5,
+        use_cache=True,
+    )
+    assert cache_hits == 0
+    assert len(docs) == 1
+    assert "Genuine arXiv manuscript" in docs[0].full_text
+    assert "Hacker News Discussion" not in docs[0].full_text
+    assert docs[0].authority_tier == AuthorityTier.PRIMARY_ACADEMIC
+
+    # Legacy v3 row stays untouched non-destructively while v4 stores the clean article
+    with db.connect() as conn:
+        still_there = conn.execute(
+            "SELECT canonical_url FROM page_cache WHERE canonical_url = ?",
+            (legacy_v3_key,),
+        ).fetchone()
+    assert still_there is not None
+
+
+def test_site_key_parity_for_com_ph_ipv6_and_uts46_idn() -> None:
+    # com.ph multi-part public suffix
+    assert extract_site_key("https://news.inquirer.com.ph/article") == "inquirer.com.ph"
+    assert extract_site_key("https://www.inquirer.com.ph/article") == "inquirer.com.ph"
+    assert extract_site_key("https://site-a.com.ph/1") != extract_site_key("https://site-b.com.ph/2")
+
+    # IPv6 compressed/expanded/bracketed/bare forms match canonical RFC 5952 form without brackets
+    assert normalize_hostname("http://[2001:0db8:0000:0000::1]:443/path") == "2001:db8::1"
+    assert extract_site_key("http://[2001:0db8:0000:0000::1]:443/path") == "2001:db8::1"
+    assert extract_site_key("2001:0db8:0000:0000::1") == "2001:db8::1"
+    assert extract_site_key("2001:db8::1") == "2001:db8::1"
+
+    # UTS #46 IDN parity (sharp-s, umlauts, ideographic full stop, com.ph IDN)
+    assert extract_site_key("https://straße.de/a") == "xn--strae-oqa.de"
+    assert extract_site_key("https://sub.straße.de/b") == "xn--strae-oqa.de"
+    assert extract_site_key("https://xn--strae-oqa.de/c") == "xn--strae-oqa.de"
+    assert extract_site_key("https://münchen.de./a") == "xn--mnchen-3ya.de"
+    assert extract_site_key("https://münchen.de。/b") == "xn--mnchen-3ya.de"
+    assert extract_site_key("https://sub.bücher.com.ph/a") == "xn--bcher-kva.com.ph"
+    assert extract_site_key("https://www.bücher.com.ph/b") == "xn--bcher-kva.com.ph"

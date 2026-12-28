@@ -444,7 +444,7 @@ def test_deterministic_clock_boundary_and_mixed_timezone_expiry_pruning(tmp_path
                 )
                 VALUES (?, ?, 'example.org', ?, '2026-01-01', 'Valid page content body.', 4, ?, ?, 5)
                 """,
-                (f"v3::https://example.org/{suffix}", f"Title {suffix}", AuthorityTier.GENERAL_WEB.value, created_iso, exp_iso),
+                (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/{suffix}", f"Title {suffix}", AuthorityTier.GENERAL_WEB.value, created_iso, exp_iso),
             )
 
     expected_expired = sum(1 for _, _, is_exp in boundary_cases if is_exp)
@@ -491,7 +491,7 @@ def test_bounded_pruning_and_amortized_write_housekeeping_under_populated_cache(
                 )
                 conn.execute(
                     "INSERT INTO page_cache VALUES (?, 'Old', 'example.org', ?, NULL, 'Expired text.', 2, ?, ?, 0)",
-                    (f"v3::https://example.org/{prefix}/exp/{i:04d}", AuthorityTier.GENERAL_WEB.value, created_iso, expired_iso),
+                    (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/{prefix}/exp/{i:04d}", AuthorityTier.GENERAL_WEB.value, created_iso, expired_iso),
                 )
             for i in range(valid_count):
                 conn.execute(
@@ -500,7 +500,7 @@ def test_bounded_pruning_and_amortized_write_housekeeping_under_populated_cache(
                 )
                 conn.execute(
                     "INSERT INTO page_cache VALUES (?, 'Fresh', 'example.org', ?, NULL, 'Fresh text.', 2, ?, ?, 2)",
-                    (f"v3::https://example.org/{prefix}/val/{i:04d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_iso),
+                    (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/{prefix}/val/{i:04d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_iso),
                 )
 
     _seed_rows(expired_count=350, valid_count=20, prefix="p1")
@@ -651,8 +651,8 @@ def test_pruning_never_deletes_concurrently_refreshed_cache_entry(tmp_path: Path
     fresh_iso = (t0 + timedelta(hours=24)).isoformat()
     created_iso = (t0 - timedelta(hours=2)).isoformat()
 
-    key_refreshed = "v3::https://example.org/refreshed"
-    key_expired = "v3::https://example.org/still-expired"
+    key_refreshed = f"{PAGE_CACHE_KEY_VERSION}::https://example.org/refreshed"
+    key_expired = f"{PAGE_CACHE_KEY_VERSION}::https://example.org/still-expired"
     with db.connect() as conn:
         for k in (key_refreshed, key_expired):
             conn.execute(
@@ -738,7 +738,7 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
             conn.executemany(
                 "INSERT INTO page_cache VALUES (?, 'T', 'example.org', ?, NULL, 'Body.', 1, ?, ?, 0)",
                 [
-                    (f"v3::https://example.org/{i:06d}", AuthorityTier.GENERAL_WEB.value, created_iso, expires_iso)
+                    (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/{i:06d}", AuthorityTier.GENERAL_WEB.value, created_iso, expires_iso)
                     for i in range(row_count)
                 ],
             )
@@ -746,7 +746,7 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
         conn.row_factory = sqlite3.Row
         try:
             if use_mid_after_cursor:
-                mid_pk = f"v3::https://example.org/{row_count // 2:06d}"
+                mid_pk = f"{PAGE_CACHE_KEY_VERSION}::https://example.org/{row_count // 2:06d}"
                 start_cursors = (None, (expires_iso, mid_pk))
                 plan = conn.execute(
                     "EXPLAIN QUERY PLAN SELECT canonical_url, expires_at FROM page_cache "
@@ -815,7 +815,7 @@ def test_mid_range_malformed_timestamp_pruned_by_clear_and_progressive_prune(tmp
             )
             conn.execute(
                 "INSERT INTO page_cache VALUES (?, 'Corrupt', 'example.org', ?, NULL, 'Corrupt body.', 2, ?, ?, 0)",
-                ("v3::https://example.org/corrupt-mid", AuthorityTier.GENERAL_WEB.value, created_iso, malformed_mid_iso),
+                (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/corrupt-mid", AuthorityTier.GENERAL_WEB.value, created_iso, malformed_mid_iso),
             )
 
     with db.connect() as conn:
@@ -826,7 +826,7 @@ def test_mid_range_malformed_timestamp_pruned_by_clear_and_progressive_prune(tmp
             )
             conn.execute(
                 "INSERT INTO page_cache VALUES (?, 'Valid', 'example.org', ?, NULL, 'Valid body.', 2, ?, ?, 1)",
-                (f"v3::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_future_iso),
+                (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_future_iso),
             )
     _insert_corrupt_pair()
 
@@ -866,11 +866,11 @@ def test_progressive_cursor_reaches_plus14_expired_row_behind_valid_rows(tmp_pat
         for i in range(25):
             conn.execute(
                 "INSERT INTO page_cache VALUES (?, 'Valid', 'example.org', ?, NULL, 'Valid body.', 2, ?, ?, 0)",
-                (f"v3::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_1h_iso),
+                (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_1h_iso),
             )
         conn.execute(
             "INSERT INTO page_cache VALUES (?, 'Expired +14', 'example.org', ?, NULL, 'Expired body.', 2, ?, ?, 0)",
-            ("v3::https://example.org/expired-plus14", AuthorityTier.GENERAL_WEB.value, created_iso, expired_plus14_iso),
+            (f"{PAGE_CACHE_KEY_VERSION}::https://example.org/expired-plus14", AuthorityTier.GENERAL_WEB.value, created_iso, expired_plus14_iso),
         )
 
     cache = ResearchCache(db, ttl_hours=24, clock=lambda: t0, auto_prune=False)
