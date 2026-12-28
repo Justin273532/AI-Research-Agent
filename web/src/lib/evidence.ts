@@ -175,15 +175,22 @@ const CONTINUATION_ABBREVIATIONS = new Set(["etc", "jr", "sr", "inc", "ltd", "co
 const DOTTED_INITIALISM_RE = /(?:^|[\s([{"'“‘])(?:[a-z]{1,2}\.){2,}$/i;
 const ALWAYS_MID_DOTTED_RE = /(?:^|[\s([{"'“‘])(?:e\.g|i\.e)\.$/i;
 const ET_AL_RE = /(?:^|[\s([{"'“‘])et\s+al\.$/i;
+const TITLE_INITIAL_RE = /(?:^|[\s([{"'“‘])(?:dr|mr|mrs|ms|prof)\.\s+[A-Z]\.$/;
 
-function isAbbreviationPeriod(prefixWithDot: string, nextNonSpace: string): boolean {
-  if (ALWAYS_MID_DOTTED_RE.test(prefixWithDot) || ET_AL_RE.test(prefixWithDot)) {
+function isAbbreviationPeriod(prefixWithDot: string, afterDot: string): boolean {
+  const nextNonSpace = afterDot[0] || "";
+  if (ALWAYS_MID_DOTTED_RE.test(prefixWithDot) || ET_AL_RE.test(prefixWithDot) || TITLE_INITIAL_RE.test(prefixWithDot)) {
+    return true;
+  }
+  // Chained initials like "J. R. Smith"
+  if (/(?:^|[\s([{"'“‘])[A-Z]\.$/.test(prefixWithDot) && /^[A-Z]\./.test(afterDot)) {
     return true;
   }
   const wordMatch = prefixWithDot.match(/(?:^|[\s([{"'“‘])([a-z]{1,8})\.$/i);
   if (wordMatch) {
     const word = wordMatch[1].toLowerCase();
     if (NON_TERMINAL_ABBREVIATIONS.has(word)) return true;
+    if (word === "p" && /^\d/.test(afterDot)) return true;
     if (CONTINUATION_ABBREVIATIONS.has(word)) {
       return Boolean(nextNonSpace) && /^[a-z0-9,;)\]]/.test(nextNonSpace);
     }
@@ -211,8 +218,7 @@ export function sentenceBefore(text: string, index: number): string {
     if ((ch === "." || ch === "!" || ch === "?") && /\s/.test(before[i + 1] || "")) {
       if (ch === ".") {
         const afterDot = before.slice(i + 1).trimStart();
-        const nextNonSpace = afterDot[0] || "";
-        if (isAbbreviationPeriod(before.slice(0, i + 1), nextNonSpace)) {
+        if (isAbbreviationPeriod(before.slice(0, i + 1), afterDot)) {
           continue;
         }
       }
