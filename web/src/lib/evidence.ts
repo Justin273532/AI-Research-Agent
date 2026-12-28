@@ -386,7 +386,7 @@ export function resolveReceiptProvenance(
   }
   if (claim.receipt_source === "excerpt") {
     const span = excerpt ? findQuoteSpan(excerpt, claim.verbatim_quote, excerptSpans) : null;
-    return { provenance: "excerpt", span };
+    return span ? { provenance: "excerpt", span } : { provenance: "none", span: null };
   }
 
   // Legacy saved report without explicit `receipt_source`: infer conservatively without upgrading.
