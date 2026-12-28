@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import httpx
 
-from evidentia.models.schemas import SearchResult
+from evidentia.models.schemas import DateProvenance, SearchResult
 from evidentia.retrieval.base import BaseSearchConnector
+from evidentia.retrieval.extractor import normalize_date
 
 
 class TavilyConnector(BaseSearchConnector):
@@ -39,13 +40,16 @@ class TavilyConnector(BaseSearchConnector):
             url = item.get("url")
             if not url:
                 continue
+            published = normalize_date(item.get("published_date"))
+            date_provenance: DateProvenance = "published" if published else "unknown"
             results.append(
                 SearchResult(
                     title=item.get("title") or url,
                     url=url,
                     snippet=item.get("content") or "",
                     provider=self.name,
-                    published_date=item.get("published_date"),
+                    published_date=published,
+                    date_provenance=date_provenance,
                     score=float(item.get("score") or 0.0),
                     raw_content=item.get("raw_content"),
                 )

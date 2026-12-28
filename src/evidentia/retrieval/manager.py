@@ -6,14 +6,18 @@ import asyncio
 import time
 
 from evidentia.config import Settings
-from evidentia.models.schemas import SearchResult, SourceDocument
+from evidentia.models.schemas import DateProvenance, SearchResult, SourceDocument
 from evidentia.retrieval.base import (
     BaseSearchConnector,
     classify_authority_tier,
     extract_domain,
     is_safe_http_url,
 )
-from evidentia.retrieval.extractor import MAX_PAGE_CHARS, fetch_and_extract_page, normalize_date
+from evidentia.retrieval.extractor import (
+    MAX_PAGE_CHARS,
+    fetch_and_extract_page,
+    select_preferred_date,
+)
 from evidentia.retrieval.specialist import ArxivConnector, HackerNewsConnector, WikipediaConnector
 from evidentia.retrieval.web_search import DuckDuckGoConnector, TavilyConnector
 from evidentia.security import redact_secrets, sanitize_untrusted_text
@@ -235,7 +239,9 @@ class RetrievalManager:
                 tier = classify_authority_tier(hit.url, hit.provider)
                 from_cache = False
                 full_text = ""
-                published_date = normalize_date(hit.published_date) or hit.published_date
+                date_candidates: list[tuple[str | None, DateProvenance | None]] = [
+                    (hit.published_date, hit.date_provenance)
+                ]
 
                 if use_cache:
                     try:
@@ -246,7 +252,9 @@ class RetrievalManager:
                         cached_text = (cached_page.get("cleaned_text") or "").strip()
                         if len(cached_text) >= MIN_USABLE_TEXT_CHARS:
                             full_text = cached_text
-                            published_date = published_date or cached_page.get("published_date")
+                            date_candidates.append(
+                                (cached_page.get("published_date"), cached_page.get("date_provenance"))
+                            )
                             from_cache = True
 
                 snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
@@ -269,12 +277,13 @@ class RetrievalManager:
                         except Exception:
                             page = None
                         if page is not None:
-                            published_date = published_date or page.published_date
+                            date_candidates.append((page.published_date, page.date_provenance))
                             page_text = (page.text or "").strip()
                             if len(page_text) >= MIN_USABLE_TEXT_CHARS and len(page_text) > len(snippet_text):
                                 full_text = page_text
                                 cacheable = True
 
+                    resolved_date = select_preferred_date(date_candidates)
                     if use_cache and cacheable and full_text:
                         try:
                             await asyncio.to_thread(
@@ -284,11 +293,17 @@ class RetrievalManager:
                                 domain=domain,
                                 authority_tier=tier,
                                 cleaned_text=full_text,
-                                published_date=published_date,
+                                published_date=resolved_date.date,
+                                date_provenance=resolved_date.provenance,
                             )
                         except Exception:
                             # Keep the fetched evidence even if a transient cache write fails.
                             pass
+                else:
+                    resolved_date = select_preferred_date(date_candidates)
+
+                published_date = resolved_date.date
+                date_provenance = resolved_date.provenance
 
                 if full_text:
                     if snippet_text:
@@ -316,6 +331,7 @@ class RetrievalManager:
                     provider=hit.provider,
                     authority_tier=tier,
                     published_date=published_date,
+                    date_provenance=date_provenance,
                     excerpt=excerpt,
                     full_text=full_text[:MAX_PAGE_CHARS],
                     from_cache=from_cache,
