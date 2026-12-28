@@ -949,3 +949,150 @@ async def test_slow_commit_never_blocks_event_loop_heartbeat_during_cancel(
     assert cancel_won is True
     assert ctrl.is_cancelled is True
     assert ctrl.is_committed is False
+
+
+async def test_double_cancellation_during_inflight_commit_resolves_definitively(
+    tmp_path: Path,
+) -> None:
+    """Cancelling a pipeline task twice during an in-flight COMMIT must still settle consistently."""
+    # --- Case 1: In-flight slow COMMIT succeeds under double cancellation -> returns report ---
+    db = Database(tmp_path / "double_cancel_commit.db")
+    settings = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "double_cancel_commit.db"))
+    store = TraceStore(db)
+
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    orig_save = store.save_report
+
+    def _held_commit_save(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            def _slow_tx() -> None:
+                commit_entered.set()
+                release_commit.wait(timeout=5.0)
+                commit_tx()
+
+            assert commit_gate is not None
+            return commit_gate(_slow_tx)
+
+        return orig_save(report, commit_gate=_wrapped_gate)
+
+    store.save_report = _held_commit_save  # type: ignore[method-assign]
+
+    class _InstantLLM(BaseLLMProvider):
+        name = "instant"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2) -> LLMResponse:
+            return LLMResponse(text=_make_stage_payload(system_prompt), provider=self.name, model=self.model)
+
+    class _InstantSearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return [
+                SearchResult(
+                    title="Solid Source",
+                    url="https://example.org/double-cancel",
+                    snippet="Solid summary.",
+                    provider=self.name,
+                    raw_content="Laboratory cells achieved 400 Wh/kg in controlled tests. " * 6,
+                )
+            ]
+
+    pipeline = ResearchPipeline(
+        settings=settings,
+        router=LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        ),
+        retrieval=RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _InstantSearch()}),
+        trace_store=store,
+    )
+
+    run_task = asyncio.create_task(
+        pipeline.run(
+            "Double cancellation during commit",
+            depth="quick",
+            use_cache=False,
+            enable_skeptic=False,
+            run_id="run_dblcom01",
+        )
+    )
+    assert await asyncio.to_thread(commit_entered.wait, 5.0)
+
+    # Deliver TWO cancellations while COMMIT is in flight (plus a third for good measure)
+    run_task.cancel()
+    await asyncio.sleep(0.01)
+    assert not run_task.done()
+    run_task.cancel()
+    await asyncio.sleep(0.01)
+    assert not run_task.done()
+    run_task.cancel()
+    await asyncio.sleep(0.01)
+
+    release_commit.set()
+    returned_report = await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert returned_report.run_id == "run_dblcom01"
+    saved = store.get_report("run_dblcom01")
+    assert saved is not None
+    assert saved.run_id == "run_dblcom01"
+
+    # --- Case 2: In-flight COMMIT fails & rolls back under double cancellation -> raises CancelledError ---
+    db2 = Database(tmp_path / "double_cancel_rollback.db")
+    settings2 = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "double_cancel_rollback.db"))
+    store2 = TraceStore(db2)
+
+    commit_entered_2 = threading.Event()
+    release_commit_2 = threading.Event()
+    orig_save_2 = store2.save_report
+
+    def _failing_commit_save(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            def _fail_tx() -> None:
+                commit_entered_2.set()
+                release_commit_2.wait(timeout=5.0)
+                raise RuntimeError("simulated SQLite commit failure")
+
+            assert commit_gate is not None
+            return commit_gate(_fail_tx)
+
+        return orig_save_2(report, commit_gate=_wrapped_gate)
+
+    store2.save_report = _failing_commit_save  # type: ignore[method-assign]
+    pipeline2 = ResearchPipeline(
+        settings=settings2,
+        router=LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        ),
+        retrieval=RetrievalManager(cache=ResearchCache(db2), connectors={"duckduckgo": _InstantSearch()}),
+        trace_store=store2,
+    )
+
+    run_task_2 = asyncio.create_task(
+        pipeline2.run(
+            "Double cancellation during failing commit",
+            depth="quick",
+            use_cache=False,
+            enable_skeptic=False,
+            run_id="run_dblrb002",
+        )
+    )
+    assert await asyncio.to_thread(commit_entered_2.wait, 5.0)
+
+    run_task_2.cancel()
+    await asyncio.sleep(0.01)
+    run_task_2.cancel()
+    await asyncio.sleep(0.01)
+
+    release_commit_2.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task_2, timeout=2.0)
+
+    assert store2.get_report("run_dblrb002") is None
+    assert store2.get_steps("run_dblrb002") == []
