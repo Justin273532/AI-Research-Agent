@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { findQuoteSpan, locateQuotes, tokenizeWithSpans, overallEvidence, evidenceFromSummary } from "../src/lib/evidence.ts";
+import { extractSiteKey, findQuoteSpan, locateQuotes, tokenizeWithSpans, overallEvidence, evidenceFromSummary } from "../src/lib/evidence.ts";
 import { loadCurrentReport, StreamGeneration } from "../src/lib/run-state.ts";
 import { subscribeResearchStream } from "../src/lib/api.ts";
 
@@ -74,6 +74,37 @@ test("strong evidence requires verified cross-domain support", () => {
   assert.equal(overallEvidence(report([true, true], ["a", "b"], false)).level, "moderate");
   assert.equal(overallEvidence(report([true, true], ["a", "b"])).level, "strong");
   assert.notEqual(evidenceFromSummary(.95, 2).label, "Strong evidence");
+});
+
+test("extractSiteKey and overallEvidence do not treat subdomains or port variants as independent sites", () => {
+  assert.equal(extractSiteKey("docs.python.org:443"), "python.org");
+  assert.equal(extractSiteKey("DOCS.PYTHON.ORG"), "python.org");
+  assert.equal(extractSiteKey("blog.example.com"), "example.com");
+  assert.equal(extractSiteKey("docs.example.com"), "example.com");
+  assert.equal(extractSiteKey("news.bbc.co.uk"), "bbc.co.uk");
+  assert.equal(extractSiteKey("www.bbc.co.uk"), "bbc.co.uk");
+  assert.equal(extractSiteKey("oxford.ac.uk"), "oxford.ac.uk");
+  assert.equal(extractSiteKey("cambridge.ac.uk"), "cambridge.ac.uk");
+  assert.equal(extractSiteKey("unknown"), "");
+  assert.equal(extractSiteKey("docs.python.org:99999"), "");
+
+  // Distinct subdomains, case variants, or explicit ports of one site cannot trigger "Strong evidence"
+  const subdomainEv = overallEvidence(report([true, true], ["blog.example.com", "docs.example.com"]));
+  assert.equal(subdomainEv.level, "moderate");
+  assert.match(subdomainEv.reason, /1 independent site/);
+
+  const portEv = overallEvidence(report([true, true], ["docs.python.org:443", "DOCS.PYTHON.ORG"]));
+  assert.equal(portEv.level, "moderate");
+  assert.match(portEv.reason, /1 independent site/);
+
+  const bbcEv = overallEvidence(report([true, true], ["news.bbc.co.uk", "www.bbc.co.uk"]));
+  assert.equal(bbcEv.level, "moderate");
+  assert.match(bbcEv.reason, /1 independent site/);
+
+  // Distinct organizations under multi-part public suffixes remain independent
+  const multiOrgEv = overallEvidence(report([true, true], ["oxford.ac.uk", "cambridge.ac.uk"]));
+  assert.equal(multiOrgEv.level, "strong");
+  assert.match(multiOrgEv.reason, /2 independent sites/);
 });
 
 test("a delayed report cannot overwrite a newer route", async () => {
