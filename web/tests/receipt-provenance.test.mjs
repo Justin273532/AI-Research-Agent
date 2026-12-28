@@ -111,9 +111,13 @@ test("resolveReceiptProvenance distinguishes full_text, excerpt, legacy, and unv
   });
   assert.deepEqual(resolveReceiptProvenance(unverifiedClaim, source), { provenance: "none", span: null });
 
-  // 5. Legacy claim (without receipt_source) infers actual backing source honestly without upgrading
+  // 5. Legacy claim (without receipt_source):
+  // - If quote is in `full_text`, provenance is parked as `saved_text` (unknown), never upgraded to `full_text`.
+  // - If quote is ONLY in `excerpt`, provenance is unambiguously `excerpt`.
   const legacyFull = makeClaim({ claim_id: "C5", receipt_source: undefined });
-  assert.equal(resolveReceiptProvenance(legacyFull, source).provenance, "full_text");
+  const legacyFullRes = resolveReceiptProvenance(legacyFull, source);
+  assert.equal(legacyFullRes.provenance, "saved_text");
+  assert.ok(legacyFullRes.span !== null);
 
   const legacyExcerpt = makeClaim({
     claim_id: "C6",
@@ -129,22 +133,31 @@ test("resolveReceiptProvenance distinguishes full_text, excerpt, legacy, and unv
   });
   assert.deepEqual(resolveReceiptProvenance(legacyUnverified, source), { provenance: "none", span: null });
 
-  // 6. Legacy saved source where old fallback copied snippet verbatim into full_text (full_text === excerpt)
-  // must be treated conservatively as excerpt-only, never upgraded to full_text.
-  const identicalSnippet = "Independent audit confirmed pack costs fell below $75/kWh in Q1 trials.";
-  const legacyIdenticalSource = makeSource({
-    full_text: identicalSnippet,
-    excerpt: identicalSnippet,
+  // 6. Legacy >450-char snippet fallback where old manager wrote `excerpt = snippet.slice(0, 450)`
+  // and `full_text = snippet` (620+ chars) with the verified quote past offset 450:
+  // must NOT be misclassified as `full_text`; provenance is parked as `saved_text` with highlight preserved!
+  const legacyLead =
+    "Legacy search summary opening describing solid-state electrolyte benchmarks across pilot programs " +
+    "with detailed laboratory cycling notes ".repeat(12);
+  assert.ok(legacyLead.length > 520);
+  const tailQuote = "independent audit confirmed pack costs fell below $75/kWh in Q1 trials";
+  const legacySnippet620 = `${legacyLead}and ${tailQuote}.`;
+  assert.ok(legacySnippet620.length > 600);
+  const legacyLongFallbackSource = makeSource({
+    full_text: legacySnippet620,
+    excerpt: legacySnippet620.slice(0, 450),
   });
-  const legacyIdenticalClaim = makeClaim({
+  assert.ok(legacySnippet620.indexOf(tailQuote) > 520);
+  const legacyLongClaim = makeClaim({
     claim_id: "C8",
-    verbatim_quote: "independent audit confirmed pack costs fell below $75/kWh in Q1 trials",
+    verbatim_quote: tailQuote,
     quote_verified: true,
     receipt_source: undefined,
   });
-  const legacyIdenticalRes = resolveReceiptProvenance(legacyIdenticalClaim, legacyIdenticalSource);
-  assert.equal(legacyIdenticalRes.provenance, "excerpt");
-  assert.ok(legacyIdenticalRes.span !== null);
+  const legacyLongRes = resolveReceiptProvenance(legacyLongClaim, legacyLongFallbackSource);
+  assert.equal(legacyLongRes.provenance, "saved_text");
+  assert.ok(legacyLongRes.span !== null);
+  assert.equal(legacySnippet620.slice(...legacyLongRes.span), tailQuote);
 });
 
 test("sentenceBefore preserves common abbreviations while respecting real sentence boundaries and cap", () => {
@@ -315,19 +328,30 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
   assert.match(excerptOnlyHtml, /Only a search excerpt was saved for this source/);
   assert.match(excerptOnlyHtml, /data-claim-id="C2"/);
 
-  // Legacy saved report with identical full_text and excerpt (no receipt_source) renders conservatively
-  // as excerpt-only and never shows Quote confirmed (full text).
-  const legacySnippet = "Pilot pack costs dropped below $75/kWh in manufacturing audits.";
-  const legacyIdenticalReport = {
+  // Legacy >450-char snippet fallback (full_text = 620+ chars, excerpt = first 450 chars,
+  // quote at offset >520, receipt_source omitted) renders provenance as unknown ("saved text")
+  // WITHOUT misclaiming full text and WITHOUT dropping the highlight!
+  const legacy620Lead =
+    "Legacy search summary opening describing solid-state electrolyte benchmarks across pilot programs " +
+    "with detailed laboratory cycling notes ".repeat(12);
+  const legacyTailQuote = "pilot pack costs dropped below $75/kWh in manufacturing audits";
+  const legacySnippet620 = `${legacy620Lead}and ${legacyTailQuote}.`;
+  assert.ok(legacySnippet620.indexOf(legacyTailQuote) > 520);
+  const legacy620Report = {
     ...report,
-    sources: [makeSource({ full_text: legacySnippet, excerpt: legacySnippet })],
+    sources: [
+      makeSource({
+        full_text: legacySnippet620,
+        excerpt: legacySnippet620.slice(0, 450),
+      }),
+    ],
     evidence_graph: {
       ...report.evidence_graph,
       claims: [
         makeClaim({
           claim_id: "C9",
           statement: "Pilot pack costs dropped below $75/kWh.",
-          verbatim_quote: "pilot pack costs dropped below $75/kWh in manufacturing audits",
+          verbatim_quote: legacyTailQuote,
           quote_verified: true,
           receipt_source: undefined,
         }),
@@ -336,17 +360,18 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
   };
   const legacyHtml = renderToStaticMarkup(
     React.createElement(SourceDrawer, {
-      report: legacyIdenticalReport,
+      report: legacy620Report,
       selectedSourceId: "S1",
       selectedClaimId: "C9",
       onSelect: () => {},
     })
   );
-  assert.match(legacyHtml, /Quote confirmed \(excerpt only\)/);
+  assert.match(legacyHtml, /Quote confirmed \(saved text · provenance unknown\)/);
   assert.doesNotMatch(legacyHtml, /Quote confirmed \(full text\)/);
-  assert.match(legacyHtml, /data-receipt-section="excerpt"/);
+  assert.match(legacyHtml, /data-receipt-section="saved_text"/);
   assert.doesNotMatch(legacyHtml, /data-receipt-section="full_text"/);
-  assert.match(legacyHtml, /identical excerpt and page text fields/);
+  assert.match(legacyHtml, /Saved source text \(provenance unknown\)/);
+  assert.match(legacyHtml, /Highlighted in saved text below/);
   assert.match(legacyHtml, /data-claim-id="C9"/);
 
   // Unverified claim whose quote text exists in full_text (e.g. altered figure in statement)
