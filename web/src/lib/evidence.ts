@@ -28,6 +28,7 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   "com.tw", "org.tw", "gov.tw", "edu.tw",
   "com.hk", "org.hk", "gov.hk", "edu.hk",
   "co.id", "or.id", "go.id", "ac.id", "sch.id", "web.id",
+  "com.ph", "org.ph", "net.ph", "gov.ph", "edu.ph",
   "com.tr", "org.tr", "gov.tr", "edu.tr",
   "com.ar", "org.ar", "gov.ar", "edu.ar",
   "com.pl", "org.pl", "gov.pl", "edu.pl",
@@ -48,11 +49,19 @@ export function extractSiteKey(domainOrUrl: string | null | undefined): string {
   let host = "";
   try {
     const hasScheme = raw.includes("://");
-    const parsed = new URL(hasScheme ? raw : `http://${raw}`);
+    let target = raw;
+    if (!hasScheme) {
+      const colonCount = (raw.match(/:/g) || []).length;
+      target = !raw.startsWith("[") && colonCount >= 2 ? `http://[${raw}]` : `http://${raw}`;
+    }
+    const parsed = new URL(target);
     if (hasScheme && parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
     host = parsed.hostname.toLowerCase();
   } catch {
     return "";
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
   }
   if (host.endsWith(".")) host = host.slice(0, -1);
   if (!host || host === "unknown" || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {

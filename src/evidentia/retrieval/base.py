@@ -90,6 +90,7 @@ _MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset({
     "com.tw", "org.tw", "gov.tw", "edu.tw",
     "com.hk", "org.hk", "gov.hk", "edu.hk",
     "co.id", "or.id", "go.id", "ac.id", "sch.id", "web.id",
+    "com.ph", "org.ph", "net.ph", "gov.ph", "edu.ph",
     "com.tr", "org.tr", "gov.tr", "edu.tr",
     "com.ar", "org.ar", "gov.ar", "edu.ar",
     "com.pl", "org.pl", "gov.pl", "edu.pl",
@@ -116,17 +117,41 @@ def _matches_domain(domain: str, candidates: tuple[str, ...]) -> bool:
     return any(domain == d or domain.endswith(f".{d}") for d in candidates)
 
 
+def _to_ascii_idna(host: str) -> str | None:
+    """Convert non-ASCII hostname using UTS #46 IDNA (matching WHATWG URL / browsers)."""
+    try:
+        import idna  # type: ignore
+
+        return idna.encode(host, uts46=True).decode("ascii").lower()
+    except ImportError:
+        try:
+            return host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+    except Exception:
+        return None
+
+
 def normalize_hostname(url_or_host: str) -> str:
     """Extract a normalized lowercase hostname without port, userinfo, or trailing FQDN dot.
 
+    IPv6 literals are returned in canonical RFC 5952 compressed form without brackets, and
+    non-ASCII hostnames are normalized via UTS #46 IDNA for parity with WHATWG URL parsing.
     Does NOT alter resource-identity cache keys (handled separately by `canonicalize_url`).
     """
     raw = (url_or_host or "").strip()
     if not raw:
         return "unknown"
     has_scheme = "://" in raw
+    target = raw
+    if not has_scheme:
+        # Bare unbracketed IPv6 literal (e.g. `2001:db8::1`) must be bracketed before urlparse.
+        if ":" in raw and not raw.startswith("[") and raw.count(":") >= 2:
+            target = f"http://[{raw}]"
+        else:
+            target = f"http://{raw}"
     try:
-        parsed = urlparse(raw if has_scheme else f"http://{raw}")
+        parsed = urlparse(target)
         if has_scheme and parsed.scheme.lower() not in {"http", "https"}:
             return "unknown"
         port = parsed.port
@@ -140,15 +165,19 @@ def normalize_hostname(url_or_host: str) -> str:
     host = host.strip().lower()
     if _INVALID_HOST_CHARS_RE.search(host):
         return "unknown"
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if not host.isascii():
+        converted = _to_ascii_idna(host)
+        if not converted:
+            return "unknown"
+        host = converted
     if host.endswith("."):
         host = host[:-1]
     if not host or host.startswith(".") or host.endswith(".") or ".." in host:
         return "unknown"
-    if not host.isascii():
-        try:
-            host = host.encode("idna").decode("ascii").lower()
-        except UnicodeError:
-            return "unknown"
     return host
 
 
