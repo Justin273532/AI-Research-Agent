@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from evidentia.api.demo_data import build_demo_report
-from evidentia.cancellation import cancellation_scope
+from evidentia.cancellation import RunCancelController, cancellation_scope
 from evidentia.config import Settings, get_settings
 from evidentia.engine.context import today_iso
 from evidentia.engine.pipeline import ResearchPipeline
@@ -235,7 +235,8 @@ class LiveRun:
         self.error: str | None = None
         self.events: list[dict[str, Any]] = []
         self.task: asyncio.Task[Any] | None = None
-        self.cancel_event = threading.Event()
+        self.cancel_controller = RunCancelController()
+        self.cancel_event = self.cancel_controller.event
         self.cancel_requested = False
         self.started_at = time.time()
         self.updated_at = _monotonic()
@@ -249,9 +250,13 @@ class LiveRun:
     def changed(self) -> asyncio.Event:
         return self._changed
 
-    def request_cancel(self) -> None:
+    def request_cancel(self) -> bool:
+        if self.is_terminal:
+            return False
+        if not self.cancel_controller.request_cancel():
+            return False
         self.cancel_requested = True
-        self.cancel_event.set()
+        return True
 
     def push(self, event: ProgressEvent) -> bool:
         if self.is_terminal:
@@ -634,7 +639,7 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
     secrets = _configured_secrets(settings)
 
     def _record_cancelled() -> None:
-        if live.is_terminal:
+        if live.is_terminal or live.cancel_controller.is_committed:
             return
         live.request_cancel()
         live.push(
@@ -648,22 +653,20 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
         live.finish("cancelled")
 
     async def _run_job() -> None:
-        pipeline: ResearchPipeline | None = None
-
         async def _push(ev: ProgressEvent) -> None:
-            if live.cancel_requested or live.is_terminal:
+            if (live.cancel_requested and not live.cancel_controller.is_committed) or live.is_terminal:
                 return
             live.push(ev)
 
         try:
-            if live.cancel_requested or live.cancel_event.is_set():
+            if live.cancel_requested or live.cancel_controller.is_cancelled:
                 _record_cancelled()
                 return
             pipeline = await asyncio.to_thread(ResearchPipeline.from_settings, settings)
-            if live.cancel_requested or live.cancel_event.is_set():
+            if live.cancel_requested or live.cancel_controller.is_cancelled:
                 _record_cancelled()
                 return
-            with cancellation_scope(live.cancel_event):
+            with cancellation_scope(live.cancel_controller):
                 await pipeline.run(
                     req.topic,
                     depth=req.depth,
@@ -672,26 +675,23 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
                     on_progress=_push,
                     run_id=run_id,
                 )
-            if live.cancel_requested or live.cancel_event.is_set():
+            if live.cancel_controller.is_committed:
+                live.finish("completed")
+                return
+            if live.cancel_requested or live.cancel_controller.is_cancelled:
                 _record_cancelled()
-                trace_store = getattr(pipeline, "trace_store", None)
-                if trace_store is not None:
-                    try:
-                        await asyncio.to_thread(trace_store.delete_run, run_id)
-                    except BaseException:
-                        pass
                 return
             live.finish("completed")
         except asyncio.CancelledError:
-            _record_cancelled()
-            trace_store = getattr(pipeline, "trace_store", None)
-            if trace_store is not None:
-                try:
-                    await asyncio.to_thread(trace_store.delete_run, run_id)
-                except BaseException:
-                    pass
+            if live.cancel_controller.is_committed:
+                live.finish("completed")
+            else:
+                _record_cancelled()
         except Exception as exc:
-            if live.cancel_requested or live.cancel_event.is_set() or live.is_terminal:
+            if live.cancel_controller.is_committed:
+                live.finish("completed")
+                return
+            if live.cancel_requested or live.cancel_controller.is_cancelled or live.is_terminal:
                 _record_cancelled()
                 return
             safe_err = redact_secrets(str(exc), secrets)[:400]
@@ -745,7 +745,20 @@ async def cancel_research(run_id: str) -> dict[str, str]:
         raise HTTPException(status_code=404, detail="No active research run with this id")
     if live.is_terminal:
         return {"run_id": run_id, "status": live.status}
-    live.request_cancel()
+    if not live.request_cancel():
+        if live.cancel_controller.is_committed and not live.is_terminal:
+            if not any(ev.get("event_type") == "run_complete" for ev in live.events):
+                live.push(
+                    ProgressEvent(
+                        run_id=run_id,
+                        event_type="run_complete",
+                        stage="complete",
+                        message=f"Research complete ({run_id})",
+                        payload={"run_id": run_id},
+                    )
+                )
+            live.finish("completed")
+        return {"run_id": run_id, "status": live.status}
     if live.task is None:
         live.push(
             ProgressEvent(
