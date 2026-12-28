@@ -401,4 +401,74 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
   assert.match(unverifiedFullHtml, /Unverified passage shown in full text below/);
   assert.match(unverifiedFullHtml, /Solid highlights mark verified quotes; dashed amber highlights mark unverified passages/);
   assert.match(unverifiedFullHtml, /is-unverified/);
+
+  // Intro extract vs search snippet provenance must stay visibly distinct in both source list and reader
+  const introSource = makeSource({
+    source_id: "S1",
+    title: "Solid-state battery — Wikipedia",
+    provider: "wikipedia",
+    full_text: "",
+    excerpt: "Article intro notes pilot pack costs dropped below $75/kWh in manufacturing audits.",
+    content_kind: "intro_extract",
+  });
+  const snippetSource = makeSource({
+    source_id: "S2",
+    title: "EV battery — Wikipedia",
+    provider: "wikipedia",
+    full_text: "",
+    excerpt: "Search snippet mentions pilot pack costs dropped below $75/kWh in manufacturing audits.",
+    content_kind: "search_snippet",
+  });
+  const snippetClaim = makeClaim({
+    claim_id: "C11",
+    source_id: "S2",
+    verbatim_quote: "pilot pack costs dropped below $75/kWh in manufacturing audits",
+    quote_verified: true,
+    receipt_source: "excerpt",
+  });
+  const introVsSnippetReport = {
+    ...report,
+    sources: [introSource, snippetSource],
+    evidence_graph: { ...report.evidence_graph, claims: [c2, snippetClaim] },
+  };
+
+  const listHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: introVsSnippetReport,
+      selectedSourceId: null,
+      selectedClaimId: null,
+      onSelect: () => {},
+    })
+  );
+  assert.match(listHtml, /· Intro extract/);
+  assert.match(listHtml, /· Search snippet/);
+
+  const introReaderHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: introVsSnippetReport,
+      selectedSourceId: "S1",
+      selectedClaimId: "C2",
+      onSelect: () => {},
+    })
+  );
+  assert.match(introReaderHtml, /Intro extract/);
+  assert.match(introReaderHtml, /Quote confirmed \(intro extract\)/);
+  assert.match(introReaderHtml, /Article intro extract \(partial\)/);
+  assert.match(introReaderHtml, /Highlighted in intro extract below/);
+  assert.doesNotMatch(introReaderHtml, /Search excerpt \(partial snippet\)/);
+  assert.doesNotMatch(introReaderHtml, /Quote confirmed \(full text\)/);
+
+  const snippetReaderHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: introVsSnippetReport,
+      selectedSourceId: "S2",
+      selectedClaimId: "C11",
+      onSelect: () => {},
+    })
+  );
+  assert.match(snippetReaderHtml, /Search snippet/);
+  assert.match(snippetReaderHtml, /Quote confirmed \(excerpt only\)/);
+  assert.match(snippetReaderHtml, /Search excerpt \(partial snippet\)/);
+  assert.doesNotMatch(snippetReaderHtml, /Article intro extract \(partial\)/);
+  assert.doesNotMatch(snippetReaderHtml, /Quote confirmed \(intro extract\)/);
 });

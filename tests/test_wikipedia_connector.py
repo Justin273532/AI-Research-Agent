@@ -344,3 +344,197 @@ async def test_wikipedia_intro_extract_stays_excerpt_only_when_full_page_fetch_f
     assert len(claims) == 1
     assert claims[0].quote_verified is True
     assert claims[0].receipt_source == "excerpt"
+    assert doc.content_kind == "intro_extract"
+
+
+async def test_wikipedia_http_200_maxlag_error_does_not_trigger_fallback_requests() -> None:
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        params = dict(request.url.params)
+        if params.get("list") == "search":
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "search": [
+                            {"pageid": 1, "title": "Topic A", "snippet": "Snippet A <span class='searchmatch'>hit</span>."},
+                            {"pageid": 2, "title": "Topic B", "snippet": "Snippet B hit."},
+                            {"pageid": 3, "title": "Topic C", "snippet": "Snippet C hit."},
+                        ]
+                    }
+                },
+            )
+        # MediaWiki frequently returns HTTP 200 with an API-level maxlag error body
+        return httpx.Response(
+            200,
+            json={"error": {"code": "maxlag", "info": "Waiting for db: 5 seconds lagged."}},
+        )
+
+    connector = WikipediaConnector(transport=httpx.MockTransport(handler))
+    results = await connector.search("lagged query", max_results=3)
+
+    assert call_count == 2  # 1 search + 1 maxlag batch error; ZERO fallback amplification
+    assert len(results) == 3
+    assert [r.snippet for r in results] == ["Snippet A hit.", "Snippet B hit.", "Snippet C hit."]
+    assert all(r.content_kind == "search_snippet" and r.raw_content is None for r in results)
+
+    # list=search HTTP 200 API error raises explicitly rather than returning silent empty success
+    def search_error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": {"code": "maxlag", "info": "Waiting for lag"}})
+
+    err_connector = WikipediaConnector(transport=httpx.MockTransport(search_error_handler))
+    with pytest.raises(RuntimeError, match="maxlag"):
+        await err_connector.search("lagged query", max_results=3)
+
+
+async def test_legacy_v2_search_and_page_caches_cannot_fabricate_wikipedia_full_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from evidentia.api.demo_data import build_demo_report
+    from evidentia.engine.synthesizer import render_report_markdown
+    from evidentia.models.schemas import AuthorityTier
+
+    db = Database(tmp_path / "legacy_wiki_cache.db")
+    cache = ResearchCache(db, ttl_hours=24)
+    url = "https://en.wikipedia.org/wiki/Solid-state_battery"
+    intro_text = (
+        "A solid-state battery uses solid electrodes and a solid electrolyte, instead of liquid or polymer gel "
+        "electrolytes found in lithium-ion batteries. Prototype cells have demonstrated 400 Wh/kg in laboratory tests."
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    future_iso = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+
+    # Seed BOTH legacy v2 search_cache (pre-M2-02 Wikipedia hit with raw_content and content_kind=None)
+    # and legacy v2:: page_cache (pre-M2-02 Wikipedia intro cached as full_text)
+    legacy_search_key = hashlib.sha256(b"v2::wikipedia::solid-state battery::3").hexdigest()
+    legacy_search_payload = json.dumps([
+        {
+            "title": "Solid-state battery — Wikipedia",
+            "url": url,
+            "snippet": intro_text[:120],
+            "provider": "wikipedia",
+            "raw_content": intro_text,
+            "score": 0.75,
+        }
+    ])
+    legacy_page_key = f"v2::{url}"
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO search_cache (cache_key, provider, normalized_query, results_json, created_at, expires_at, hit_count)
+            VALUES (?, 'wikipedia', 'solid-state battery', ?, ?, ?, 0)
+            """,
+            (legacy_search_key, legacy_search_payload, now_iso, future_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO page_cache (
+                canonical_url, title, domain, authority_tier, published_date,
+                cleaned_text, word_count, fetched_at, expires_at, hit_count
+            )
+            VALUES (?, 'Solid-state battery — Wikipedia', 'en.wikipedia.org', ?, NULL, ?, ?, ?, ?, 0)
+            """,
+            (legacy_page_key, AuthorityTier.ESTABLISHED_MEDIA.value, intro_text, len(intro_text.split()), now_iso, future_iso),
+        )
+
+    # 1. v3 cache lookups must ignore both legacy v2 rows WITHOUT deleting them
+    assert cache.get_search("wikipedia", "solid-state battery", 3) is None
+    assert cache.get_page(url) is None
+    with db.connect() as conn:
+        assert conn.execute("SELECT 1 FROM search_cache WHERE cache_key = ?", (legacy_search_key,)).fetchone() is not None
+        assert conn.execute("SELECT 1 FROM page_cache WHERE canonical_url = ?", (legacy_page_key,)).fetchone() is not None
+
+    # 2. End-to-end search_one -> hydrate_sources -> claim extraction must miss both legacy v2 caches,
+    #    fetch fresh v3 intro_extract results, never fabricate full_text, and preserve legacy rows.
+    async def _failed_fetch(_url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(text="", published_date=None)
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _failed_fetch)
+
+    def wiki_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if params.get("list") == "search":
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "search": [
+                            {"pageid": 1, "title": "Solid-state battery", "snippet": "Solid-state snippet."},
+                            {"pageid": 2, "title": "Lithium-ion battery", "snippet": "Lithium-ion search snippet fallback."},
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "query": {
+                    "pages": {
+                        "1": {
+                            "pageid": 1,
+                            "title": "Solid-state battery",
+                            "extract": intro_text,
+                            "fullurl": url,
+                        },
+                        "2": {"pageid": 2, "title": "Lithium-ion battery", "missing": ""},
+                    }
+                }
+            },
+        )
+
+    connector = WikipediaConnector(transport=httpx.MockTransport(wiki_handler), max_fallback_requests=0)
+    manager = RetrievalManager(cache=cache, connectors={"wikipedia": connector})
+
+    # First search_one misses legacy v2 search_cache and populates v3 search_cache
+    s_exec1 = await manager.search_one("wikipedia", "solid-state battery", max_results=3, use_cache=True)
+    assert s_exec1.cache_hit is False
+    assert [r.content_kind for r in s_exec1.results] == ["intro_extract", "search_snippet"]
+
+    # Second search_one hits the fresh v3 search_cache while preserving intro_extract provenance
+    s_exec2 = await manager.search_one("wikipedia", "solid-state battery", max_results=3, use_cache=True)
+    assert s_exec2.cache_hit is True
+    assert [r.content_kind for r in s_exec2.results] == ["intro_extract", "search_snippet"]
+
+    # Hydrating the v3-cached Wikipedia hits misses legacy v2:: page_cache and keeps excerpt-only provenance
+    docs, page_hits = await manager.hydrate_sources(s_exec2.results, max_sources=5, use_cache=True)
+    assert page_hits == 0
+    assert len(docs) == 2
+    assert docs[0].full_text == "" and docs[0].content_kind == "intro_extract"
+    assert docs[1].full_text == "" and docs[1].content_kind == "search_snippet"
+
+    class _VerifyQuoteLLM(BaseLLMProvider):
+        name = "mock-fast"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            return LLMResponse(
+                text=json.dumps({
+                    "claims": [{
+                        "statement": "Prototype cells demonstrated 400 Wh/kg in laboratory tests.",
+                        "verbatim_quote": "Prototype cells have demonstrated 400 Wh/kg in laboratory tests.",
+                        "topic_cluster": "Performance",
+                        "confidence": 0.9,
+                    }]
+                }),
+                provider=self.name,
+                model=self.model,
+            )
+
+    router = LLMRouter(fast_providers=[_VerifyQuoteLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    claims, _ = await extract_claims_for_source(router, "solid-state battery", docs[0], ["Performance"])
+    assert len(claims) == 1
+    assert claims[0].quote_verified is True
+    assert claims[0].receipt_source == "excerpt"
+
+    # Markdown report export distinguishes intro extract from search snippet
+    report = build_demo_report()
+    report.sources = docs
+    report.sections[0].source_ids = ["S1", "S2"]
+    md = render_report_markdown(report)
+    assert "· intro extract" in md
+    assert "· search snippet" in md
