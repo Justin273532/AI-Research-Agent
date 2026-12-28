@@ -38,9 +38,11 @@ DEFAULT_PRUNE_SCAN_LIMIT = 500
 DEFAULT_PRUNE_INTERVAL_SECONDS = 300.0
 DEFAULT_PRUNE_WRITE_THRESHOLD = 25
 _SQLITE_DELETE_CHUNK = 250
-# Lower bound strictly above any valid ISO-8601 timestamp (catches alpha/corrupt strings like "not-a-date").
-_CORRUPT_TAIL_MIN_ISO = "9999-12-31T23:59:59.999999+14:00"
-PruneCursor = tuple[str, tuple[str, str] | None]
+# Per-table progressive cursors: `(window_cursor, after_cursor)`.
+# - `window_cursor` scans `expires_at <= now + 15h` first so real expired rows are never starved.
+# - `after_cursor` progressively scans `expires_at > now + 15h` with remaining budget so malformed
+#   timestamps anywhere in the index (e.g. `2026-99-99-corrupt`, `not-a-timestamp`) are still pruned.
+TablePruneCursors = tuple[tuple[str, str] | None, tuple[str, str] | None]
 
 # Explicitly supported ad/campaign tracking parameters safe to strip without collapsing
 # semantic resource identifiers (intentionally excludes generic keys such as `ref`, `si`, `spm`).
@@ -172,130 +174,158 @@ def _prune_table_in_conn(
     now: datetime,
     max_rows: int | None,
     max_scan: int | None,
-    start_cursor: PruneCursor | None = None,
-) -> tuple[int, PruneCursor | None]:
-    """Delete expired rows from one cache table via covering-index seeks and conditional DELETE.
+    start_cursors: TablePruneCursors = (None, None),
+) -> tuple[int, TablePruneCursors]:
+    """Delete expired/malformed rows from one cache table via covering-index seeks and conditional DELETE.
 
-    Uses pure row-value range seeks `(expires_at, pk_col) > (?, ?)` (O(log N + max_scan), never
-    full-scanning valid future rows), deletes conditionally on `(pk_col, expires_at)` so a
-    concurrent refresh can never be evicted, and returns `(deleted_count, next_cursor)` so
-    bounded passes make guaranteed progress without starving offset-shifted expired rows.
+    Uses pure row-value covering-index seeks `(expires_at, pk_col) > (?, ?)` (O(log N + max_scan)),
+    deletes conditionally on `(pk_col, expires_at)` so concurrent refreshes cannot be evicted, and
+    maintains two progressive cursors:
+    1. `window_cursor` over `expires_at <= now + 15h` (always prioritized first; covers all valid
+       UTC/offset/naive expired timestamps including UTC+14:00 without starvation).
+    2. `after_cursor` over `expires_at > now + 15h` (uses remaining bounded scan budget so malformed
+       timestamps sorting anywhere after `now + 15h`, such as `2026-99-99-corrupt`, are pruned too).
     """
     if (table, pk_col) not in {("search_cache", "cache_key"), ("page_cache", "canonical_url")}:
         raise ValueError(f"Unsupported cache table: {table}.{pk_col}")
     if max_rows is not None and max_rows <= 0:
-        return 0, start_cursor
+        return 0, start_cursors
     if max_scan is not None and max_scan <= 0:
-        return 0, start_cursor
+        return 0, start_cursors
 
     # Any valid ISO-8601 timestamp with offset up to UTC+14:00 that is <= `now` sorts <= `now + 15h`.
     upper_iso = (now + timedelta(hours=15)).isoformat()
+    window_cursor, after_cursor = start_cursors
+    if window_cursor is not None and window_cursor[0] > upper_iso:
+        window_cursor = None
+    if after_cursor is not None and after_cursor[0] <= upper_iso:
+        after_cursor = None
+
     deleted = 0
     scanned = 0
 
-    if start_cursor is not None and start_cursor[0] in {"window", "tail"}:
-        phase, phase_cursor = start_cursor
-    else:
-        phase, phase_cursor = "window", None
-
-    while True:
-        if max_rows is not None and deleted >= max_rows:
-            return deleted, (phase, phase_cursor)
-        if max_scan is not None and scanned >= max_scan:
-            return deleted, (phase, phase_cursor)
-
-        limit = _SQLITE_DELETE_CHUNK
-        if max_scan is not None:
-            limit = min(limit, max_scan - scanned)
-        if limit <= 0:
-            return deleted, (phase, phase_cursor)
-
-        if phase == "window":
-            if phase_cursor is None:
-                rows = conn.execute(
-                    f"""
-                    SELECT {pk_col}, expires_at
-                    FROM {table}
-                    WHERE expires_at <= ?
-                    ORDER BY expires_at ASC, {pk_col} ASC
-                    LIMIT ?
-                    """,
-                    (upper_iso, limit),
-                ).fetchall()
-            else:
-                last_exp, last_pk = phase_cursor
-                rows = conn.execute(
-                    f"""
-                    SELECT {pk_col}, expires_at
-                    FROM {table}
-                    WHERE expires_at <= ?
-                      AND (expires_at, {pk_col}) > (?, ?)
-                    ORDER BY expires_at ASC, {pk_col} ASC
-                    LIMIT ?
-                    """,
-                    (upper_iso, last_exp, last_pk, limit),
-                ).fetchall()
-        else:
-            if phase_cursor is None:
-                rows = conn.execute(
-                    f"""
-                    SELECT {pk_col}, expires_at
-                    FROM {table}
-                    WHERE expires_at > ?
-                    ORDER BY expires_at ASC, {pk_col} ASC
-                    LIMIT ?
-                    """,
-                    (_CORRUPT_TAIL_MIN_ISO, limit),
-                ).fetchall()
-            else:
-                last_exp, last_pk = phase_cursor
-                rows = conn.execute(
-                    f"""
-                    SELECT {pk_col}, expires_at
-                    FROM {table}
-                    WHERE expires_at > ?
-                      AND (expires_at, {pk_col}) > (?, ?)
-                    ORDER BY expires_at ASC, {pk_col} ASC
-                    LIMIT ?
-                    """,
-                    (_CORRUPT_TAIL_MIN_ISO, last_exp, last_pk, limit),
-                ).fetchall()
-
-        if not rows:
-            if phase == "window":
-                phase, phase_cursor = "tail", None
-                continue
-            return deleted, None
-
-        scanned += len(rows)
+    def _delete_expired_from_rows(rows: list[sqlite3.Row]) -> tuple[bool, tuple[str, str] | None]:
+        nonlocal deleted
         expired_pairs = [
             (str(r[pk_col]), str(r["expires_at"]))
             for r in rows
             if _is_expired(r["expires_at"], now)
         ]
-        truncated_by_row_cap = False
+        truncated = False
         if max_rows is not None and len(expired_pairs) > (max_rows - deleted):
             expired_pairs = expired_pairs[: max_rows - deleted]
-            truncated_by_row_cap = True
-
+            truncated = True
         if expired_pairs:
             res = conn.executemany(
                 f"DELETE FROM {table} WHERE {pk_col} = ? AND expires_at = ?",
                 expired_pairs,
             )
             deleted += max(0, res.rowcount)
-
-        if truncated_by_row_cap and expired_pairs:
+        if truncated and expired_pairs:
             last_pk, last_exp = expired_pairs[-1]
-            return deleted, (phase, (last_exp, last_pk))
+            return True, (last_exp, last_pk)
+        return False, (str(rows[-1]["expires_at"]), str(rows[-1][pk_col]))
 
-        phase_cursor = (str(rows[-1]["expires_at"]), str(rows[-1][pk_col]))
+    # Phase 1: Prioritized bounded scan over `expires_at <= now + 15h`.
+    while True:
+        if max_rows is not None and deleted >= max_rows:
+            return deleted, (window_cursor, after_cursor)
+        if max_scan is not None and scanned >= max_scan:
+            return deleted, (window_cursor, after_cursor)
 
+        limit = _SQLITE_DELETE_CHUNK
+        if max_scan is not None:
+            limit = min(limit, max_scan - scanned)
+        if limit <= 0:
+            return deleted, (window_cursor, after_cursor)
+
+        if window_cursor is None:
+            rows = conn.execute(
+                f"""
+                SELECT {pk_col}, expires_at
+                FROM {table}
+                WHERE expires_at <= ?
+                ORDER BY expires_at ASC, {pk_col} ASC
+                LIMIT ?
+                """,
+                (upper_iso, limit),
+            ).fetchall()
+        else:
+            last_exp, last_pk = window_cursor
+            rows = conn.execute(
+                f"""
+                SELECT {pk_col}, expires_at
+                FROM {table}
+                WHERE expires_at <= ?
+                  AND (expires_at, {pk_col}) > (?, ?)
+                ORDER BY expires_at ASC, {pk_col} ASC
+                LIMIT ?
+                """,
+                (upper_iso, last_exp, last_pk, limit),
+            ).fetchall()
+
+        if not rows:
+            window_cursor = None
+            break
+
+        scanned += len(rows)
+        truncated, next_pos = _delete_expired_from_rows(rows)
+        window_cursor = next_pos
+        if truncated:
+            return deleted, (window_cursor, after_cursor)
         if len(rows) < limit:
-            if phase == "window":
-                phase, phase_cursor = "tail", None
-                continue
-            return deleted, None
+            window_cursor = None
+            break
+
+    # Phase 2: Bounded progressive sweep over `expires_at > now + 15h` (catches malformed timestamps
+    # anywhere in the future range without adding an OR/GLOB full-index scan).
+    while True:
+        if max_rows is not None and deleted >= max_rows:
+            return deleted, (None, after_cursor)
+        if max_scan is not None and scanned >= max_scan:
+            return deleted, (None, after_cursor)
+
+        limit = _SQLITE_DELETE_CHUNK
+        if max_scan is not None:
+            limit = min(limit, max_scan - scanned)
+        if limit <= 0:
+            return deleted, (None, after_cursor)
+
+        if after_cursor is None:
+            rows = conn.execute(
+                f"""
+                SELECT {pk_col}, expires_at
+                FROM {table}
+                WHERE expires_at > ?
+                ORDER BY expires_at ASC, {pk_col} ASC
+                LIMIT ?
+                """,
+                (upper_iso, limit),
+            ).fetchall()
+        else:
+            # Invariant: `after_cursor[0] > upper_iso`, so row-value seek alone stays strictly in `> upper_iso`.
+            last_exp, last_pk = after_cursor
+            rows = conn.execute(
+                f"""
+                SELECT {pk_col}, expires_at
+                FROM {table}
+                WHERE (expires_at, {pk_col}) > (?, ?)
+                ORDER BY expires_at ASC, {pk_col} ASC
+                LIMIT ?
+                """,
+                (last_exp, last_pk, limit),
+            ).fetchall()
+
+        if not rows:
+            return deleted, (None, None)
+
+        scanned += len(rows)
+        truncated, next_pos = _delete_expired_from_rows(rows)
+        after_cursor = next_pos
+        if truncated:
+            return deleted, (None, after_cursor)
+        if len(rows) < limit:
+            return deleted, (None, None)
 
 
 class ResearchCache:
@@ -327,9 +357,9 @@ class ResearchCache:
         self.prune_write_threshold = max(1, int(prune_write_threshold))
         self._last_prune_at: datetime | None = None
         self._writes_since_prune: int = 0
-        self._prune_cursors: dict[str, PruneCursor | None] = {
-            "search_cache": None,
-            "page_cache": None,
+        self._prune_cursors: dict[str, TablePruneCursors] = {
+            "search_cache": (None, None),
+            "page_cache": (None, None),
         }
 
     def _now(self) -> datetime:
@@ -352,7 +382,7 @@ class ResearchCache:
         max_rows_per_table: int | None,
         max_scan_per_table: int | None,
         use_progressive_cursors: bool = True,
-    ) -> tuple[dict[str, int], dict[str, PruneCursor | None]]:
+    ) -> tuple[dict[str, int], dict[str, TablePruneCursors]]:
         c1, next_s = _prune_table_in_conn(
             conn,
             table="search_cache",
@@ -360,7 +390,7 @@ class ResearchCache:
             now=now,
             max_rows=max_rows_per_table,
             max_scan=max_scan_per_table,
-            start_cursor=self._prune_cursors["search_cache"] if use_progressive_cursors else None,
+            start_cursors=self._prune_cursors["search_cache"] if use_progressive_cursors else (None, None),
         )
         c2, next_p = _prune_table_in_conn(
             conn,
@@ -369,7 +399,7 @@ class ResearchCache:
             now=now,
             max_rows=max_rows_per_table,
             max_scan=max_scan_per_table,
-            start_cursor=self._prune_cursors["page_cache"] if use_progressive_cursors else None,
+            start_cursors=self._prune_cursors["page_cache"] if use_progressive_cursors else (None, None),
         )
         return (
             {"deleted_search_entries": c1, "deleted_page_entries": c2},
@@ -417,7 +447,7 @@ class ResearchCache:
         exp = now + timedelta(hours=effective_ttl)
         payload = json.dumps([r.model_dump() for r in results])
         do_prune = self._should_auto_prune(now)
-        next_cursors: dict[str, PruneCursor | None] | None = None
+        next_cursors: dict[str, TablePruneCursors] | None = None
         with self.db.connect(immediate=do_prune) as conn:
             if do_prune:
                 _, next_cursors = self._prune_expired_in_conn(
@@ -495,7 +525,7 @@ class ResearchCache:
         exp = now + timedelta(hours=effective_ttl)
         word_count = len(cleaned_text.split())
         do_prune = self._should_auto_prune(now)
-        next_cursors: dict[str, PruneCursor | None] | None = None
+        next_cursors: dict[str, TablePruneCursors] | None = None
         with self.db.connect(immediate=do_prune) as conn:
             if do_prune:
                 _, next_cursors = self._prune_expired_in_conn(
@@ -607,5 +637,5 @@ class ResearchCache:
                 deleted = {"deleted_search_entries": c1, "deleted_page_entries": c2}
         self._last_prune_at = now
         self._writes_since_prune = 0
-        self._prune_cursors = {"search_cache": None, "page_cache": None}
+        self._prune_cursors = {"search_cache": (None, None), "page_cache": (None, None)}
         return deleted
