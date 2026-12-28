@@ -460,7 +460,7 @@ def _get_storage() -> tuple[ResearchCache, TraceStore]:
             if cached is not None and cached[0] == sig:
                 return cached[2], cached[3]
 
-    db = Database(db_path)
+    db = Database.for_path(db_path)
     cache = ResearchCache(db, ttl_hours=ttl_hours)
     store = TraceStore(db)
     sig_after = _storage_file_signature(db_path)

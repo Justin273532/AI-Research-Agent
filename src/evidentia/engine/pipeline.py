@@ -58,7 +58,7 @@ class ResearchPipeline:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "ResearchPipeline":
-        db = Database(settings.db_path)
+        db = Database.for_path(settings.db_path)
         cache = ResearchCache(db, ttl_hours=settings.evidentia_cache_ttl_hours)
         trace_store = TraceStore(db)
         router = LLMRouter.from_settings(settings)
