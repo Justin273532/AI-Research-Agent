@@ -7,12 +7,13 @@ import { HistoryView } from "./components/HistoryView";
 import { HomeView } from "./components/HomeView";
 import { ReportViewer } from "./components/ReportViewer";
 import { ResearchForm, type ResearchOptions } from "./components/ResearchForm";
-import { RunProgress, type LiveConflict, type LivePhase } from "./components/RunProgress";
+import { RunProgress, type LivePhase } from "./components/RunProgress";
 import { SourceDrawer } from "./components/SourceDrawer";
 import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
 import { ACCENT_OPTIONS, resolveDepthBudgetStatus, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
+import { applyProgressEvent, createInitialLiveProgress, type LiveProgressState } from "./lib/live-progress";
 import { linkProps, parseRoute, runPath, useRoute } from "./lib/router";
 import { loadCurrentReport, StreamGeneration } from "./lib/run-state";
 import type {
@@ -20,21 +21,15 @@ import type {
   EvalSuiteReport,
   HealthStatus,
   ResearchReport,
-  ResearchStep,
   RunSummary,
 } from "./types";
 
 type SideTab = "sources" | "steps" | "map";
 type MobilePane = "report" | SideTab;
 
-interface LiveRun {
+interface LiveRun extends LiveProgressState {
   runId: string;
   topic: string;
-  stage: string | null;
-  message: string;
-  steps: ResearchStep[];
-  conflicts: LiveConflict[];
-  startedAt: number | null;
   phase: LivePhase;
   error: string | null;
   reconnecting: boolean;
@@ -205,11 +200,7 @@ export default function App() {
       setLive({
         runId,
         topic: runTopic,
-        stage: "planner",
-        message: "",
-        steps: [],
-        conflicts: [],
-        startedAt,
+        ...createInitialLiveProgress(startedAt),
         phase: "running",
         error: null,
         reconnecting: false,
@@ -222,20 +213,7 @@ export default function App() {
         subscribeResearchStream(runId, {
           onEvent: (ev) => {
             if (!isCurrent()) return;
-            updateLive(runId, (prev) => {
-              const next: LiveRun = { ...prev };
-              if (ev.stage && ev.stage !== "complete" && ev.stage !== "error" && ev.stage !== "cancelled") next.stage = ev.stage;
-              if (ev.message) next.message = ev.message;
-              if (ev.event_type === "step_logged" && ev.step) {
-                if (!prev.steps.some((s) => s.step_index === ev.step!.step_index)) next.steps = [...prev.steps, ev.step];
-                if (next.startedAt === null) next.startedAt = new Date(ev.step.timestamp).getTime() - ev.step.duration_ms;
-              }
-              if (ev.event_type === "conflict_found" && ev.payload) {
-                const k = ev.payload as unknown as LiveConflict;
-                next.conflicts = [...prev.conflicts.filter((c) => c.conflict_id !== k.conflict_id), k];
-              }
-              return next;
-            });
+            updateLive(runId, (prev) => applyProgressEvent(prev, ev));
           },
           onComplete: async () => {
             if (!isCurrent()) return;
@@ -600,9 +578,11 @@ export default function App() {
         <RunProgress
           topic={liveForRoute.topic}
           stage={liveForRoute.stage}
+          visitedStages={liveForRoute.visitedStages}
           message={liveForRoute.message}
           steps={liveForRoute.steps}
           conflicts={liveForRoute.conflicts}
+          counters={liveForRoute.counters}
           startedAt={liveForRoute.startedAt}
           phase={liveForRoute.phase}
           error={liveForRoute.error}
