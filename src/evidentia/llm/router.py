@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import json
+import math
 import random
 import re
 import threading
@@ -18,13 +19,34 @@ from evidentia.llm.base import (
     LLMProviderError,
     LLMResponse,
     TaskRole,
+    bind_active_provider_pacer,
     parse_structured_output,
+    reset_active_provider_pacer,
 )
 from evidentia.llm.providers import GeminiProvider, OpenAICompatibleProvider
 
 T = TypeVar("T", bound=BaseModel)
 
 _THROTTLE_MAX_IDENTITIES = 256
+_MAX_RETRY_AFTER_SECONDS = 86400.0
+_RETRY_AFTER_TEXT_RE = re.compile(
+    r"(?:retry(?:[\s_-]+after|[\s_-]+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b"
+    r"|retry[\s_-]*after\s*[:=]\s*(\d+(?:\.\d+)?)(?:\s*(?:s|sec|secs|second|seconds))?\b)",
+    flags=re.IGNORECASE,
+)
+
+
+class QuotaCooldownExceededError(RuntimeError):
+    """Raised when an active retry-after cooldown exceeds the caller's max wait budget."""
+
+    def __init__(self, quota_id: str, remaining_seconds: float, max_wait_seconds: float) -> None:
+        super().__init__(
+            f"Retry-After cooldown for {quota_id} ({remaining_seconds:.1f}s) exceeds "
+            f"max retry wait ({max_wait_seconds:.1f}s)."
+        )
+        self.quota_id = quota_id
+        self.remaining_seconds = remaining_seconds
+        self.max_wait_seconds = max_wait_seconds
 
 
 class ProviderQuotaThrottle:
@@ -56,7 +78,13 @@ class ProviderQuotaThrottle:
             for k in stale:
                 store.pop(k, None)
 
-    async def acquire(self, quota_id: str, min_interval_seconds: float) -> float:
+    async def acquire(
+        self,
+        quota_id: str,
+        min_interval_seconds: float,
+        *,
+        max_cooldown_wait_seconds: float | None = None,
+    ) -> float:
         """Wait until `quota_id` passes both shared pacing and retry-cooldown boundaries."""
         interval = max(0.0, float(min_interval_seconds))
         total_waited = 0.0
@@ -65,6 +93,13 @@ class ProviderQuotaThrottle:
                 now = self._clock()
                 self._evict_expired_locked(now)
                 cooldown = self._cooldown_until.get(quota_id, 0.0)
+                if (
+                    max_cooldown_wait_seconds is not None
+                    and cooldown - now > max_cooldown_wait_seconds
+                ):
+                    raise QuotaCooldownExceededError(
+                        quota_id, cooldown - now, max_cooldown_wait_seconds
+                    )
                 next_slot = self._next_allowed_at.get(quota_id, 0.0)
                 gate = max(cooldown, next_slot)
                 if now >= gate:
@@ -74,6 +109,14 @@ class ProviderQuotaThrottle:
                 wait = gate - now
             await self._sleep(wait)
             total_waited += wait
+
+    def remaining_cooldown(self, quota_id: str) -> float:
+        """Return remaining active retry-cooldown seconds for `quota_id`, or 0.0."""
+        with self._lock:
+            now = self._clock()
+            self._evict_expired_locked(now)
+            cooldown = self._cooldown_until.get(quota_id, 0.0)
+            return max(0.0, cooldown - now)
 
     def record_retry_backoff(self, quota_id: str, delay_seconds: float) -> None:
         """Push the shared retry cooldown boundary forward for `quota_id`."""
@@ -200,6 +243,7 @@ class LLMRouter:
         min_interval_seconds: float = 0.5,
         max_retries_per_provider: int = 3,
         retry_base_delay: float = 1.2,
+        max_retry_wait_seconds: float = 10.0,
         *,
         throttle: ProviderQuotaThrottle | None = None,
         _parent_stats: RouterUsageStats | None = None,
@@ -209,6 +253,7 @@ class LLMRouter:
         self.min_interval_seconds = min_interval_seconds
         self.max_retries_per_provider = max(1, max_retries_per_provider)
         self.retry_base_delay = max(0.0, retry_base_delay)
+        self.max_retry_wait_seconds = max(0.0, float(max_retry_wait_seconds))
         self._throttle = throttle if throttle is not None else get_shared_provider_throttle()
         self._stats = RouterUsageStats()
         self._parent_stats = _parent_stats
@@ -257,6 +302,7 @@ class LLMRouter:
             min_interval_seconds=self.min_interval_seconds,
             max_retries_per_provider=self.max_retries_per_provider,
             retry_base_delay=self.retry_base_delay,
+            max_retry_wait_seconds=self.max_retry_wait_seconds,
             throttle=self._throttle,
             _parent_stats=self._stats,
         )
@@ -349,18 +395,34 @@ class LLMRouter:
                 return preferred + fallback
         return pool
 
+    def _extract_text_retry_after(self, error_message: str) -> float | None:
+        hint_match = _RETRY_AFTER_TEXT_RE.search(error_message)
+        if not hint_match:
+            return None
+        token = hint_match.group(1) or hint_match.group(2)
+        if token is None:
+            return None
+        try:
+            value = float(token)
+        except ValueError:
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return min(_MAX_RETRY_AFTER_SECONDS, value)
+
     def _compute_retry_delay(self, attempt: int, error_message: str) -> float:
         if self.retry_base_delay <= 0:
             return 0.0
-        hint_match = re.search(r"retry(?:\s+after|\s+in)?\s+(\d+(?:\.\d+)?)\s*s", error_message, flags=re.IGNORECASE)
-        if hint_match:
-            return min(10.0, max(0.5, float(hint_match.group(1))))
         backoff = self.retry_base_delay * (2 ** attempt)
-        return min(10.0, backoff + random.uniform(0.0, 0.35))
+        return min(self.max_retry_wait_seconds, backoff + random.uniform(0.0, 0.35))
 
     async def _pace(self, provider: BaseLLMProvider) -> float:
         quota_id = provider_quota_identity(provider)
-        return await self._throttle.acquire(quota_id, self.min_interval_seconds)
+        return await self._throttle.acquire(
+            quota_id,
+            self.min_interval_seconds,
+            max_cooldown_wait_seconds=self.max_retry_wait_seconds,
+        )
 
     async def generate_text(
         self,
@@ -379,7 +441,13 @@ class LLMRouter:
         for provider in pool:
             quota_id = provider_quota_identity(provider)
             for attempt in range(self.max_retries_per_provider):
-                await self._pace(provider)
+                try:
+                    await self._pace(provider)
+                except QuotaCooldownExceededError as cooldown_exc:
+                    errors.append(f"[{provider.name}] {cooldown_exc}")
+                    break
+
+                pacer_token = bind_active_provider_pacer(lambda _p=provider: self._pace(_p))
                 try:
                     raw_resp = await provider.generate(
                         system_prompt,
@@ -392,14 +460,28 @@ class LLMRouter:
                     )
                     self._record_usage(input_tokens, output_tokens, provider_label)
                     return resp
+                except QuotaCooldownExceededError as cooldown_exc:
+                    errors.append(f"[{provider.name}] {cooldown_exc}")
+                    break
                 except LLMProviderError as exc:
                     errors.append(str(exc))
                     if exc.retryable:
-                        delay = self._compute_retry_delay(attempt, str(exc))
-                        if delay > 0:
-                            self._throttle.record_retry_backoff(quota_id, delay)
+                        explicit_retry_after = exc.retry_after_seconds
+                        if explicit_retry_after is None:
+                            explicit_retry_after = self._extract_text_retry_after(str(exc))
+                        if explicit_retry_after is not None:
+                            if explicit_retry_after > 0:
+                                self._throttle.record_retry_backoff(quota_id, explicit_retry_after)
+                            if explicit_retry_after > self.max_retry_wait_seconds:
+                                break
+                        else:
+                            delay = self._compute_retry_delay(attempt, str(exc))
+                            if delay > 0:
+                                self._throttle.record_retry_backoff(quota_id, delay)
                     if not exc.retryable or attempt >= self.max_retries_per_provider - 1:
                         break
+                finally:
+                    reset_active_provider_pacer(pacer_token)
 
         raise LLMProviderError(
             "router",
