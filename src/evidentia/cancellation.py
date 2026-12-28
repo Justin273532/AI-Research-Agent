@@ -91,13 +91,22 @@ class RunCancelController:
             return True
 
     async def request_cancel_async(self) -> bool:
-        """Async cancellation request that never blocks the running event loop during slow commits."""
+        """Async cancellation request that never blocks the event loop and resists repeated cancels."""
         with self._lock:
             outcome, commit_done = self._begin_cancel_locked()
         if outcome is not None:
             return outcome
         if commit_done is not None:
-            await asyncio.to_thread(commit_done.wait)
+            wait_future = asyncio.ensure_future(asyncio.to_thread(commit_done.wait))
+            wait_future.add_done_callback(
+                lambda fut: fut.exception() if not fut.cancelled() else None
+            )
+            while not wait_future.done():
+                try:
+                    await asyncio.shield(wait_future)
+                except asyncio.CancelledError:
+                    # Wait off-loop until the in-flight commit definitively commits or rolls back.
+                    continue
         with self._lock:
             if self._state == "committed":
                 return False
