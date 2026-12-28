@@ -341,3 +341,99 @@ async def test_claim_extractor_records_full_text_excerpt_and_none_provenance() -
         }
     )
     assert legacy.receipt_source is None
+
+
+async def test_failed_fetch_hydration_to_extraction_keeps_excerpt_only_provenance(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evidentia.models.schemas import SearchResult
+    from evidentia.retrieval.extractor import FetchedPage
+    from evidentia.retrieval.manager import RetrievalManager
+    from evidentia.storage.cache import ResearchCache
+    from evidentia.storage.database import Database
+
+    long_snippet = (
+        "Search summary context explaining pilot solid-state battery testing across multiple sites "
+        + ("background measurement details " * 14)
+        + "and independent audit confirmed pack costs fell below $75/kWh in Q1 trials."
+    )
+    assert len(long_snippet) > 450
+
+    async def _failed_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage()
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _failed_fetch)
+
+    db = Database(tmp_path / "hydration_fallback.db")
+    cache = ResearchCache(db, ttl_hours=24)
+    manager = RetrievalManager(cache=cache, connectors={})
+
+    hit = SearchResult(
+        title="Audit Summary",
+        url="https://example.org/paywalled-audit",
+        snippet=long_snippet,
+        provider="duckduckgo",
+    )
+    docs, cache_hits = await manager.hydrate_sources([hit], max_sources=2, use_cache=True)
+    assert cache_hits == 0
+    assert len(docs) == 1
+    doc = docs[0]
+    # Failed page fetch must leave full_text empty, keep full snippet in excerpt, and skip page cache
+    assert doc.full_text == ""
+    assert doc.excerpt == long_snippet
+    assert doc.word_count == len(long_snippet.split())
+    assert cache.get_page(hit.url) is None
+
+    class _SnippetClaimLLM(BaseLLMProvider):
+        name = "mock-fast"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            payload = {
+                "claims": [
+                    {
+                        "statement": "Independent audit confirmed pack costs fell below $75/kWh.",
+                        "verbatim_quote": "independent audit confirmed pack costs fell below $75/kWh in Q1 trials",
+                        "topic_cluster": "Cost",
+                        "confidence": 0.85,
+                    }
+                ]
+            }
+            return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
+
+    claims, _ = await extract_claims_for_source(
+        LLMRouter(fast_providers=[_SnippetClaimLLM()], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Battery cost audit",
+        doc,
+        ["Cost"],
+    )
+    assert len(claims) == 1
+    assert claims[0].quote_verified is True
+    assert claims[0].receipt_source == "excerpt"
+
+    # Successful page fetch records full_text provenance cleanly
+    full_page_text = (
+        long_snippet
+        + " Full article text adds laboratory cells achieved 400 Wh/kg in controlled testing."
+    )
+
+    async def _ok_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(text=full_page_text, published_date="2025-06-01", content_kind="html")
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _ok_fetch)
+    ok_hit = SearchResult(
+        title="Full Audit",
+        url="https://example.org/open-audit",
+        snippet=long_snippet,
+        provider="duckduckgo",
+    )
+    ok_docs, _ = await manager.hydrate_sources([ok_hit], max_sources=2, use_cache=True)
+    assert ok_docs[0].full_text == full_page_text
+    ok_claims, _ = await extract_claims_for_source(
+        LLMRouter(fast_providers=[_SnippetClaimLLM()], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Battery cost audit",
+        ok_docs[0],
+        ["Cost"],
+    )
+    assert ok_claims[0].quote_verified is True
+    assert ok_claims[0].receipt_source == "full_text"

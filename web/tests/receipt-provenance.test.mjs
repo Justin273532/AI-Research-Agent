@@ -128,6 +128,23 @@ test("resolveReceiptProvenance distinguishes full_text, excerpt, legacy, and unv
     receipt_source: undefined,
   });
   assert.deepEqual(resolveReceiptProvenance(legacyUnverified, source), { provenance: "none", span: null });
+
+  // 6. Legacy saved source where old fallback copied snippet verbatim into full_text (full_text === excerpt)
+  // must be treated conservatively as excerpt-only, never upgraded to full_text.
+  const identicalSnippet = "Independent audit confirmed pack costs fell below $75/kWh in Q1 trials.";
+  const legacyIdenticalSource = makeSource({
+    full_text: identicalSnippet,
+    excerpt: identicalSnippet,
+  });
+  const legacyIdenticalClaim = makeClaim({
+    claim_id: "C8",
+    verbatim_quote: "independent audit confirmed pack costs fell below $75/kWh in Q1 trials",
+    quote_verified: true,
+    receipt_source: undefined,
+  });
+  const legacyIdenticalRes = resolveReceiptProvenance(legacyIdenticalClaim, legacyIdenticalSource);
+  assert.equal(legacyIdenticalRes.provenance, "excerpt");
+  assert.ok(legacyIdenticalRes.span !== null);
 });
 
 test("sentenceBefore preserves common abbreviations while respecting real sentence boundaries and cap", () => {
@@ -272,10 +289,15 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
   assert.match(fullSectionHtml, /data-claim-id="C1"/);
   assert.doesNotMatch(fullSectionHtml, /data-claim-id="C2"/);
 
-  // Excerpt-only source (no full_text) renders ONLY the excerpt section, never "Full page text"
+  // Excerpt-only source (no full_text, e.g. failed fetch hydration fallback with >450-char snippet)
+  // renders ONLY the excerpt section, never "Full page text" or "Quote confirmed (full text)".
+  const longFallbackSnippet =
+    "Search summary context explaining pilot solid-state battery testing across multiple sites " +
+    "background measurement details ".repeat(14) +
+    "and pilot pack costs dropped below $75/kWh in manufacturing audits.";
   const excerptOnlyReport = {
     ...report,
-    sources: [makeSource({ full_text: "" })],
+    sources: [makeSource({ full_text: "", excerpt: longFallbackSnippet })],
     evidence_graph: { ...report.evidence_graph, claims: [c2] },
   };
   const excerptOnlyHtml = renderToStaticMarkup(
@@ -286,8 +308,72 @@ test("SourceDrawer labels excerpt-only receipts and highlights each receipt in i
       onSelect: () => {},
     })
   );
+  assert.match(excerptOnlyHtml, /Quote confirmed \(excerpt only\)/);
+  assert.doesNotMatch(excerptOnlyHtml, /Quote confirmed \(full text\)/);
   assert.match(excerptOnlyHtml, /data-receipt-section="excerpt"/);
   assert.doesNotMatch(excerptOnlyHtml, /data-receipt-section="full_text"/);
   assert.match(excerptOnlyHtml, /Only a search excerpt was saved for this source/);
   assert.match(excerptOnlyHtml, /data-claim-id="C2"/);
+
+  // Legacy saved report with identical full_text and excerpt (no receipt_source) renders conservatively
+  // as excerpt-only and never shows Quote confirmed (full text).
+  const legacySnippet = "Pilot pack costs dropped below $75/kWh in manufacturing audits.";
+  const legacyIdenticalReport = {
+    ...report,
+    sources: [makeSource({ full_text: legacySnippet, excerpt: legacySnippet })],
+    evidence_graph: {
+      ...report.evidence_graph,
+      claims: [
+        makeClaim({
+          claim_id: "C9",
+          statement: "Pilot pack costs dropped below $75/kWh.",
+          verbatim_quote: "pilot pack costs dropped below $75/kWh in manufacturing audits",
+          quote_verified: true,
+          receipt_source: undefined,
+        }),
+      ],
+    },
+  };
+  const legacyHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: legacyIdenticalReport,
+      selectedSourceId: "S1",
+      selectedClaimId: "C9",
+      onSelect: () => {},
+    })
+  );
+  assert.match(legacyHtml, /Quote confirmed \(excerpt only\)/);
+  assert.doesNotMatch(legacyHtml, /Quote confirmed \(full text\)/);
+  assert.match(legacyHtml, /data-receipt-section="excerpt"/);
+  assert.doesNotMatch(legacyHtml, /data-receipt-section="full_text"/);
+  assert.match(legacyHtml, /identical excerpt and page text fields/);
+  assert.match(legacyHtml, /data-claim-id="C9"/);
+
+  // Unverified claim whose quote text exists in full_text (e.g. altered figure in statement)
+  // must be clearly distinguished from verified highlights in full-text copy and claim badge.
+  const unverifiedInFullText = makeClaim({
+    claim_id: "C10",
+    statement: "Cells achieved 600 Wh/kg.",
+    verbatim_quote: "laboratory cells achieved 400 Wh/kg in controlled tests",
+    quote_verified: false,
+    receipt_source: "none",
+    verification_note: "The summary mentions figures not found in the source: 600.",
+  });
+  const unverifiedFullReport = {
+    ...report,
+    sources: [makeSource()],
+    evidence_graph: { ...report.evidence_graph, claims: [unverifiedInFullText] },
+  };
+  const unverifiedFullHtml = renderToStaticMarkup(
+    React.createElement(SourceDrawer, {
+      report: unverifiedFullReport,
+      selectedSourceId: "S1",
+      selectedClaimId: "C10",
+      onSelect: () => {},
+    })
+  );
+  assert.match(unverifiedFullHtml, /Needs checking/);
+  assert.match(unverifiedFullHtml, /Unverified passage shown in full text below/);
+  assert.match(unverifiedFullHtml, /Solid highlights mark verified quotes; dashed amber highlights mark unverified passages/);
+  assert.match(unverifiedFullHtml, /is-unverified/);
 });
