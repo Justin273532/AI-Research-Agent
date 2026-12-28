@@ -124,3 +124,10 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   `ref`) remain distinct. Legacy unversioned `page_cache` rows are never read by `v2`
   lookups and are not destructively migrated or deleted on startup; they expire
   naturally via TTL (`clear(expired_only=True)`) or explicit cache clearing.
+- Research depth source budgets are governed by `EVIDENTIA_MAX_SOURCES` (range `2–30`,
+  default `14`): `quick` (Brief) uses up to `min(cap, 5)` sources, `standard` (Balanced)
+  uses up to `min(cap, 10)` sources, and `deep` (Thorough) uses up to `cap` sources
+  across initial retrieval, red-team skeptic counter-searches, and tie-breaker searches.
+  Actual source counts depend on available retrievable evidence and never exceed the
+  effective budget; `/api/health`, `evidentia doctor`, `evidentia research`, and the
+  workbench depth selector all report the active effective limits for your configured cap.
