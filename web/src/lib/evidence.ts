@@ -161,7 +161,7 @@ export interface CitationRef {
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
 // Mirrors backend `_CITATION_GROUP_RE`: matches single, multi, mixed (S#/C#), and claim-only
 // citation groups using horizontal whitespace only (never crosses newlines or Markdown links).
-const CITATION_GROUP_RE = /(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()(?![ \t]*:[ \t]+(?:<|https?://))/g;
+const CITATION_GROUP_RE = /(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()(?![ \t]*:[ \t]+(?:<|https?:\/\/))/g;
 const SOURCE_ID_TOKEN_RE = /\bS\d+\b/g;
 
 function splitInlineCodeSpans(text: string): Array<{ kind: "prose" | "code"; text: string }> {
