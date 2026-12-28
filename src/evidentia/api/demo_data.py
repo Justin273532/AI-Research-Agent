@@ -30,6 +30,7 @@ def build_demo_report() -> ResearchReport:
             provider="arxiv",
             authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
             published_date="2025-11-14",
+            date_provenance="published",
             excerpt="Sulfide solid-state cells reach 400 Wh/kg in lab prototypes, yet dendrite growth and stack-pressure manufacturing costs delay mass-market automotive rollout.",
             full_text=(
                 "Sulfide solid-state electrolytes have demonstrated cell-level energy densities exceeding "
@@ -49,6 +50,7 @@ def build_demo_report() -> ResearchReport:
             provider="tavily",
             authority_tier=AuthorityTier.OFFICIAL_PRIMARY,
             published_date="2026-03-22",
+            date_provenance="published",
             excerpt="Pilot production lines target limited-volume all-solid-state EV deployment in 2027-2028 with 10-minute fast charging.",
             full_text=(
                 "Following breakthroughs in cathode-electrolyte coating durability, pilot production lines "
@@ -66,6 +68,7 @@ def build_demo_report() -> ResearchReport:
             provider="duckduckgo",
             authority_tier=AuthorityTier.ESTABLISHED_MEDIA,
             published_date="2026-05-09",
+            date_provenance="published",
             excerpt="Several EVs marketed as 'solid-state' in 2025-2026 actually use semi-solid gel electrolytes containing 5-10% liquid.",
             full_text=(
                 "Several consumer EVs marketed in 2025 and 2026 as featuring solid-state packs actually "
@@ -83,6 +86,7 @@ def build_demo_report() -> ResearchReport:
             provider="hackernews",
             authority_tier=AuthorityTier.COMMUNITY_OPINION,
             published_date="2026-06-18",
+            date_provenance="created",
             excerpt="Practitioners note LFP and silicon-anode lithium-ion packs have dropped below $75/kWh, raising the commercial bar for solid-state.",
             full_text=(
                 "While solid-state chemistry solves thermal runaway risks, modern LFP and silicon-anode "
@@ -103,6 +107,7 @@ def build_demo_report() -> ResearchReport:
             quote_verified=True,
             receipt_source="full_text",
             published_date="2025-11-14",
+            date_provenance="published",
             topic_cluster="Performance & Physics",
             authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
             confidence=0.95,
@@ -115,6 +120,7 @@ def build_demo_report() -> ResearchReport:
             quote_verified=True,
             receipt_source="full_text",
             published_date="2025-11-14",
+            date_provenance="published",
             topic_cluster="Commercialization Timeline",
             authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
             confidence=0.92,
@@ -127,6 +133,7 @@ def build_demo_report() -> ResearchReport:
             quote_verified=True,
             receipt_source="full_text",
             published_date="2026-03-22",
+            date_provenance="published",
             topic_cluster="Commercialization Timeline",
             authority_tier=AuthorityTier.OFFICIAL_PRIMARY,
             confidence=0.88,
@@ -139,6 +146,7 @@ def build_demo_report() -> ResearchReport:
             quote_verified=True,
             receipt_source="full_text",
             published_date="2026-05-09",
+            date_provenance="published",
             topic_cluster="Market Reality",
             authority_tier=AuthorityTier.ESTABLISHED_MEDIA,
             confidence=0.9,
@@ -151,6 +159,7 @@ def build_demo_report() -> ResearchReport:
             quote_verified=True,
             receipt_source="full_text",
             published_date="2026-06-18",
+            date_provenance="created",
             topic_cluster="Economic Competition",
             authority_tier=AuthorityTier.COMMUNITY_OPINION,
             confidence=0.82,

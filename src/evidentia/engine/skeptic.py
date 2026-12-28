@@ -57,8 +57,13 @@ async def generate_skeptic_queries(
     selected_claims = select_claims_for_context(initial_claims, limit=SKEPTIC_MAX_CLAIMS)
     claim_items: list[tuple[str, str]] = []
     for c in selected_claims:
+        raw_date_label = (
+            f"{c.published_date} ({c.date_provenance})"
+            if c.published_date and c.date_provenance
+            else (c.published_date or "n/a")
+        )
         published = sanitize_prompt_field(
-            c.published_date or "n/a",
+            raw_date_label,
             max_chars=_SKEPTIC_DATE_MAX_CHARS,
             tag="untrusted_claims",
         )

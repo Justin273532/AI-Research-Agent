@@ -393,9 +393,14 @@ async def build_evidence_graph(
             max_chars=_GRAPH_CLUSTER_MAX_CHARS,
             tag="untrusted_claims",
         )
+        raw_date_label = (
+            f"{c.published_date} ({c.date_provenance})"
+            if c.published_date and c.date_provenance
+            else (c.published_date or "unknown")
+        )
         published = sanitize_prompt_field(
-            c.published_date or "unknown",
-            max_chars=32,
+            raw_date_label,
+            max_chars=48,
             tag="untrusted_claims",
         )
         statement = sanitize_prompt_field(

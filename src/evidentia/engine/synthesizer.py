@@ -16,6 +16,7 @@ from evidentia.engine.evidence_graph import (
 )
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
+from evidentia.retrieval.extractor import normalize_date
 from evidentia.security import wrap_untrusted_content
 from evidentia.models.schemas import (
     EvidenceGraph,
@@ -551,9 +552,14 @@ async def synthesize_report_sections(
             max_chars=_SYNTH_SOURCE_DOMAIN_MAX_CHARS,
             tag="untrusted_evidence",
         )
+        raw_date_label = (
+            f"{s.published_date} ({s.date_provenance})"
+            if s.published_date and s.date_provenance
+            else (s.published_date or "n/a")
+        )
         published = sanitize_prompt_field(
-            s.published_date or "n/a",
-            max_chars=32,
+            raw_date_label,
+            max_chars=48,
             tag="untrusted_evidence",
         )
         source_items.append(
@@ -776,6 +782,22 @@ async def synthesize_report_sections(
     return summary_text.strip(), sections, overall_consensus, resp, removed_citations
 
 
+def _format_markdown_source_date(
+    published_date: str | None,
+    date_provenance: str | None,
+) -> str:
+    valid_date = normalize_date(published_date)
+    if not valid_date:
+        return ""
+    if date_provenance == "published":
+        return f" · published {valid_date}"
+    if date_provenance == "modified":
+        return f" · modified {valid_date}"
+    if date_provenance == "created":
+        return f" · created {valid_date}"
+    return f" · date {valid_date}"
+
+
 def render_report_markdown(report: ResearchReport) -> str:
     """Render a clean, portable Markdown research dossier with per-section source ledgers."""
     source_map = {s.source_id: s for s in report.sources}
@@ -819,9 +841,10 @@ def render_report_markdown(report: ResearchReport) -> str:
                         if src.content_kind == "search_snippet"
                         else ""
                     )
+                    date_tag = _format_markdown_source_date(src.published_date, src.date_provenance)
                     lines.append(
                         f"- **[{sid}]** [{src.title}]({src.url}) — `{src.domain}` "
-                        f"· `{src.authority_tier.value}`{kind_tag}{cache_tag}"
+                        f"· `{src.authority_tier.value}`{date_tag}{kind_tag}{cache_tag}"
                     )
         else:
             lines.append("- *No direct sources bound to this section.*")
@@ -848,9 +871,10 @@ def render_report_markdown(report: ResearchReport) -> str:
     lines.append("## Full Source Registry")
     lines.append("")
     for s in report.sources:
+        date_tag = _format_markdown_source_date(s.published_date, s.date_provenance)
         lines.append(
             f"- **[{s.source_id}]** [{s.title}]({s.url}) — `{s.provider}` · `{s.authority_tier.value}` "
-            f"· {s.word_count} words"
+            f"· {s.word_count} words{date_tag}"
         )
     lines.append("")
     return "\n".join(lines)

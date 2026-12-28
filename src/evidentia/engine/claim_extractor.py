@@ -67,9 +67,20 @@ async def extract_claims_for_source(
     relevance_query = " ".join([topic, *target_clusters])
     focused_body = select_relevant_passages(body, relevance_query, max_chars=5500)
     framed_source = wrap_untrusted_content("untrusted_source_text", focused_body, max_chars=5600)
+    if not source.published_date:
+        date_line = "Publication Date: unknown"
+    elif source.date_provenance == "published":
+        date_line = f"Published Date: {source.published_date}"
+    elif source.date_provenance == "modified":
+        date_line = f"Last Modified Date (publication date unknown): {source.published_date}"
+    elif source.date_provenance == "created":
+        date_line = f"Created Date (publication date unknown): {source.published_date}"
+    else:
+        date_line = f"Unclassified Source Date (publication date unconfirmed): {source.published_date}"
+
     framed_metadata = wrap_untrusted_content(
         "untrusted_source_text",
-        f"Source Title: {source.title}\nPublished Date: {source.published_date or 'unknown'}",
+        f"Source Title: {source.title}\n{date_line}",
         max_chars=1000,
     )
     user_prompt = (
@@ -101,7 +112,7 @@ async def extract_claims_for_source(
 
         quote_found = matched_source != "none"
         published_date = source.published_date or ""
-        published_year = published_date[:4] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", published_date) else ""
+        published_year = published_date[:4] if re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", published_date) else ""
         ungrounded = (
             find_ungrounded_numbers(
                 draft.statement,
@@ -130,6 +141,7 @@ async def extract_claims_for_source(
                 verbatim_quote=draft.verbatim_quote.strip(),
                 quote_verified=verified,
                 published_date=source.published_date,
+                date_provenance=source.date_provenance,
                 topic_cluster=draft.topic_cluster.strip() or "General",
                 authority_tier=source.authority_tier,
                 confidence=draft.confidence if verified else min(draft.confidence, 0.45),
