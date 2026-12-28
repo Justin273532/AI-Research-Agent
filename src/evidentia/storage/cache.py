@@ -64,19 +64,27 @@ def _normalize_netloc(netloc: str) -> str:
     return netloc.lower()
 
 
-def _filter_tracking_query(raw_query: str) -> str:
-    """Remove only explicitly supported tracking params while preserving order, repeats, and blanks."""
-    if not raw_query:
-        return ""
+def _filter_tracking_query(raw_query: str, *, has_query_delimiter: bool) -> tuple[str, bool]:
+    """Remove only explicitly supported tracking params while preserving order, repeats, empty segments, and `?`.
+
+    Returns `(clean_query, keep_query_delimiter)`.
+    """
+    if not has_query_delimiter:
+        return "", False
+    if raw_query == "":
+        # Explicit empty query (`/path?`) remains distinct from `/path`.
+        return "", True
     kept: list[str] = []
     for segment in raw_query.split("&"):
-        if not segment:
-            continue
-        raw_key = segment.split("=", 1)[0]
-        if unquote_plus(raw_key).lower() in TRACKING_QUERY_PARAMS:
-            continue
+        if segment != "":
+            raw_key = segment.split("=", 1)[0]
+            if unquote_plus(raw_key).lower() in TRACKING_QUERY_PARAMS:
+                continue
         kept.append(segment)
-    return "&".join(kept)
+    if not kept:
+        # All segments were explicitly stripped tracking parameters (e.g. `/path?utm_source=hn` -> `/path`).
+        return "", False
+    return "&".join(kept), True
 
 
 def canonicalize_url(url: str) -> str:
@@ -91,15 +99,23 @@ def canonicalize_url(url: str) -> str:
     Preserves:
     - Origin distinctions (`http` vs `https`, `www.` vs apex, explicit ports)
     - Path trailing slashes and case (`/path` vs `/path/`, `/Docs` vs `/docs`)
-    - Query parameter order, repeated keys, blank values (`?flag` vs `?flag=` vs absent), and
-      non-tracking parameters such as `ref`.
+    - Query parameter order, repeated keys, blank/empty segments (`?`, `?&`, `a=1&&b=2`,
+      `?&a=1`, `?a=1&`, `?flag` vs `?flag=` vs absent), and non-tracking parameters such as `ref`.
     """
-    parts = urlsplit(url.strip())
+    raw = url.strip()
+    has_query_delimiter = "?" in raw.split("#", 1)[0]
+    parts = urlsplit(raw)
     scheme = parts.scheme.lower() or "https"
     netloc = _normalize_netloc(parts.netloc)
     path = parts.path if parts.path else "/"
-    clean_query = _filter_tracking_query(parts.query)
-    return urlunsplit((scheme, netloc, path, clean_query, ""))
+    clean_query, keep_query_delimiter = _filter_tracking_query(
+        parts.query,
+        has_query_delimiter=has_query_delimiter,
+    )
+    base = urlunsplit((scheme, netloc, path, clean_query, ""))
+    if keep_query_delimiter and not clean_query:
+        return f"{base}?"
+    return base
 
 
 def make_page_cache_key(url: str) -> str:
