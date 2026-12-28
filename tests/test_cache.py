@@ -422,6 +422,7 @@ def test_deterministic_clock_boundary_and_mixed_timezone_expiry_pruning(tmp_path
         ("z_suffix_exact", "2026-06-01T12:00:00Z", True),
         ("z_suffix_future", "2026-06-01T12:00:01Z", False),
         ("naive_exact", "2026-06-01T12:00:00", True),
+        ("corrupt_numeric_prefix", "2026-99-99-corrupt", True),
         ("corrupt_alpha", "not-a-timestamp", True),
         ("corrupt_low", "0000-00-00-corrupt", True),
     ]
@@ -724,8 +725,14 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
     future_outside_window = (t0 + timedelta(hours=24)).isoformat()
     future_inside_window = (t0 + timedelta(hours=1)).isoformat()
 
-    def _measure_vm_steps(row_count: int, expires_iso: str) -> tuple[int, str]:
-        db_path = tmp_path / f"scale_{row_count}_{expires_iso[11:13]}.db"
+    def _measure_vm_steps(
+        row_count: int,
+        expires_iso: str,
+        *,
+        use_mid_after_cursor: bool = False,
+    ) -> tuple[int, str]:
+        suffix = "mid" if use_mid_after_cursor else "start"
+        db_path = tmp_path / f"scale_{row_count}_{expires_iso[11:13]}_{suffix}.db"
         db = Database(db_path)
         with db.connect() as conn:
             conn.executemany(
@@ -738,11 +745,21 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
         try:
-            plan = conn.execute(
-                "EXPLAIN QUERY PLAN SELECT canonical_url, expires_at FROM page_cache "
-                "WHERE expires_at <= ? ORDER BY expires_at ASC, canonical_url ASC LIMIT 10",
-                ((t0 + timedelta(hours=15)).isoformat(),),
-            ).fetchone()[3]
+            if use_mid_after_cursor:
+                mid_pk = f"v3::https://example.org/{row_count // 2:06d}"
+                start_cursors = (None, (expires_iso, mid_pk))
+                plan = conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT canonical_url, expires_at FROM page_cache "
+                    "WHERE (expires_at, canonical_url) > (?, ?) ORDER BY expires_at ASC, canonical_url ASC LIMIT 10",
+                    (expires_iso, mid_pk),
+                ).fetchone()[3]
+            else:
+                start_cursors = (None, None)
+                plan = conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT canonical_url, expires_at FROM page_cache "
+                    "WHERE expires_at <= ? ORDER BY expires_at ASC, canonical_url ASC LIMIT 10",
+                    ((t0 + timedelta(hours=15)).isoformat(),),
+                ).fetchone()[3]
             steps = 0
 
             def _count() -> int:
@@ -758,6 +775,7 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
                 now=t0,
                 max_rows=10,
                 max_scan=10,
+                start_cursors=start_cursors,
             )
             assert deleted == 0
             return steps, str(plan)
@@ -769,9 +787,71 @@ def test_bounded_prune_scan_is_sublinear_across_populated_caches(tmp_path: Path)
     assert "COVERING INDEX" in plan_1k and "COVERING INDEX" in plan_20k
     assert steps_20k_out <= max(steps_1k_out * 2, 500)
 
+    steps_1k_cont, plan_1k_cont = _measure_vm_steps(1000, future_outside_window, use_mid_after_cursor=True)
+    steps_20k_cont, plan_20k_cont = _measure_vm_steps(20000, future_outside_window, use_mid_after_cursor=True)
+    assert "COVERING INDEX" in plan_1k_cont and "COVERING INDEX" in plan_20k_cont
+    assert steps_20k_cont <= max(steps_1k_cont * 2, 500)
+
     steps_1k_in, _ = _measure_vm_steps(1000, future_inside_window)
     steps_20k_in, _ = _measure_vm_steps(20000, future_inside_window)
     assert steps_20k_in <= max(steps_1k_in * 2, 500)
+
+
+def test_mid_range_malformed_timestamp_pruned_by_clear_and_progressive_prune(tmp_path: Path) -> None:
+    db = Database(tmp_path / "mid_range_corrupt.db")
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    created_iso = (t0 - timedelta(hours=1)).isoformat()
+    valid_future_iso = "2026-06-05T12:00:00+00:00"
+    malformed_mid_iso = "2026-99-99-corrupt"
+    sample_results = json.dumps([
+        SearchResult(title="Hit", url="https://example.org/hit", provider="tavily").model_dump()
+    ])
+
+    def _insert_corrupt_pair() -> None:
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO search_cache VALUES (?, 'tavily', 'q_corrupt', ?, ?, ?, 0)",
+                ("sk_corrupt_mid", sample_results, created_iso, malformed_mid_iso),
+            )
+            conn.execute(
+                "INSERT INTO page_cache VALUES (?, 'Corrupt', 'example.org', ?, NULL, 'Corrupt body.', 2, ?, ?, 0)",
+                ("v3::https://example.org/corrupt-mid", AuthorityTier.GENERAL_WEB.value, created_iso, malformed_mid_iso),
+            )
+
+    with db.connect() as conn:
+        for i in range(25):
+            conn.execute(
+                "INSERT INTO search_cache VALUES (?, 'tavily', ?, ?, ?, ?, 1)",
+                (f"sk_valid_{i:03d}", f"q_valid_{i:03d}", sample_results, created_iso, valid_future_iso),
+            )
+            conn.execute(
+                "INSERT INTO page_cache VALUES (?, 'Valid', 'example.org', ?, NULL, 'Valid body.', 2, ?, ?, 1)",
+                (f"v3::https://example.org/valid/{i:03d}", AuthorityTier.GENERAL_WEB.value, created_iso, valid_future_iso),
+            )
+    _insert_corrupt_pair()
+
+    cache = ResearchCache(db, ttl_hours=24, clock=lambda: t0, auto_prune=False)
+
+    # Bounded progressive prune must reach and delete `2026-99-99-corrupt` behind 25 valid future rows.
+    r1 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+    r2 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+    r3 = cache.prune_expired(max_rows_per_table=10, max_scan_per_table=10)
+    assert r1 == {"deleted_search_entries": 0, "deleted_page_entries": 0}
+    assert r2 == {"deleted_search_entries": 0, "deleted_page_entries": 0}
+    assert r3 == {"deleted_search_entries": 1, "deleted_page_entries": 1}
+    assert cache.stats()["search_entries"] == 25
+    assert cache.stats()["page_entries"] == 25
+
+    # Explicit clear(expired_only=True) must delete `2026-99-99-corrupt` immediately while preserving valid rows.
+    _insert_corrupt_pair()
+    assert cache.stats()["search_entries"] == 26
+    assert cache.stats()["page_entries"] == 26
+    cleared = cache.clear(expired_only=True)
+    assert cleared == {"deleted_search_entries": 1, "deleted_page_entries": 1}
+    assert cache.stats()["search_entries"] == 25
+    assert cache.stats()["page_entries"] == 25
+    assert cache.get_page("https://example.org/corrupt-mid") is None
+    assert cache.get_page("https://example.org/valid/000") is not None
 
 
 def test_progressive_cursor_reaches_plus14_expired_row_behind_valid_rows(tmp_path: Path) -> None:
