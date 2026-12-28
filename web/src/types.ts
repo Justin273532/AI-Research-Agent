@@ -141,6 +141,13 @@ export interface RunSummary {
   conflicts_count: number;
 }
 
+export interface ProgressCounters {
+  searches: number;
+  sources: number;
+  claims: number;
+  conflicts: number;
+}
+
 export interface ProgressEvent {
   run_id: string;
   event_type: string;
@@ -148,6 +155,7 @@ export interface ProgressEvent {
   message: string;
   timestamp: string;
   step?: ResearchStep | null;
+  counters?: ProgressCounters | null;
   payload?: Record<string, unknown>;
 }
 

@@ -1,24 +1,21 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Circle, CircleSlash, Loader2, PencilLine, RotateCcw, Square, TriangleAlert, WifiOff } from "lucide-react";
 import { CONFLICT_LABELS, STAGE_LABELS, STAGE_ORDER, formatDuration } from "../lib/labels";
-import type { ResearchStep } from "../types";
+import { EMPTY_PROGRESS_COUNTERS, type LiveConflict } from "../lib/live-progress";
+import type { ProgressCounters, ResearchStep } from "../types";
 import { Badge, Button, Card } from "./ui";
 
 export type LivePhase = "running" | "cancelling" | "failed" | "cancelled" | "lost";
-
-export interface LiveConflict {
-  conflict_id: string;
-  topic: string;
-  conflict_type: string;
-  resolved: boolean;
-}
+export type { LiveConflict };
 
 interface RunProgressProps {
   topic: string;
   stage: string | null;
+  visitedStages?: string[];
   message: string;
   steps: ResearchStep[];
   conflicts: LiveConflict[];
+  counters?: ProgressCounters;
   startedAt: number | null;
   phase: LivePhase;
   error: string | null;
@@ -28,20 +25,14 @@ interface RunProgressProps {
   onEdit: () => void;
 }
 
-function lastNumber(steps: ResearchStep[], re: RegExp): number | null {
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const m = steps[i].output_summary.match(re);
-    if (m) return Number(m[1]);
-  }
-  return null;
-}
-
 export function RunProgress({
   topic,
   stage,
+  visitedStages = [],
   message,
   steps,
   conflicts,
+  counters = EMPTY_PROGRESS_COUNTERS,
   startedAt,
   phase,
   error,
@@ -60,21 +51,15 @@ export function RunProgress({
   }, [active]);
 
   const currentIdx = Math.max(0, STAGE_ORDER.indexOf((stage || "planner") as (typeof STAGE_ORDER)[number]));
-  const seen = new Set(steps.map((s) => s.stage));
-  const searches = steps.filter((s) => /search/i.test(s.action)).length;
-  const sources = steps
-    .filter((s) => s.stage === "extract" || s.action === "Extract counter-evidence claims")
-    .reduce((acc, s) => {
-      const m = s.output_summary.match(/(\d+) clean sources|(\d+) new skeptical sources/) || s.input_summary.match(/(\d+) new skeptical sources/);
-      return acc + (m ? Number(m[1] || m[2]) : 0);
-    }, 0);
-  const claims = lastNumber(steps, /(\d+) claims extracted/);
+  const seen = new Set([...visitedStages, ...steps.map((s) => s.stage)]);
+  const showClaims =
+    counters.claims > 0 || seen.has("claims") || currentIdx >= STAGE_ORDER.indexOf("claims");
 
   const stats = [
-    { label: "Searches", value: searches },
-    { label: "Pages read", value: sources },
-    ...(claims !== null ? [{ label: "Points extracted", value: claims }] : []),
-    { label: "Disagreements", value: conflicts.length },
+    { label: "Searches", value: counters.searches },
+    { label: "Pages read", value: counters.sources },
+    ...(showClaims ? [{ label: "Points extracted", value: counters.claims }] : []),
+    { label: "Disagreements", value: counters.conflicts },
   ];
 
   const finished = phase === "failed" || phase === "cancelled" || phase === "lost";

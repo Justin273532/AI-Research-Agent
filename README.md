@@ -223,3 +223,9 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   preserving planned query order for deterministic hit ranking, `S#`/`C#` IDs, source
   budgets, and Evidence Graph construction. Any error or cancellation cancels and drains
   all remaining pending search tasks cleanly with zero stray task exceptions.
+- Live progress streaming (`ProgressEvent`) emits explicit `stage_start` events for every
+  active phase including page reading (`extract`), typed cumulative `counters`
+  (`searches`, `sources`, `claims`, `conflicts` across extraction, skeptic, and tie-breaker
+  stages without parsing display strings or double-counting), and authoritative
+  `conflicts_updated` snapshots that replace the live conflict list atomically (pruning
+  stale IDs, including resetting to zero conflicts after tie-breaker re-arbitration).
