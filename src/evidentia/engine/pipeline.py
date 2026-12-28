@@ -90,7 +90,8 @@ class ResearchPipeline:
         """Execute a complete auditable research run and persist it to SQLite."""
         run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
         t0 = time.perf_counter()
-        self.router.reset_stats()
+        # Scope usage counters strictly to this run while sharing the provider quota throttle.
+        run_router = self.router.scoped()
 
         steps: list[ResearchStep] = []
         skeptic_enabled = (
@@ -144,7 +145,7 @@ class ResearchPipeline:
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="planner", message="Decomposing topic into research angles..."),
         )
         s_start = time.perf_counter()
-        plan, plan_resp = await create_research_plan(self.router, topic, depth=depth)
+        plan, plan_resp = await create_research_plan(run_router, topic, depth=depth)
         await record_step(
             stage="planner",
             action="Decompose research plan",
@@ -218,7 +219,7 @@ class ResearchPipeline:
         )
         c_start = time.perf_counter()
         claim_batch = await extract_claims_batch(
-            self.router,
+            run_router,
             topic,
             sources,
             plan.target_clusters,
@@ -248,7 +249,7 @@ class ResearchPipeline:
             )
             sk_start = time.perf_counter()
             skeptic_plan, sk_resp = await generate_skeptic_queries(
-                self.router, topic, claims, max_queries=2
+                run_router, topic, claims, max_queries=2
             )
             await record_step(
                 stage="skeptic",
@@ -301,7 +302,7 @@ class ResearchPipeline:
                     sources.extend(new_sources)
                     sk_c_start = time.perf_counter()
                     sk_batch = await extract_claims_batch(
-                        self.router,
+                        run_router,
                         topic,
                         new_sources,
                         plan.target_clusters,
@@ -334,7 +335,7 @@ class ResearchPipeline:
         )
         g_start = time.perf_counter()
         graph: EvidenceGraph
-        graph, g_resp = await build_evidence_graph(self.router, topic, claims, sources)
+        graph, g_resp = await build_evidence_graph(run_router, topic, claims, sources)
         await record_step(
             stage="graph",
             action="Build Evidence Graph & detect conflicts",
@@ -412,7 +413,7 @@ class ResearchPipeline:
                 sources.extend(tb_sources)
                 tb_c_start = time.perf_counter()
                 tb_batch = await extract_claims_batch(
-                    self.router, topic, tb_sources, plan.target_clusters, concurrency=2, max_claims_per_source=2
+                    run_router, topic, tb_sources, plan.target_clusters, concurrency=2, max_claims_per_source=2
                 )
                 tb_claims = tb_batch.claims
                 start_cid = len(claims) + 1
@@ -435,7 +436,7 @@ class ResearchPipeline:
                     g2_start = time.perf_counter()
                     prior_conflicts = list(graph.conflicts)
                     graph, g2_resp = await build_evidence_graph(
-                        self.router, topic, claims, sources, prior_conflicts=prior_conflicts
+                        run_router, topic, claims, sources, prior_conflicts=prior_conflicts
                     )
                     resolved_now = sum(1 for c in graph.conflicts if c.resolved)
                     await record_step(
@@ -469,7 +470,7 @@ class ResearchPipeline:
             raise RuntimeError("Insufficient evidence: no claims could be extracted from retrieved sources.")
         w_start = time.perf_counter()
         summary, sections, overall_consensus, w_resp, removed_citations = await synthesize_report_sections(
-            self.router, topic, sources, graph
+            run_router, topic, sources, graph
         )
         removed_note = (
             f"; removed {len(removed_citations)} citation(s) to sources that do not exist"
@@ -490,9 +491,9 @@ class ResearchPipeline:
 
         metrics = RunMetrics(
             total_duration_ms=int((time.perf_counter() - t0) * 1000),
-            llm_calls=self.router.call_count,
-            total_input_tokens=self.router.total_input_tokens,
-            total_output_tokens=self.router.total_output_tokens,
+            llm_calls=run_router.call_count,
+            total_input_tokens=run_router.total_input_tokens,
+            total_output_tokens=run_router.total_output_tokens,
             search_queries_total=search_queries_total,
             search_cache_hits=search_cache_hits,
             page_cache_hits=page_cache_hits,
@@ -500,7 +501,7 @@ class ResearchPipeline:
             claims_extracted=len(graph.claims),
             claims_quote_verified=sum(1 for c in graph.claims if c.quote_verified),
             conflicts_detected=len(graph.conflicts),
-            providers_used=sorted(self.router.providers_used),
+            providers_used=sorted(run_router.providers_used),
         )
 
         report = ResearchReport(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar, Token
 from enum import Enum
 import json
 import math
@@ -13,6 +15,30 @@ from pydantic import BaseModel, Field
 from evidentia.security import redact_secrets
 
 T = TypeVar("T", bound=BaseModel)
+
+_ACTIVE_PROVIDER_PACER: ContextVar[Callable[[], Awaitable[float]] | None] = ContextVar(
+    "_ACTIVE_PROVIDER_PACER", default=None
+)
+
+
+def bind_active_provider_pacer(
+    pacer: Callable[[], Awaitable[float]] | None,
+) -> Token[Callable[[], Awaitable[float]] | None]:
+    """Bind the active router pacer to the current async task for provider-internal compatibility retries."""
+    return _ACTIVE_PROVIDER_PACER.set(pacer)
+
+
+def reset_active_provider_pacer(token: Token[Callable[[], Awaitable[float]] | None]) -> None:
+    """Restore the previous task-local provider pacer binding."""
+    _ACTIVE_PROVIDER_PACER.reset(token)
+
+
+async def pace_active_provider_retry() -> float:
+    """Pace a provider-internal compatibility retry through the active router throttle if present."""
+    pacer = _ACTIVE_PROVIDER_PACER.get()
+    if pacer is None:
+        return 0.0
+    return await pacer()
 
 
 class TaskRole(str, Enum):
@@ -36,11 +62,27 @@ class LLMResponse(BaseModel):
 class LLMProviderError(RuntimeError):
     """Raised when a provider call fails (rate limit, auth, network, etc.)."""
 
-    def __init__(self, provider: str, message: str, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        provider: str,
+        message: str,
+        retryable: bool = True,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         safe_msg = redact_secrets(message)
         super().__init__(f"[{provider}] {safe_msg}")
         self.provider = provider
         self.retryable = retryable
+        if retry_after_seconds is not None and (
+            isinstance(retry_after_seconds, bool)
+            or not isinstance(retry_after_seconds, (int, float))
+            or not math.isfinite(retry_after_seconds)
+            or retry_after_seconds < 0
+        ):
+            retry_after_seconds = None
+        self.retry_after_seconds: float | None = (
+            float(retry_after_seconds) if retry_after_seconds is not None else None
+        )
 
 
 class BaseLLMProvider(ABC):
@@ -48,6 +90,11 @@ class BaseLLMProvider(ABC):
 
     name: str
     model: str
+
+    @property
+    def quota_identity(self) -> str:
+        """Process-local quota bucket key shared by routers targeting the same provider account/model."""
+        return f"{self.name.strip().lower()}:{self.model.strip().lower()}"
 
     @abstractmethod
     async def generate(

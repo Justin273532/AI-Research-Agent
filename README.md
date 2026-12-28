@@ -186,3 +186,19 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   lightweight quote verification (~7 ms/claim on 20 KB pages) remains inline. Note that
   pure-Python HTML parsing in threads remains bounded by the CPython GIL under concurrent
   CPU load.
+- LLM rate-limit pacing and retry cooldown boundaries are coordinated process-locally per
+  provider quota identity (hashed API key fingerprint + normalized endpoint with default
+  `:80`/`:443` port normalization + model via `ProviderQuotaThrottle`) so concurrent research
+  and evaluation jobs share pacing and `429` cooldown windows without exposing raw API keys
+  or stalling unrelated providers/accounts. Provider SDK internal retries are disabled
+  (`max_retries=0` for OpenAI-compatible clients, single-attempt HTTP options for Gemini) and
+  `response_format` compatibility retries pace through the shared throttle so retries cannot
+  bypass pacing. Structured HTTP `Retry-After` headers (delta-seconds or HTTP-date) are
+  recorded in full on the shared throttle; when a provider's required cooldown exceeds the
+  router's single-retry wait cap (10 s by default), the router fails over to the next
+  provider instead of issuing premature retries. Usage accounting (`call_count`, token totals,
+  `providers_used`) is isolated per run via `LLMRouter.scoped()` so concurrent runs never
+  reset or mix metrics. Direct `run_eval_suite()` calls validate `limit` (`1–10`, matching
+  API/CLI bounds, or `None` for the full suite) and `depth` before scheduling any provider
+  work. Pacing is process-local (not a cross-process quota service) and reduces burst
+  rate-limit errors rather than guaranteeing zero upstream `429` responses.
