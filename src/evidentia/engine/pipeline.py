@@ -33,8 +33,10 @@ from evidentia.engine.planner import create_research_plan
 from evidentia.engine.skeptic import generate_skeptic_queries
 from evidentia.engine.synthesizer import render_report_markdown, synthesize_report_sections
 from evidentia.llm.router import LLMRouter
-from evidentia.models.events import ProgressCallback, ProgressEvent
+from evidentia.models.events import ProgressCallback, ProgressCounters, ProgressEvent
 from evidentia.models.schemas import (
+    AtomicClaim,
+    ConflictDossier,
     ConflictType,
     EvidenceGraph,
     ResearchReport,
@@ -213,6 +215,9 @@ class ResearchPipeline:
         run_router = self.router.scoped()
 
         steps: list[ResearchStep] = []
+        sources: list[SourceDocument] = []
+        claims: list[AtomicClaim] = []
+        current_conflicts: list[ConflictDossier] = []
         skeptic_enabled = (
             self.settings.evidentia_enable_skeptic if enable_skeptic is None else enable_skeptic
         )
@@ -220,6 +225,50 @@ class ResearchPipeline:
         search_queries_total = 0
         search_cache_hits = 0
         page_cache_hits = 0
+
+        def _progress_counters() -> ProgressCounters:
+            return ProgressCounters(
+                searches=search_queries_total,
+                sources=len(sources),
+                claims=len(claims),
+                conflicts=len(current_conflicts),
+            )
+
+        async def _emit_conflicts_snapshot(
+            graph_conflicts: list[ConflictDossier],
+            *,
+            updated: bool = False,
+        ) -> None:
+            nonlocal current_conflicts
+            current_conflicts = list(graph_conflicts)
+            prefix = "Updated Conflict" if updated else "Conflict"
+            for conflict in current_conflicts:
+                await self._emit(
+                    on_progress,
+                    ProgressEvent(
+                        run_id=run_id,
+                        event_type="conflict_found",
+                        stage="graph",
+                        message=f"{prefix} [{conflict.conflict_type.value}]: {conflict.topic}",
+                        payload=conflict.model_dump(),
+                        counters=_progress_counters(),
+                    ),
+                )
+            await self._emit(
+                on_progress,
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="conflicts_updated",
+                    stage="graph",
+                    message=(
+                        f"{len(current_conflicts)} source disagreement(s) tracked"
+                        if current_conflicts
+                        else "No unresolved source disagreements"
+                    ),
+                    payload={"conflicts": [c.model_dump() for c in current_conflicts]},
+                    counters=_progress_counters(),
+                ),
+            )
 
         async def record_step(
             stage: str,
@@ -252,6 +301,7 @@ class ResearchPipeline:
                     stage=stage,
                     message=f"{action}: {output_summary}",
                     step=step,
+                    counters=_progress_counters(),
                 ),
             )
             return step
@@ -262,7 +312,13 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
-            ProgressEvent(run_id=run_id, event_type="stage_start", stage="planner", message="Decomposing topic into research angles..."),
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="planner",
+                message="Decomposing topic into research angles...",
+                counters=_progress_counters(),
+            ),
         )
         s_start = time.perf_counter()
         plan, plan_resp = await create_research_plan(run_router, topic, depth=depth)
@@ -283,7 +339,13 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
-            ProgressEvent(run_id=run_id, event_type="stage_start", stage="search", message="Searching multi-source connectors (with SQLite cache)..."),
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="search",
+                message="Searching multi-source connectors (with SQLite cache)...",
+                counters=_progress_counters(),
+            ),
         )
         primary_web = self.retrieval.primary_web_provider()
 
@@ -322,7 +384,17 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         all_hits = rank_search_hits([ex.results for ex in stage2_execs])
 
-        # Hydrate & clean top unique sources
+        # Hydrate & clean top unique sources (explicit `extract` reading stage)
+        await self._emit(
+            on_progress,
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="extract",
+                message="Reading and cleaning source pages...",
+                counters=_progress_counters(),
+            ),
+        )
         h_start = time.perf_counter()
         initial_cap = min(max_sources, max(3, max_sources - (3 if skeptic_enabled else 0)))
         sources, p_hits = await self.retrieval.hydrate_sources(
@@ -345,7 +417,13 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
-            ProgressEvent(run_id=run_id, event_type="stage_start", stage="claims", message="Extracting atomic claims & verifying exact source quotes..."),
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="claims",
+                message="Extracting atomic claims & verifying exact source quotes...",
+                counters=_progress_counters(),
+            ),
         )
         c_start = time.perf_counter()
         claim_batch = await extract_claims_batch(
@@ -357,7 +435,7 @@ class ResearchPipeline:
             max_claims_per_source=4,
         )
         raise_if_cancelled(cancel_event)
-        claims = claim_batch.claims
+        claims = list(claim_batch.claims)
         verified_initial = sum(1 for c in claims if c.quote_verified)
         err_note = f" ({len(claim_batch.errors)} sources failed)" if claim_batch.errors else ""
         await record_step(
@@ -377,7 +455,13 @@ class ResearchPipeline:
         if skeptic_enabled and claims:
             await self._emit(
                 on_progress,
-                ProgressEvent(run_id=run_id, event_type="stage_start", stage="skeptic", message="Red-Team Skeptic hunting for counter-evidence & disagreements..."),
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="stage_start",
+                    stage="skeptic",
+                    message="Red-Team Skeptic hunting for counter-evidence & disagreements...",
+                    counters=_progress_counters(),
+                ),
             )
             sk_start = time.perf_counter()
             skeptic_plan, sk_resp = await generate_skeptic_queries(
@@ -434,6 +518,7 @@ class ResearchPipeline:
                 new_sources: list[SourceDocument] = []
                 if remaining_slots > 0:
                     raise_if_cancelled(cancel_event)
+                    sk_h_start = time.perf_counter()
                     new_sources, sk_p_hits = await self.retrieval.hydrate_sources(
                         rank_search_hits(sk_groups),
                         max_sources=remaining_slots,
@@ -443,9 +528,18 @@ class ResearchPipeline:
                     )
                     raise_if_cancelled(cancel_event)
                     page_cache_hits += sk_p_hits
+                    if new_sources:
+                        sources.extend(new_sources)
+                        await record_step(
+                            stage="skeptic",
+                            action="Fetch counter-evidence sources",
+                            input_summary=f"{sum(len(g) for g in sk_groups)} counter-search hits",
+                            output_summary=f"+{len(new_sources)} skeptical sources ({sk_p_hits} from page cache)",
+                            cache_hit=sk_p_hits > 0,
+                            duration_ms=int((time.perf_counter() - sk_h_start) * 1000),
+                        )
                 if new_sources:
                     raise_if_cancelled(cancel_event)
-                    sources.extend(new_sources)
                     sk_c_start = time.perf_counter()
                     sk_batch = await extract_claims_batch(
                         run_router,
@@ -479,12 +573,19 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
-            ProgressEvent(run_id=run_id, event_type="stage_start", stage="graph", message="Building Signed Evidence Graph & detecting contradictions..."),
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="graph",
+                message="Building Signed Evidence Graph & detecting contradictions...",
+                counters=_progress_counters(),
+            ),
         )
         g_start = time.perf_counter()
         graph: EvidenceGraph
         graph, g_resp = await build_evidence_graph(run_router, topic, claims, sources)
         raise_if_cancelled(cancel_event)
+        current_conflicts = list(graph.conflicts)
         await record_step(
             stage="graph",
             action="Build Evidence Graph & detect conflicts",
@@ -493,18 +594,7 @@ class ResearchPipeline:
             provider=f"{g_resp.provider}:{g_resp.model}" if g_resp else "",
             duration_ms=int((time.perf_counter() - g_start) * 1000),
         )
-
-        for conflict in graph.conflicts:
-            await self._emit(
-                on_progress,
-                ProgressEvent(
-                    run_id=run_id,
-                    event_type="conflict_found",
-                    stage="graph",
-                    message=f"Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
-                    payload=conflict.model_dump(),
-                ),
-            )
+        await _emit_conflicts_snapshot(graph.conflicts, updated=False)
 
         # ======================================================================
         # STAGE 6: Targeted Tie-Breaker Search for Unresolved Conflicts
@@ -567,6 +657,7 @@ class ResearchPipeline:
 
             raise_if_cancelled(cancel_event)
             existing_urls = {canonicalize_url(s.url) for s in sources}
+            tb_h_start = time.perf_counter()
             tb_sources, tb_p_hits = await self.retrieval.hydrate_sources(
                 rank_search_hits(tb_groups),
                 max_sources=min(3, remaining_slots),
@@ -578,6 +669,14 @@ class ResearchPipeline:
             page_cache_hits += tb_p_hits
             if tb_sources:
                 sources.extend(tb_sources)
+                await record_step(
+                    stage="graph",
+                    action="Fetch tie-breaker sources",
+                    input_summary=f"{sum(len(g) for g in tb_groups)} tie-breaker hits",
+                    output_summary=f"+{len(tb_sources)} tie-breaker sources ({tb_p_hits} from page cache)",
+                    cache_hit=tb_p_hits > 0,
+                    duration_ms=int((time.perf_counter() - tb_h_start) * 1000),
+                )
                 tb_c_start = time.perf_counter()
                 tb_batch = await extract_claims_batch(
                     run_router, topic, tb_sources, plan.target_clusters, concurrency=2, max_claims_per_source=2
@@ -608,6 +707,7 @@ class ResearchPipeline:
                         run_router, topic, claims, sources, prior_conflicts=prior_conflicts
                     )
                     raise_if_cancelled(cancel_event)
+                    current_conflicts = list(graph.conflicts)
                     resolved_now = sum(1 for c in graph.conflicts if c.resolved)
                     await record_step(
                         stage="graph",
@@ -617,17 +717,7 @@ class ResearchPipeline:
                         provider=f"{g2_resp.provider}:{g2_resp.model}" if g2_resp else "",
                         duration_ms=int((time.perf_counter() - g2_start) * 1000),
                     )
-                    for conflict in graph.conflicts:
-                        await self._emit(
-                            on_progress,
-                            ProgressEvent(
-                                run_id=run_id,
-                                event_type="conflict_found",
-                                stage="graph",
-                                message=f"Updated Conflict [{conflict.conflict_type.value}]: {conflict.topic}",
-                                payload=conflict.model_dump(),
-                            ),
-                        )
+                    await _emit_conflicts_snapshot(graph.conflicts, updated=True)
 
         # ======================================================================
         # STAGE 7: Grounded Report Synthesis & SQLite Persistence
@@ -635,7 +725,13 @@ class ResearchPipeline:
         raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
-            ProgressEvent(run_id=run_id, event_type="stage_start", stage="synthesize", message="Compiling grounded report with section-level sources..."),
+            ProgressEvent(
+                run_id=run_id,
+                event_type="stage_start",
+                stage="synthesize",
+                message="Compiling grounded report with section-level sources...",
+                counters=_progress_counters(),
+            ),
         )
         if not graph.claims:
             raise RuntimeError("Insufficient evidence: no claims could be extracted from retrieved sources.")
@@ -729,6 +825,7 @@ class ResearchPipeline:
                     stage="complete",
                     message=f"Research complete ({report.run_id})",
                     payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
+                    counters=_progress_counters(),
                 ),
             )
         except asyncio.CancelledError:
