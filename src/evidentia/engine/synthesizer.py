@@ -44,7 +44,7 @@ _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 # Matches citation bracket groups containing only S# and/or C# tokens separated by ',' or ';'.
 # Uses horizontal spaces only (never crosses newlines) and skips Markdown inline links `[S1](url)`.
 _CITATION_GROUP_RE = re.compile(
-    r"(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()"
+    r"(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()(?![ \t]*:[ \t]+(?:<|https?://))"
 )
 _SOURCE_ID_TOKEN_RE = re.compile(r"\bS\d+\b")
 
