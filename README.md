@@ -202,3 +202,18 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   API/CLI bounds, or `None` for the full suite) and `depth` before scheduling any provider
   work. Pacing is process-local (not a cross-process quota service) and reduces burst
   rate-limit errors rather than guaranteeing zero upstream `429` responses.
+- Research cancellation (`POST /api/research/{run_id}/cancel` or **Stop research**) is
+  cooperative: it sets a shared cancellation signal, cancels the active asyncio task and
+  pending child search tasks, transitions the live run promptly to immutable terminal
+  `cancelled` status, and prevents scheduling any subsequent stages, provider calls,
+  hydration waves, or late SQLite report saves. Every pipeline run owns a cancellation
+  controller synchronized at the SQLite report-commit boundary: if cancellation wins before
+  `COMMIT`, the transaction rolls back cleanly with no report persisted; if `COMMIT` already
+  completed first, `completed` status and the saved report are preserved without late
+  overwrites. Native async provider calls (OpenAI-compatible clients and Gemini `aio`)
+  abort in-flight HTTP requests cooperatively; already-running synchronous work (such as
+  DuckDuckGo searches bounded by `DDGS(timeout=...)` on a dedicated 4-worker pool or PDF
+  extraction checking cancellation and timeout deadlines between pages) completes within
+  bounded limits rather than force-terminating OS threads. Upstream AI or search requests
+  already dispatched before cancellation takes effect may still incur provider usage or
+  quota.

@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import math
+import threading
 import httpx
 
+from evidentia.cancellation import current_cancel_event, raise_if_cancelled
 from evidentia.models.schemas import DateProvenance, SearchResult
 from evidentia.retrieval.base import BaseSearchConnector
 from evidentia.retrieval.extractor import normalize_date
+
+DDGS_MAX_CONCURRENCY = 4
+_DDGS_EXECUTOR_LOCK = threading.Lock()
+_DDGS_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _get_ddgs_executor() -> ThreadPoolExecutor:
+    global _DDGS_EXECUTOR
+    with _DDGS_EXECUTOR_LOCK:
+        if _DDGS_EXECUTOR is None:
+            _DDGS_EXECUTOR = ThreadPoolExecutor(
+                max_workers=DDGS_MAX_CONCURRENCY,
+                thread_name_prefix="evidentia-ddgs",
+            )
+        return _DDGS_EXECUTOR
 
 
 class TavilyConnector(BaseSearchConnector):
@@ -20,6 +39,7 @@ class TavilyConnector(BaseSearchConnector):
         self.timeout = timeout
 
     async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        raise_if_cancelled()
         if not self.api_key.strip():
             return []
 
@@ -66,13 +86,26 @@ class DuckDuckGoConnector(BaseSearchConnector):
         self.timeout = timeout
 
     async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        cancel_event = current_cancel_event()
+        raise_if_cancelled(cancel_event)
+        ddgs_timeout = max(1, int(math.ceil(max(0.1, float(self.timeout)))))
+
         def _run_ddg() -> list[dict]:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
             from ddgs import DDGS
 
-            with DDGS() as ddgs:
+            with DDGS(timeout=ddgs_timeout) as ddgs:
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
                 return list(ddgs.text(query, max_results=max_results))
 
-        raw_items = await asyncio.wait_for(asyncio.to_thread(_run_ddg), timeout=self.timeout)
+        loop = asyncio.get_running_loop()
+        raw_items = await asyncio.wait_for(
+            loop.run_in_executor(_get_ddgs_executor(), _run_ddg),
+            timeout=self.timeout,
+        )
+        raise_if_cancelled(cancel_event)
         results: list[SearchResult] = []
         for item in raw_items:
             url = item.get("href") or item.get("url")

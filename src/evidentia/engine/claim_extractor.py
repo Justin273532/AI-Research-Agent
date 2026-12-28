@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import re
 from pydantic import BaseModel, Field
 
+from evidentia.cancellation import raise_if_cancelled
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
 from evidentia.models.schemas import AtomicClaim, DateProvenance, SourceDocument
@@ -71,6 +72,7 @@ async def extract_claims_for_source(
     max_claims: int = 4,
 ) -> tuple[list[AtomicClaim], LLMResponse | None]:
     """Decompose a single SourceDocument into verified AtomicClaims."""
+    raise_if_cancelled()
     full_text_body = (source.full_text or "").strip()
     excerpt_body = (source.excerpt or "").strip()
     using_full_text = len(full_text_body) >= 40
@@ -200,7 +202,9 @@ async def extract_claims_batch(
     sem = asyncio.Semaphore(concurrency)
 
     async def _worker(src: SourceDocument) -> tuple[list[AtomicClaim], tuple[str, str] | None, str | None]:
+        raise_if_cancelled()
         async with sem:
+            raise_if_cancelled()
             try:
                 extracted, resp = await extract_claims_for_source(
                     router,
@@ -211,6 +215,8 @@ async def extract_claims_batch(
                 )
                 prov = f"{resp.provider}:{resp.model}" if resp else None
                 return extracted, None, prov
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 return [], (src.source_id, redact_secrets(str(exc))), None
 

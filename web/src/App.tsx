@@ -377,7 +377,7 @@ export default function App() {
             } else {
               setReportError(
                 status.status === "cancelled"
-                  ? "This research was cancelled before it finished, so no report was saved."
+                  ? "This research was cancelled before it finished, so no report was saved. Provider requests already sent before stopping may still count toward usage."
                   : `This research failed before finishing${status.error ? `: ${status.error}` : "."}`
               );
             }

@@ -14,9 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 import uuid
 
+from evidentia.cancellation import (
+    RunCancelController,
+    cancellation_scope,
+    is_cancelled,
+    raise_if_cancelled,
+)
 from evidentia.config import DEPTH_MAX_SOURCES, Settings
 from evidentia.engine.claim_extractor import extract_claims_batch
 from evidentia.engine.evidence_graph import build_evidence_graph
@@ -86,8 +93,38 @@ class ResearchPipeline:
         enable_skeptic: bool | None = None,
         on_progress: ProgressCallback | None = None,
         run_id: str | None = None,
+        cancel_event: RunCancelController | threading.Event | None = None,
     ) -> ResearchReport:
         """Execute a complete auditable research run and persist it to SQLite."""
+        with cancellation_scope(cancel_event, ensure=True) as controller:
+            assert controller is not None
+            try:
+                return await self._run_scoped(
+                    topic,
+                    depth=depth,
+                    use_cache=use_cache,
+                    enable_skeptic=enable_skeptic,
+                    on_progress=on_progress,
+                    run_id=run_id,
+                    controller=controller,
+                )
+            except asyncio.CancelledError:
+                controller.try_request_cancel()
+                raise
+
+    async def _run_scoped(
+        self,
+        topic: str,
+        *,
+        depth: str,
+        use_cache: bool,
+        enable_skeptic: bool | None,
+        on_progress: ProgressCallback | None,
+        run_id: str | None,
+        controller: RunCancelController,
+    ) -> ResearchReport:
+        cancel_event = controller
+        raise_if_cancelled(cancel_event)
         run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
         t0 = time.perf_counter()
         # Scope usage counters strictly to this run while sharing the provider quota throttle.
@@ -140,12 +177,14 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 1: Research Planning
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="planner", message="Decomposing topic into research angles..."),
         )
         s_start = time.perf_counter()
         plan, plan_resp = await create_research_plan(run_router, topic, depth=depth)
+        raise_if_cancelled(cancel_event)
         await record_step(
             stage="planner",
             action="Decompose research plan",
@@ -159,6 +198,7 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 2: Parallel Multi-Source Cached Search + Hydration
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="search", message="Searching multi-source connectors (with SQLite cache)..."),
@@ -166,32 +206,45 @@ class ResearchPipeline:
         primary_web = self.retrieval.primary_web_provider()
 
         async def _indexed_search(idx: int, provider: str, query: str) -> tuple[int, SearchExecutionResult]:
+            raise_if_cancelled(cancel_event)
             return idx, await self.retrieval.search_one(provider, query, max_results=3, use_cache=use_cache)
 
-        search_tasks = []
+        search_tasks: list[asyncio.Task[tuple[int, SearchExecutionResult]]] = []
         for pq in plan.queries:
             for conn in pq.connectors:
                 provider = primary_web if conn == "web" else conn
-                search_tasks.append(_indexed_search(len(search_tasks), provider, pq.query))
+                search_tasks.append(
+                    asyncio.create_task(_indexed_search(len(search_tasks), provider, pq.query))
+                )
 
-        # Log searches live as they finish, but rank hits by plan order (not by network latency)
+        # Log searches live as they finish, but rank hits by plan order (not by network latency).
+        # Explicitly cancel remaining child tasks if the run is cancelled mid-search.
         results_by_task: dict[int, list[SearchResult]] = {}
-        for task in asyncio.as_completed(search_tasks):
-            task_idx, ex = await task
-            search_queries_total += 1
-            if ex.cache_hit:
-                search_cache_hits += 1
-            results_by_task[task_idx] = ex.results
-            await record_step(
-                stage="search",
-                action=f"Search [{ex.provider}]",
-                input_summary=ex.query,
-                output_summary=f"{len(ex.results)} hits" + (f" (err: {ex.error})" if ex.error else ""),
-                provider=ex.provider,
-                cache_hit=ex.cache_hit,
-                duration_ms=ex.duration_ms,
-            )
+        try:
+            for task in asyncio.as_completed(search_tasks):
+                task_idx, ex = await task
+                raise_if_cancelled(cancel_event)
+                search_queries_total += 1
+                if ex.cache_hit:
+                    search_cache_hits += 1
+                results_by_task[task_idx] = ex.results
+                await record_step(
+                    stage="search",
+                    action=f"Search [{ex.provider}]",
+                    input_summary=ex.query,
+                    output_summary=f"{len(ex.results)} hits" + (f" (err: {ex.error})" if ex.error else ""),
+                    provider=ex.provider,
+                    cache_hit=ex.cache_hit,
+                    duration_ms=ex.duration_ms,
+                )
+        except BaseException:
+            for t in search_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*search_tasks, return_exceptions=True)
+            raise
 
+        raise_if_cancelled(cancel_event)
         all_hits = rank_search_hits([results_by_task.get(i, []) for i in range(len(search_tasks))])
 
         # Hydrate & clean top unique sources
@@ -200,6 +253,7 @@ class ResearchPipeline:
         sources, p_hits = await self.retrieval.hydrate_sources(
             all_hits, max_sources=initial_cap, use_cache=use_cache
         )
+        raise_if_cancelled(cancel_event)
         page_cache_hits += p_hits
         await record_step(
             stage="extract",
@@ -213,6 +267,7 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 3: Atomic Claim Extraction + Verbatim Quote Verification
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="claims", message="Extracting atomic claims & verifying exact source quotes..."),
@@ -226,6 +281,7 @@ class ResearchPipeline:
             concurrency=2,
             max_claims_per_source=4,
         )
+        raise_if_cancelled(cancel_event)
         claims = claim_batch.claims
         verified_initial = sum(1 for c in claims if c.quote_verified)
         err_note = f" ({len(claim_batch.errors)} sources failed)" if claim_batch.errors else ""
@@ -242,6 +298,7 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 4: Adversarial Red-Team Skeptic Loop
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         if skeptic_enabled and claims:
             await self._emit(
                 on_progress,
@@ -251,6 +308,7 @@ class ResearchPipeline:
             skeptic_plan, sk_resp = await generate_skeptic_queries(
                 run_router, topic, claims, max_queries=2
             )
+            raise_if_cancelled(cancel_event)
             await record_step(
                 stage="skeptic",
                 action="Generate adversarial counter-queries",
@@ -269,6 +327,7 @@ class ResearchPipeline:
                             self.retrieval.search_one(provider, sq.query, max_results=2, use_cache=use_cache)
                         )
                 sk_execs = await asyncio.gather(*sk_tasks)
+                raise_if_cancelled(cancel_event)
                 sk_groups: list[list[SearchResult]] = []
                 for ex in sk_execs:
                     search_queries_total += 1
@@ -290,6 +349,7 @@ class ResearchPipeline:
                 remaining_slots = max(0, max_sources - len(sources))
                 new_sources: list[SourceDocument] = []
                 if remaining_slots > 0:
+                    raise_if_cancelled(cancel_event)
                     new_sources, sk_p_hits = await self.retrieval.hydrate_sources(
                         rank_search_hits(sk_groups),
                         max_sources=remaining_slots,
@@ -297,8 +357,10 @@ class ResearchPipeline:
                         existing_urls=existing_urls,
                         start_index=len(sources) + 1,
                     )
+                    raise_if_cancelled(cancel_event)
                     page_cache_hits += sk_p_hits
                 if new_sources:
+                    raise_if_cancelled(cancel_event)
                     sources.extend(new_sources)
                     sk_c_start = time.perf_counter()
                     sk_batch = await extract_claims_batch(
@@ -309,6 +371,7 @@ class ResearchPipeline:
                         concurrency=2,
                         max_claims_per_source=3,
                     )
+                    raise_if_cancelled(cancel_event)
                     new_claims = sk_batch.claims
                     # Re-index newly added claims cleanly
                     start_cid = len(claims) + 1
@@ -329,6 +392,7 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 5: Signed Evidence Graph & Contradiction Arbitration
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="graph", message="Building Signed Evidence Graph & detecting contradictions..."),
@@ -336,6 +400,7 @@ class ResearchPipeline:
         g_start = time.perf_counter()
         graph: EvidenceGraph
         graph, g_resp = await build_evidence_graph(run_router, topic, claims, sources)
+        raise_if_cancelled(cancel_event)
         await record_step(
             stage="graph",
             action="Build Evidence Graph & detect conflicts",
@@ -360,12 +425,14 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 6: Targeted Tie-Breaker Search for Unresolved Conflicts
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         unresolved_with_query = [c for c in graph.conflicts if not c.resolved and c.tie_breaker_query]
         max_tie_breakers = 1 if depth == "quick" else 2
         remaining_slots = max(0, max_sources - len(sources))
         if unresolved_with_query and remaining_slots > 0:
             tb_groups: list[list[SearchResult]] = []
             for target_conflict in unresolved_with_query[:max_tie_breakers]:
+                raise_if_cancelled(cancel_event)
                 tb_query = target_conflict.tie_breaker_query or target_conflict.topic
                 tb_providers = [primary_web]
                 if (
@@ -400,6 +467,7 @@ class ResearchPipeline:
                         duration_ms=tb_ex.duration_ms,
                     )
 
+            raise_if_cancelled(cancel_event)
             existing_urls = {canonicalize_url(s.url) for s in sources}
             tb_sources, tb_p_hits = await self.retrieval.hydrate_sources(
                 rank_search_hits(tb_groups),
@@ -408,6 +476,7 @@ class ResearchPipeline:
                 existing_urls=existing_urls,
                 start_index=len(sources) + 1,
             )
+            raise_if_cancelled(cancel_event)
             page_cache_hits += tb_p_hits
             if tb_sources:
                 sources.extend(tb_sources)
@@ -415,6 +484,7 @@ class ResearchPipeline:
                 tb_batch = await extract_claims_batch(
                     run_router, topic, tb_sources, plan.target_clusters, concurrency=2, max_claims_per_source=2
                 )
+                raise_if_cancelled(cancel_event)
                 tb_claims = tb_batch.claims
                 start_cid = len(claims) + 1
                 for offset, tc in enumerate(tb_claims):
@@ -432,12 +502,14 @@ class ResearchPipeline:
                 )
 
                 if tb_claims:
+                    raise_if_cancelled(cancel_event)
                     # Re-run graph arbitration explicitly passing prior conflicts for resolution
                     g2_start = time.perf_counter()
                     prior_conflicts = list(graph.conflicts)
                     graph, g2_resp = await build_evidence_graph(
                         run_router, topic, claims, sources, prior_conflicts=prior_conflicts
                     )
+                    raise_if_cancelled(cancel_event)
                     resolved_now = sum(1 for c in graph.conflicts if c.resolved)
                     await record_step(
                         stage="graph",
@@ -462,6 +534,7 @@ class ResearchPipeline:
         # ======================================================================
         # STAGE 7: Grounded Report Synthesis & SQLite Persistence
         # ======================================================================
+        raise_if_cancelled(cancel_event)
         await self._emit(
             on_progress,
             ProgressEvent(run_id=run_id, event_type="stage_start", stage="synthesize", message="Compiling grounded report with section-level sources..."),
@@ -472,6 +545,7 @@ class ResearchPipeline:
         summary, sections, overall_consensus, w_resp, removed_citations = await synthesize_report_sections(
             run_router, topic, sources, graph
         )
+        raise_if_cancelled(cancel_event)
         removed_note = (
             f"; removed {len(removed_citations)} citation(s) to sources that do not exist"
             if removed_citations
@@ -517,16 +591,49 @@ class ResearchPipeline:
             metrics=metrics,
         )
         report.markdown = render_report_markdown(report)
-        await asyncio.to_thread(self.trace_store.save_report, report)
+        raise_if_cancelled(controller)
 
-        await self._emit(
-            on_progress,
-            ProgressEvent(
-                run_id=run_id,
-                event_type="run_complete",
-                stage="complete",
-                message=f"Research complete ({report.run_id})",
-                payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
-            ),
-        )
+        save_fn = self.trace_store.save_report
+        supports_commit_gate = "commit_gate" in inspect.signature(save_fn).parameters
+
+        def _save_report_tx() -> bool:
+            if controller.is_cancelled:
+                return False
+            if supports_commit_gate:
+                return bool(save_fn(report, commit_gate=controller.commit_transaction))
+            return controller.commit_transaction(lambda: save_fn(report))
+
+        save_future = asyncio.ensure_future(asyncio.to_thread(_save_report_tx))
+        save_future.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+        try:
+            saved = await asyncio.shield(save_future)
+        except asyncio.CancelledError:
+            if await controller.request_cancel_async():
+                raise
+            # Commit won atomically before cancellation reached the gate; absorb repeated cancels
+            # until the already-committed save_future returns its definitive result.
+            while not save_future.done():
+                try:
+                    await asyncio.shield(save_future)
+                except asyncio.CancelledError:
+                    continue
+            saved = save_future.result()
+
+        if not saved:
+            raise asyncio.CancelledError("Research run cancelled before saving report.")
+
+        try:
+            await self._emit(
+                on_progress,
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="run_complete",
+                    stage="complete",
+                    message=f"Research complete ({report.run_id})",
+                    payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
+                ),
+            )
+        except asyncio.CancelledError:
+            if not controller.is_committed:
+                raise
         return report
