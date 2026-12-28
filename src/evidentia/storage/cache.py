@@ -3,15 +3,16 @@
 Reduces repeated API calls dramatically, keeping EVIDENTIA comfortably inside $0 free tiers.
 
 Cache key contract & legacy policy:
-- Search keys use `SEARCH_CACHE_KEY_VERSION` (`v2::...` SHA-256).
-- Page keys use `PAGE_CACHE_KEY_VERSION` (`v2::<canonical_url>`), where `<canonical_url>`
+- Search keys use `SEARCH_CACHE_KEY_VERSION` (`v3::...` SHA-256), isolating lookups from
+  older `v2` rows that could hold pre-provenance Wikipedia extracts in `raw_content`.
+- Page keys use `PAGE_CACHE_KEY_VERSION` (`v3::<canonical_url>`), where `<canonical_url>`
   applies conservative resource normalization (scheme/host case, empty root path -> `/`,
   fragment stripping, and removal of explicitly supported ad/campaign tracking parameters)
   while preserving distinct origins (scheme, host, explicit port), path slashes/casing,
   and ordered/repeated/blank query parameters.
-- Legacy unversioned `page_cache` rows (raw URLs written before `v2`) are never read by
-  `v2` lookups and are never destructively migrated or deleted on startup; they expire
-  naturally via TTL (`clear(expired_only=True)`) or explicit `clear()`.
+- Legacy unversioned and `v2` cache rows are never read by `v3` lookups and are never
+  destructively migrated or deleted on startup; they expire naturally via TTL
+  (`clear(expired_only=True)`) or explicit `clear()`.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from evidentia.models.schemas import AuthorityTier, SearchResult
 from evidentia.storage.database import Database
 
-SEARCH_CACHE_KEY_VERSION = "v2"
-PAGE_CACHE_KEY_VERSION = "v2"
+SEARCH_CACHE_KEY_VERSION = "v3"
+PAGE_CACHE_KEY_VERSION = "v3"
 
 # Explicitly supported ad/campaign tracking parameters safe to strip without collapsing
 # semantic resource identifiers (intentionally excludes generic keys such as `ref`, `si`, `spm`).

@@ -191,10 +191,14 @@ class RetrievalManager:
             raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
             if not full_text:
-                # Only cache genuinely retrieved content. A failed fetch falls back to the search
-                # snippet in `excerpt` only, leaving `full_text` empty so provenance stays honest.
+                # Only cache genuinely retrieved full content. Intro extracts, search snippets,
+                # and failed fetches stay in `excerpt` only so `full_text` provenance remains honest.
                 cacheable = False
-                if len(raw_content) > 150:
+                raw_is_full_page = (
+                    len(raw_content) > 150
+                    and hit.content_kind not in {"intro_extract", "search_snippet"}
+                )
+                if raw_is_full_page:
                     full_text = raw_content
                     cacheable = True
                 else:
@@ -217,9 +221,22 @@ class RetrievalManager:
                     )
 
             if full_text:
-                excerpt = (snippet_text or full_text[:350]).strip()[:450]
+                if snippet_text:
+                    excerpt = snippet_text[:450]
+                    excerpt_kind = (
+                        "intro_extract" if hit.content_kind == "intro_extract" else "search_snippet"
+                    )
+                else:
+                    excerpt = full_text[:350].strip()[:450]
+                    excerpt_kind = None
+                doc_content_kind = "full_page"
             else:
                 excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
+                if hit.content_kind in {"intro_extract", "search_snippet"}:
+                    excerpt_kind = hit.content_kind
+                else:
+                    excerpt_kind = "search_snippet" if excerpt else None
+                doc_content_kind = excerpt_kind
             return SourceDocument(
                 source_id=f"S{idx}",
                 url=hit.url,
@@ -232,6 +249,8 @@ class RetrievalManager:
                 full_text=full_text[:MAX_PAGE_CHARS],
                 from_cache=from_cache,
                 word_count=len((full_text or excerpt).split()),
+                content_kind=doc_content_kind,
+                excerpt_kind=excerpt_kind,
             )
 
         docs = await asyncio.gather(

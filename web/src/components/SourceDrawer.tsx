@@ -85,6 +85,11 @@ function SourceList({
                   <span className="block text-xs mt-1" style={{ color: "var(--text-muted)" }}>
                     {s.domain} · {TIER_LABELS[s.authority_tier] || "Web article"}
                     {s.published_date ? ` · ${formatDateShort(s.published_date)}` : ""}
+                    {!s.full_text && s.content_kind === "intro_extract"
+                      ? " · Intro extract"
+                      : !s.full_text && s.content_kind === "search_snippet"
+                      ? " · Search snippet"
+                      : ""}
                   </span>
                   <span className="block text-xs mt-1" style={{ color: stats.total ? "var(--text-muted)" : "var(--text-subtle)" }}>
                     {stats.total
@@ -157,6 +162,8 @@ function SourceReader({
   const next = idx < report.sources.length - 1 ? report.sources[idx + 1] : null;
   const fullText = source.full_text || "";
   const excerpt = source.excerpt || "";
+  const isIntroExtract =
+    source.excerpt_kind === "intro_extract" || source.content_kind === "intro_extract";
 
   const fullTextSpans = useMemo(() => (fullText ? tokenizeWithSpans(fullText) : []), [fullText]);
   const excerptSpans = useMemo(() => (excerpt ? tokenizeWithSpans(excerpt) : []), [excerpt]);
@@ -274,6 +281,10 @@ function SourceReader({
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
           {source.published_date && <Badge tone="neutral">{formatDateShort(source.published_date)}</Badge>}
+          {!fullText && isIntroExtract && <Badge tone="neutral">Intro extract</Badge>}
+          {!fullText && !isIntroExtract && (source.excerpt_kind === "search_snippet" || source.content_kind === "search_snippet") && (
+            <Badge tone="neutral">Search snippet</Badge>
+          )}
           {source.from_cache && <Badge tone="neutral">Saved copy</Badge>}
         </div>
         <p className="text-xs" style={{ color: "var(--text-muted)" }}>
@@ -325,7 +336,7 @@ function SourceReader({
                         </Badge>
                       ) : claim.quote_verified && resolved?.provenance === "excerpt" ? (
                         <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
-                          Quote confirmed (excerpt only)
+                          {isIntroExtract ? "Quote confirmed (intro extract)" : "Quote confirmed (excerpt only)"}
                         </Badge>
                       ) : (
                         <Badge tone="caution" icon={<TriangleAlert size={12} aria-hidden="true" />}>
@@ -346,7 +357,11 @@ function SourceReader({
                       {!inFullText && inExcerpt && (
                         <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
                           {claim.quote_verified && resolved?.provenance === "excerpt"
-                            ? "Highlighted in search excerpt below"
+                            ? isIntroExtract
+                              ? "Highlighted in intro extract below"
+                              : "Highlighted in search excerpt below"
+                            : isIntroExtract
+                            ? "Unverified passage shown in intro extract below"
                             : "Unverified passage shown in excerpt below"}
                         </span>
                       )}
@@ -375,12 +390,20 @@ function SourceReader({
       <div ref={textRef} className="space-y-4">
         {showExcerptSection && (
           <div className="space-y-1.5" data-receipt-section="excerpt">
-            <h3 className="text-sm font-semibold">Search excerpt (partial snippet)</h3>
+            <h3 className="text-sm font-semibold">
+              {isIntroExtract ? "Article intro extract (partial)" : "Search excerpt (partial snippet)"}
+            </h3>
             <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
               {hasUnverifiedExcerptHighlights
-                ? "Solid highlights mark verified excerpt quotes; dashed amber highlights mark unverified passages needing a check."
+                ? isIntroExtract
+                  ? "Solid highlights mark verified intro extract quotes; dashed amber highlights mark unverified passages needing a check."
+                  : "Solid highlights mark verified excerpt quotes; dashed amber highlights mark unverified passages needing a check."
                 : showFullTextSection
-                ? "Highlighted passages below were verified only in the search excerpt, not in the full page text."
+                ? isIntroExtract
+                  ? "Highlighted passages below were verified only in the article intro extract, not in the full page text."
+                  : "Highlighted passages below were verified only in the search excerpt, not in the full page text."
+                : isIntroExtract
+                ? "Only the article intro extract was saved for this source; the full page text was not retrieved."
                 : "Only a search excerpt was saved for this source; the full page text was not retrieved."}
             </p>
             <div
