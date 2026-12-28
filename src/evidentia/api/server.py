@@ -6,7 +6,10 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
+import stat
+import threading
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -408,13 +411,66 @@ class EvalRunRequest(BaseModel):
     use_cache: bool = True
 
 
+_STORAGE_CACHE_MAX_ENTRIES = 32
+_storage_cache_lock = threading.Lock()
+_storage_cache: dict[
+    tuple[str, int],
+    tuple[tuple[int, int] | None, Database, ResearchCache, TraceStore],
+] = {}
+
+
+def _storage_file_signature(db_path: Path) -> tuple[int, int] | None:
+    if str(db_path) == ":memory:":
+        return None
+    try:
+        st = os.lstat(db_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def clear_storage_cache() -> None:
+    """Clear memoized per-DB storage handles (primarily for tests)."""
+    with _storage_cache_lock:
+        _storage_cache.clear()
+
+
 def _get_storage() -> tuple[ResearchCache, TraceStore]:
+    """Return a per-canonical-DB `(ResearchCache, TraceStore)` pair without sharing SQLite connections.
+
+    Each operation still opens and closes its own thread-owned `sqlite3.Connection` via
+    `Database.connect()`. Reusing handles per `(canonical_db_path, ttl_hours)` and file identity
+    avoids redundant schema initialization and preserves `ResearchCache` housekeeping cursors while
+    keeping distinct database paths and replaced/deleted files strictly isolated.
+    """
     settings = get_settings()
-    db = Database(settings.db_path)
-    return (
-        ResearchCache(db, ttl_hours=settings.evidentia_cache_ttl_hours),
-        TraceStore(db),
-    )
+    db_path = settings.db_path
+    ttl_hours = settings.evidentia_cache_ttl_hours
+    if str(db_path) == ":memory:":
+        db = Database(db_path)
+        return ResearchCache(db, ttl_hours=ttl_hours), TraceStore(db)
+
+    cache_key = (os.path.realpath(str(db_path)), ttl_hours)
+    sig = _storage_file_signature(db_path)
+    if sig is not None:
+        with _storage_cache_lock:
+            cached = _storage_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return cached[2], cached[3]
+
+    db = Database(db_path)
+    cache = ResearchCache(db, ttl_hours=ttl_hours)
+    store = TraceStore(db)
+    sig_after = _storage_file_signature(db_path)
+    if sig_after is not None:
+        with _storage_cache_lock:
+            if len(_storage_cache) >= _STORAGE_CACHE_MAX_ENTRIES:
+                oldest_key = next(iter(_storage_cache))
+                _storage_cache.pop(oldest_key, None)
+            _storage_cache[cache_key] = (sig_after, db, cache, store)
+    return cache, store
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -536,7 +592,7 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
             live.push(ev)
 
         try:
-            pipeline = ResearchPipeline.from_settings(settings)
+            pipeline = await asyncio.to_thread(ResearchPipeline.from_settings, settings)
             await pipeline.run(
                 req.topic,
                 depth=req.depth,
@@ -739,7 +795,7 @@ async def trigger_eval(req: EvalRunRequest) -> dict[str, Any]:
 
     async def _run_eval_job() -> None:
         try:
-            pipeline = ResearchPipeline.from_settings(settings)
+            pipeline = await asyncio.to_thread(ResearchPipeline.from_settings, settings)
             result = await run_eval_suite(
                 pipeline,
                 limit=req.limit,
