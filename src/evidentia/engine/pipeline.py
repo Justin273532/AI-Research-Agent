@@ -109,7 +109,7 @@ class ResearchPipeline:
                     controller=controller,
                 )
             except asyncio.CancelledError:
-                controller.request_cancel()
+                controller.try_request_cancel()
                 raise
 
     async def _run_scoped(
@@ -608,7 +608,7 @@ class ResearchPipeline:
         try:
             saved = await asyncio.shield(save_future)
         except asyncio.CancelledError:
-            if controller.request_cancel():
+            if await controller.request_cancel_async():
                 raise
             # Commit won atomically before cancellation reached the gate; wait for return and preserve completion.
             saved = await save_future
