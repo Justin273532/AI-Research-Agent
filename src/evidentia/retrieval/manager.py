@@ -191,10 +191,16 @@ class RetrievalManager:
             raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
             if not full_text:
-                # Only cache genuinely retrieved full content. An intro extract or failed fetch
-                # stays in `excerpt` only, leaving `full_text` empty so provenance stays honest.
+                # Only cache genuinely retrieved full content. Wikipedia extracts without explicit
+                # `full_page` provenance, intro extracts, and failed fetches stay in `excerpt` only
+                # so `full_text` provenance remains honest.
                 cacheable = False
-                if len(raw_content) > 150 and hit.content_kind not in {"intro_extract", "search_snippet"}:
+                raw_is_full_page = (
+                    len(raw_content) > 150
+                    and hit.content_kind not in {"intro_extract", "search_snippet"}
+                    and not (hit.provider.lower() == "wikipedia" and hit.content_kind != "full_page")
+                )
+                if raw_is_full_page:
                     full_text = raw_content
                     cacheable = True
                 else:
@@ -218,8 +224,13 @@ class RetrievalManager:
 
             if full_text:
                 excerpt = (snippet_text or full_text[:350]).strip()[:450]
+                doc_content_kind = "full_page"
             else:
                 excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
+                if hit.content_kind in {"intro_extract", "search_snippet"}:
+                    doc_content_kind = hit.content_kind
+                else:
+                    doc_content_kind = "search_snippet" if excerpt else None
             return SourceDocument(
                 source_id=f"S{idx}",
                 url=hit.url,
@@ -232,6 +243,7 @@ class RetrievalManager:
                 full_text=full_text[:MAX_PAGE_CHARS],
                 from_cache=from_cache,
                 word_count=len((full_text or excerpt).split()),
+                content_kind=doc_content_kind,
             )
 
         docs = await asyncio.gather(

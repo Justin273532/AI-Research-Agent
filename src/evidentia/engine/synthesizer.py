@@ -812,9 +812,16 @@ def render_report_markdown(report: ResearchReport) -> str:
                 src = source_map.get(sid)
                 if src:
                     cache_tag = " (cached)" if src.from_cache else ""
+                    kind_tag = (
+                        " · intro extract"
+                        if src.content_kind == "intro_extract"
+                        else " · search snippet"
+                        if src.content_kind == "search_snippet"
+                        else ""
+                    )
                     lines.append(
                         f"- **[{sid}]** [{src.title}]({src.url}) — `{src.domain}` "
-                        f"· `{src.authority_tier.value}`{cache_tag}"
+                        f"· `{src.authority_tier.value}`{kind_tag}{cache_tag}"
                     )
         else:
             lines.append("- *No direct sources bound to this section.*")
