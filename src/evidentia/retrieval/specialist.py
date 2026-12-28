@@ -470,45 +470,61 @@ class HackerNewsConnector(BaseSearchConnector):
 
         results: list[SearchResult] = []
         for hit, top_comments in zip(hits, comment_lists):
-            title = hit.get("title") or ""
-            object_id = str(hit.get("objectID") or "")
+            title = sanitize_untrusted_text(hit.get("title") or "", max_chars=300).strip()
+            object_id = str(hit.get("objectID") or "").strip()
             hn_thread_url = f"https://news.ycombinator.com/item?id={object_id}" if object_id else ""
-            linked_url = hit.get("url") or ""
-            url = hn_thread_url if (top_comments and hn_thread_url) else (linked_url or hn_thread_url)
-            if not url:
-                continue
+            raw_linked = (hit.get("url") or "").strip()
+            linked_url = raw_linked if (raw_linked and is_safe_http_url(raw_linked)) else ""
             created = normalize_date((hit.get("created_at") or "").strip())
             date_provenance: DateProvenance = "created" if created else "unknown"
             points = hit.get("points") or 0
             comments_count = hit.get("num_comments") or 0
             story_text = _strip_html_comment(hit.get("story_text") or "")
-            snippet = (
-                f"HN Discussion ({points} points, {comments_count} comments): {title}. "
-                f"{story_text[:300]}"
-            ).strip()
 
-            raw_parts = [
-                f"Hacker News Discussion: {title}",
-                f"Created: {created or 'unknown'} | Points: {points} | Comments: {comments_count}",
-            ]
-            if linked_url:
-                raw_parts.append(f"Linked Article: {linked_url}")
-            if story_text:
-                raw_parts.append(f"Original Post: {story_text}")
-            if top_comments:
-                raw_parts.append("Top Practitioner Comments:\n" + "\n\n".join(top_comments))
-            raw_content = "\n\n".join(raw_parts) if (top_comments or len(story_text) > 150) else None
-
-            results.append(
-                SearchResult(
-                    title=f"[HN] {title}" if title else f"HN Thread #{object_id}",
-                    url=url,
-                    snippet=snippet,
-                    provider=self.name,
-                    published_date=created,
-                    date_provenance=date_provenance,
-                    raw_content=raw_content,
-                    score=min(1.0, 0.35 + (points / 500.0)),
+            has_hn_discussion = bool(top_comments or story_text)
+            if hn_thread_url and (has_hn_discussion or not linked_url):
+                # Community discussion evidence stays strictly bound to the HN thread URL
+                # (`news.ycombinator.com`, `COMMUNITY_OPINION`), never to a linked external article.
+                snippet = (
+                    f"HN Discussion ({points} points, {comments_count} comments): {title}. "
+                    f"{story_text[:300]}"
+                ).strip()
+                raw_parts = [
+                    f"Hacker News Discussion: {title}",
+                    f"Created: {created or 'unknown'} | Points: {points} | Comments: {comments_count}",
+                ]
+                if linked_url:
+                    raw_parts.append(f"Linked Article: {linked_url}")
+                if story_text:
+                    raw_parts.append(f"Original Post: {story_text}")
+                if top_comments:
+                    raw_parts.append("Top Practitioner Comments:\n" + "\n\n".join(top_comments))
+                raw_content = "\n\n".join(raw_parts) if (top_comments or len(story_text) > 150) else None
+                results.append(
+                    SearchResult(
+                        title=f"[HN] {title}" if title else f"HN Thread #{object_id}",
+                        url=hn_thread_url,
+                        snippet=snippet,
+                        provider=self.name,
+                        published_date=created,
+                        date_provenance=date_provenance,
+                        raw_content=raw_content,
+                        score=min(1.0, 0.35 + (points / 500.0)),
+                    )
                 )
-            )
+            elif linked_url:
+                # Linked external article discovered via HN: do NOT attach HN commentary or
+                # discussion snippets as article text/excerpt; hydration must fetch the real page.
+                results.append(
+                    SearchResult(
+                        title=title or linked_url,
+                        url=linked_url,
+                        snippet="",
+                        provider=self.name,
+                        published_date=created,
+                        date_provenance=date_provenance,
+                        raw_content=None,
+                        score=min(1.0, 0.35 + (points / 500.0)),
+                    )
+                )
         return results
