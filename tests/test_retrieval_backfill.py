@@ -315,3 +315,91 @@ async def test_pipeline_backfills_stage2_and_stage6_while_preserving_caps_and_no
         ("S3", "Good TB 2"),
     ]
     assert report.evidence_graph.conflicts[0].resolved is True
+
+
+async def test_hydrate_survives_cache_read_and_write_errors_without_aborting_backfill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    cache = ResearchCache(Database(tmp_path / "cache_locked.db"))
+    orig_get_page = cache.get_page
+    orig_set_page = cache.set_page
+
+    def _flaky_get_page(url: str):
+        if "article-0" in url:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_get_page(url)
+
+    def _flaky_set_page(**kwargs):
+        if "article-1" in kwargs.get("url", ""):
+            raise sqlite3.OperationalError("database is locked")
+        return orig_set_page(**kwargs)
+
+    monkeypatch.setattr(cache, "get_page", _flaky_get_page)
+    monkeypatch.setattr(cache, "set_page", _flaky_set_page)
+
+    async def _fake_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        if "article-2" in url:
+            return FetchedPage(text="")  # failing candidate should still backfill cleanly
+        return FetchedPage(
+            text=f"Complete retrieved article body for {url} with verified metrics and source data.",
+            published_date="2026-02-01",
+        )
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch)
+
+    manager = RetrievalManager(cache=cache, connectors={})
+    hits = [_make_hit(0), _make_hit(1), _make_hit(2), _make_hit(3)]
+
+    docs, cache_hits = await manager.hydrate_sources(hits, max_sources=3, use_cache=True)
+    assert cache_hits == 0
+    assert [(d.source_id, d.title) for d in docs] == [
+        ("S1", "Candidate 0"),
+        ("S2", "Candidate 1"),
+        ("S3", "Candidate 3"),
+    ]
+    assert all(len(d.full_text) >= 40 for d in docs)
+    # Candidate 1's write failed, so it is not in cache, yet its fetched text was preserved
+    assert orig_get_page(hits[1].url) is None
+    assert orig_get_page(hits[3].url) is not None
+
+
+async def test_hydrate_refetches_when_cached_page_text_is_too_thin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evidentia.models.schemas import AuthorityTier
+
+    cache = ResearchCache(Database(tmp_path / "thin_cache.db"))
+    hit = _make_hit(0)
+    # Pre-seed page_cache with a thin <40-char page body ("Short page")
+    cache.set_page(
+        url=hit.url,
+        title="Thin Cached Entry",
+        domain="domain-0.example.org",
+        authority_tier=AuthorityTier.GENERAL_WEB,
+        cleaned_text="Short page",
+    )
+
+    fetched_urls: list[str] = []
+    full_body = (
+        "Complete article text retrieved from the live origin with sufficient evidence for claim extraction."
+    )
+
+    async def _live_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        fetched_urls.append(url)
+        return FetchedPage(text=full_body, published_date="2026-03-01")
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _live_fetch)
+
+    manager = RetrievalManager(cache=cache, connectors={})
+    docs, cache_hits = await manager.hydrate_sources([hit], max_sources=2, use_cache=True)
+
+    assert fetched_urls == [hit.url]
+    assert cache_hits == 0
+    assert len(docs) == 1
+    assert docs[0].from_cache is False
+    assert docs[0].full_text == full_body
+    # Cache should now be updated with the usable full body
+    refreshed = cache.get_page(hit.url)
+    assert refreshed is not None and refreshed["cleaned_text"] == full_body
