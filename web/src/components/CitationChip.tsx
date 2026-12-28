@@ -180,6 +180,10 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
                     <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
                       Quote confirmed (full text)
                     </Badge>
+                  ) : best.quote_verified && bestReceipt?.provenance === "saved_text" ? (
+                    <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                      Quote confirmed (saved text · provenance unknown)
+                    </Badge>
                   ) : best.quote_verified && bestReceipt?.provenance === "excerpt" ? (
                     <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
                       Quote confirmed (excerpt only)

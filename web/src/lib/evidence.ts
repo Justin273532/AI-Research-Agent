@@ -363,7 +363,7 @@ export interface QuoteHighlight {
   verified: boolean;
 }
 
-export type ReceiptSource = "full_text" | "excerpt" | "none";
+export type ReceiptSource = "full_text" | "excerpt" | "saved_text" | "none";
 
 export interface ResolvedReceipt {
   provenance: ReceiptSource;
@@ -371,22 +371,12 @@ export interface ResolvedReceipt {
 }
 
 /**
- * Legacy fallback runs copied search snippets into `full_text`, leaving `full_text === excerpt`
- * without an explicit `receipt_source`. Treat identical legacy fields conservatively as excerpt-only.
- */
-export function isLegacyDuplicateSnippetSource(
-  source: SourceDocument,
-  claims: AtomicClaim[] = []
-): boolean {
-  const fullText = (source.full_text || "").trim();
-  const excerpt = (source.excerpt || "").trim();
-  if (!fullText || !excerpt || fullText !== excerpt) return false;
-  return !claims.some((c) => c.receipt_source === "full_text");
-}
-
-/**
  * Resolve which saved source text (`full_text` vs `excerpt`) actually verifies a claim receipt
  * and locate its exact token span inside that text. Never upgrades an unverified claim.
+ *
+ * Legacy saved reports lack `receipt_source` and historically copied failed-fetch snippets into
+ * `full_text` (while truncating `excerpt` to 450 chars). For legacy claims located in `full_text`,
+ * return `"saved_text"` so highlights are preserved without misclaiming full-page provenance.
  */
 export function resolveReceiptProvenance(
   claim: AtomicClaim,
@@ -409,12 +399,13 @@ export function resolveReceiptProvenance(
     return span ? { provenance: "excerpt", span } : { provenance: "none", span: null };
   }
 
-  // Legacy saved report without explicit `receipt_source`: infer conservatively without upgrading.
-  // Identical legacy `full_text` and `excerpt` may come from old snippet-copied fallbacks.
-  const legacyDuplicate = Boolean(fullText && excerpt) && fullText.trim() === excerpt.trim();
-  if (fullText && !legacyDuplicate) {
+  // Legacy saved report without explicit `receipt_source`:
+  // - If only `excerpt` exists (or quote appears only in `excerpt`), provenance is unambiguously `excerpt`.
+  // - If quote appears in `full_text`, provenance is unknown (`saved_text`) because legacy fallbacks
+  //   also stored search snippets (>450 chars or <=450 chars) in `full_text`.
+  if (fullText) {
     const fullSpan = findQuoteSpan(fullText, claim.verbatim_quote, fullTextSpans);
-    if (fullSpan) return { provenance: "full_text", span: fullSpan };
+    if (fullSpan) return { provenance: "saved_text", span: fullSpan };
   }
   if (excerpt) {
     const excerptSpan = findQuoteSpan(excerpt, claim.verbatim_quote, excerptSpans);

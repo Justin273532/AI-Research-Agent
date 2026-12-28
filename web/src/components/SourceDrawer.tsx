@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, TriangleAlert } from "lucide-react";
 import {
-  isLegacyDuplicateSnippetSource,
   locateQuotes,
   resolveReceiptProvenance,
   tokenizeWithSpans,
@@ -170,23 +169,33 @@ function SourceReader({
     return map;
   }, [claims, source, fullTextSpans, excerptSpans]);
 
-  const legacyDuplicateSnippet = useMemo(
-    () => isLegacyDuplicateSnippetSource(source, claims),
-    [source, claims]
+  const hasExplicitFullTextClaims = useMemo(
+    () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "full_text"),
+    [claims, resolvedByClaimId]
   );
-
+  const hasSavedTextClaims = useMemo(
+    () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "saved_text"),
+    [claims, resolvedByClaimId]
+  );
   const hasVerifiedExcerptClaims = useMemo(
     () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "excerpt"),
     [claims, resolvedByClaimId]
   );
-  const showFullTextSection = Boolean(fullText) && !legacyDuplicateSnippet;
+  // If a legacy report has saved text in `full_text` without explicit `receipt_source`,
+  // park its provenance as unknown ("saved_text") rather than asserting full-page retrieval.
+  const primaryTextUnknownProvenance = Boolean(fullText) && !hasExplicitFullTextClaims && (
+    hasSavedTextClaims || (claims.length > 0 && claims.every((c) => c.receipt_source == null))
+  );
+  const showFullTextSection = Boolean(fullText);
   const showExcerptSection = Boolean(excerpt) && (!showFullTextSection || hasVerifiedExcerptClaims);
 
   const fullTextClaims = useMemo(
     () =>
       claims.filter((claim) => {
         const res = resolvedByClaimId.get(claim.claim_id);
-        if (claim.quote_verified) return res?.provenance === "full_text";
+        if (claim.quote_verified) {
+          return res?.provenance === "full_text" || res?.provenance === "saved_text";
+        }
         return showFullTextSection;
       }),
     [claims, resolvedByClaimId, showFullTextSection]
@@ -310,6 +319,10 @@ function SourceReader({
                         <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
                           Quote confirmed (full text)
                         </Badge>
+                      ) : claim.quote_verified && resolved?.provenance === "saved_text" ? (
+                        <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                          Quote confirmed (saved text · provenance unknown)
+                        </Badge>
                       ) : claim.quote_verified && resolved?.provenance === "excerpt" ? (
                         <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
                           Quote confirmed (excerpt only)
@@ -323,6 +336,10 @@ function SourceReader({
                         <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
                           {claim.quote_verified && resolved?.provenance === "full_text"
                             ? "Highlighted in full text below"
+                            : claim.quote_verified && resolved?.provenance === "saved_text"
+                            ? "Highlighted in saved text below"
+                            : primaryTextUnknownProvenance
+                            ? "Unverified passage shown in saved text below"
                             : "Unverified passage shown in full text below"}
                         </span>
                       )}
@@ -364,8 +381,6 @@ function SourceReader({
                 ? "Solid highlights mark verified excerpt quotes; dashed amber highlights mark unverified passages needing a check."
                 : showFullTextSection
                 ? "Highlighted passages below were verified only in the search excerpt, not in the full page text."
-                : legacyDuplicateSnippet
-                ? "This saved source has identical excerpt and page text fields, so it is treated conservatively as a search excerpt."
                 : "Only a search excerpt was saved for this source; the full page text was not retrieved."}
             </p>
             <div
@@ -383,10 +398,19 @@ function SourceReader({
         )}
 
         {showFullTextSection && (
-          <div className="space-y-1.5" data-receipt-section="full_text">
-            <h3 className="text-sm font-semibold">Full page text</h3>
+          <div
+            className="space-y-1.5"
+            data-receipt-section={primaryTextUnknownProvenance ? "saved_text" : "full_text"}
+          >
+            <h3 className="text-sm font-semibold">
+              {primaryTextUnknownProvenance ? "Saved source text (provenance unknown)" : "Full page text"}
+            </h3>
             <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
-              {hasUnverifiedFullHighlights
+              {primaryTextUnknownProvenance
+                ? hasUnverifiedFullHighlights
+                  ? "This legacy report did not record whether saved text came from the full page or a search snippet. Solid highlights mark confirmed quotes; dashed amber highlights mark unverified passages."
+                  : "This legacy report did not record whether saved text came from the full page or a search snippet. Highlighted passages match confirmed quotes in the saved copy."
+                : hasUnverifiedFullHighlights
                 ? "Solid highlights mark verified quotes; dashed amber highlights mark unverified passages needing a check. Select one to focus its point above."
                 : "Highlighted passages match exact quotes verified in the retrieved page text. Select one to focus its point above."}
             </p>
