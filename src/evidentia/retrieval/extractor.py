@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import date as calendar_date, datetime, timezone
@@ -11,6 +12,7 @@ from email.utils import parsedate_to_datetime
 import io
 import json
 import re
+import threading
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import httpx
@@ -28,6 +30,30 @@ from evidentia.security import (
 
 # Cleaned page text kept per source. Passage selection later decides what the LLM actually reads.
 MAX_PAGE_CHARS = 20000
+# Hard ceiling on concurrent CPU-heavy HTML/PDF extraction worker threads off the asyncio event loop.
+# Using a dedicated bounded ThreadPoolExecutor ensures worker permits stay held until the thread
+# genuinely finishes—even when an awaiting coroutine is cancelled or hits a PDF timeout—without
+# delaying cancellation responsiveness on the event loop.
+EXTRACT_MAX_CONCURRENCY = 4
+_PDF_EXTRACT_MIN_TIMEOUT = 10.0
+_EXTRACT_EXECUTOR_LOCK = threading.Lock()
+_EXTRACT_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _get_extract_executor() -> ThreadPoolExecutor:
+    global _EXTRACT_EXECUTOR
+    with _EXTRACT_EXECUTOR_LOCK:
+        if _EXTRACT_EXECUTOR is None:
+            _EXTRACT_EXECUTOR = ThreadPoolExecutor(
+                max_workers=EXTRACT_MAX_CONCURRENCY,
+                thread_name_prefix="evidentia-extract",
+            )
+        return _EXTRACT_EXECUTOR
+
+
+async def _run_in_extract_executor(func, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_extract_executor(), func, *args)
 
 
 # Documented historical date acceptance range for source metadata normalization:
@@ -67,6 +93,24 @@ USER_AGENT = (
 )
 
 
+def _extract_clean_text_from_soup(soup: BeautifulSoup, max_chars: int = MAX_PAGE_CHARS) -> str:
+    for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside", "form", "svg"]):
+        tag.decompose()
+
+    main = soup.find("article") or soup.find("main") or soup.body or soup
+    chunks: list[str] = []
+    for elem in main.find_all(["h1", "h2", "h3", "p", "li"]):
+        text = " ".join(elem.get_text(" ", strip=True).split())
+        if len(text) >= 25:
+            chunks.append(text)
+
+    if not chunks:
+        fallback = " ".join(main.get_text(" ", strip=True).split())
+        return fallback[:max_chars]
+
+    return "\n\n".join(chunks)[:max_chars]
+
+
 def extract_clean_text_from_html(html: str, max_chars: int = MAX_PAGE_CHARS) -> str:
     """Extract readable article text from HTML.
 
@@ -83,21 +127,7 @@ def extract_clean_text_from_html(html: str, max_chars: int = MAX_PAGE_CHARS) -> 
         pass
 
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside", "form", "svg"]):
-        tag.decompose()
-
-    main = soup.find("article") or soup.find("main") or soup.body or soup
-    chunks: list[str] = []
-    for elem in main.find_all(["h1", "h2", "h3", "p", "li"]):
-        text = " ".join(elem.get_text(" ", strip=True).split())
-        if len(text) >= 25:
-            chunks.append(text)
-
-    if not chunks:
-        fallback = " ".join(main.get_text(" ", strip=True).split())
-        return fallback[:max_chars]
-
-    return "\n\n".join(chunks)[:max_chars]
+    return _extract_clean_text_from_soup(soup, max_chars=max_chars)
 
 
 _PUBLISHED_META_KEYS = (
@@ -373,20 +403,11 @@ def _first_valid_time_tag_date(
     return None
 
 
-def extract_date_metadata(html: str, *, now: datetime | None = None) -> ExtractedDate:
-    """Detect a page's date metadata with explicit provenance and provenance-first precedence.
-
-    Precedence across HTML `<meta>`, JSON-LD, and `<time>` elements:
-    1. `published` (`article:published_time`, `datePublished`, `citation_publication_date`, ...)
-    2. `created` (`dc.date.created`, JSON-LD `dateCreated`/`uploadDate`, ...)
-    3. `modified` (`article:modified_time`, `og:updated_time`, JSON-LD `dateModified`, ...)
-    4. `unknown` (generic `<meta name="date">`/`dc.date` or unqualified `<time datetime="...">`)
-    """
-    try:
-        soup = BeautifulSoup(html, "html.parser")
-    except Exception:
-        return ExtractedDate(date=None, provenance="unknown")
-
+def _extract_date_metadata_from_soup(
+    soup: BeautifulSoup,
+    *,
+    now: datetime | None = None,
+) -> ExtractedDate:
     json_ld_blocks = _parse_json_ld_blocks(soup)
     time_tags = list(soup.find_all("time", attrs={"datetime": True}))
 
@@ -412,18 +433,28 @@ def extract_date_metadata(html: str, *, now: datetime | None = None) -> Extracte
     return ExtractedDate(date=None, provenance="unknown")
 
 
+def extract_date_metadata(html: str, *, now: datetime | None = None) -> ExtractedDate:
+    """Detect a page's date metadata with explicit provenance and provenance-first precedence.
+
+    Precedence across HTML `<meta>`, JSON-LD, and `<time>` elements:
+    1. `published` (`article:published_time`, `datePublished`, `citation_publication_date`, ...)
+    2. `created` (`dc.date.created`, JSON-LD `dateCreated`/`uploadDate`, ...)
+    3. `modified` (`article:modified_time`, `og:updated_time`, JSON-LD `dateModified`, ...)
+    4. `unknown` (generic `<meta name="date">`/`dc.date` or unqualified `<time datetime="...">`)
+    """
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return ExtractedDate(date=None, provenance="unknown")
+    return _extract_date_metadata_from_soup(soup, now=now)
+
+
 def extract_published_date(html: str) -> str | None:
     """Detect a page's normalized date string from meta tags, JSON-LD, or <time> elements."""
     return extract_date_metadata(html).date
 
 
-def extract_page_title(html: str) -> str | None:
-    """Extract the article's own title from HTML metadata, `<title>`, or primary `<h1>`."""
-    try:
-        soup = BeautifulSoup(html, "html.parser")
-    except Exception:
-        return None
-
+def _extract_page_title_from_soup(soup: BeautifulSoup) -> str | None:
     for attr, key in (
         ("name", "citation_title"),
         ("property", "og:title"),
@@ -450,6 +481,50 @@ def extract_page_title(html: str) -> str | None:
         if cleaned:
             return cleaned
     return None
+
+
+def extract_page_title(html: str) -> str | None:
+    """Extract the article's own title from HTML metadata, `<title>`, or primary `<h1>`."""
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return None
+    return _extract_page_title_from_soup(soup)
+
+
+def _extract_html_bundle(
+    raw_text: str,
+    max_chars: int = MAX_PAGE_CHARS,
+) -> tuple[str, str | None, ExtractedDate]:
+    """Parse HTML metadata and readable text in one worker-thread pass without redundant parses."""
+    title: str | None = None
+    extracted_date = ExtractedDate(date=None, provenance="unknown")
+    try:
+        soup = BeautifulSoup(raw_text, "html.parser")
+    except Exception:
+        soup = None
+    if soup is not None:
+        title = _extract_page_title_from_soup(soup)
+        extracted_date = _extract_date_metadata_from_soup(soup)
+
+    extracted: str | None = None
+    try:
+        import trafilatura  # type: ignore
+
+        candidate = trafilatura.extract(raw_text, include_comments=False, include_tables=True)
+        if candidate and len(candidate.strip()) > 150:
+            extracted = candidate.strip()[:max_chars]
+    except Exception:
+        extracted = None
+
+    if extracted is None:
+        extracted = _extract_clean_text_from_soup(
+            soup if soup is not None else BeautifulSoup(raw_text, "html.parser"),
+            max_chars=max_chars,
+        )
+
+    clean_text = sanitize_untrusted_text(extracted, max_chars=max_chars)
+    return clean_text, title, extracted_date
 
 
 def _extract_pdf_bundle(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None, ExtractedDate]:
@@ -598,7 +673,8 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                 if _looks_like_pdf(current_url, content_type):
                     data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
                     text, pdf_title, extracted_date = await asyncio.wait_for(
-                        asyncio.to_thread(_extract_pdf_bundle, data), timeout=max(10.0, timeout * 2)
+                        _run_in_extract_executor(_extract_pdf_bundle, data),
+                        timeout=max(_PDF_EXTRACT_MIN_TIMEOUT, timeout * 2),
                     )
                     return FetchedPage(
                         text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
@@ -622,13 +698,12 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                         text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
                         content_kind="text",
                     )
-                extracted_date = extract_date_metadata(raw_text)
+                clean_text, page_title, extracted_date = await _run_in_extract_executor(
+                    _extract_html_bundle, raw_text, MAX_PAGE_CHARS
+                )
                 return FetchedPage(
-                    text=sanitize_untrusted_text(
-                        extract_clean_text_from_html(raw_text, max_chars=MAX_PAGE_CHARS),
-                        max_chars=MAX_PAGE_CHARS,
-                    ),
-                    title=extract_page_title(raw_text),
+                    text=clean_text,
+                    title=page_title,
                     published_date=extracted_date.date,
                     date_provenance=extracted_date.provenance,
                     content_kind="html",

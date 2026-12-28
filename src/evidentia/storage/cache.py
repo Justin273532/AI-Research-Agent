@@ -24,6 +24,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -357,6 +358,7 @@ class ResearchCache:
         self.prune_scan_limit = max(self.prune_batch_size, int(prune_scan_limit))
         self.prune_interval_seconds = max(0.0, float(prune_interval_seconds))
         self.prune_write_threshold = max(1, int(prune_write_threshold))
+        self._housekeeping_lock = threading.Lock()
         self._last_prune_at: datetime | None = None
         self._writes_since_prune: int = 0
         self._prune_cursors: dict[str, TablePruneCursors] = {
@@ -370,11 +372,32 @@ class ResearchCache:
     def _should_auto_prune(self, now: datetime) -> bool:
         if not self.auto_prune:
             return False
-        if self._last_prune_at is None:
-            return True
-        if self._writes_since_prune + 1 >= self.prune_write_threshold:
-            return True
-        return (now - self._last_prune_at).total_seconds() >= self.prune_interval_seconds
+        with self._housekeeping_lock:
+            if self._last_prune_at is None:
+                return True
+            if self._writes_since_prune + 1 >= self.prune_write_threshold:
+                return True
+            return (now - self._last_prune_at).total_seconds() >= self.prune_interval_seconds
+
+    def _snapshot_cursors(self) -> dict[str, TablePruneCursors]:
+        with self._housekeeping_lock:
+            return dict(self._prune_cursors)
+
+    def _record_housekeeping_state(
+        self,
+        *,
+        did_prune: bool,
+        now: datetime,
+        next_cursors: dict[str, TablePruneCursors] | None = None,
+    ) -> None:
+        with self._housekeeping_lock:
+            if did_prune:
+                self._last_prune_at = now
+                self._writes_since_prune = 0
+                if next_cursors is not None:
+                    self._prune_cursors = next_cursors
+            else:
+                self._writes_since_prune += 1
 
     def _prune_expired_in_conn(
         self,
@@ -385,6 +408,7 @@ class ResearchCache:
         max_scan_per_table: int | None,
         use_progressive_cursors: bool = True,
     ) -> tuple[dict[str, int], dict[str, TablePruneCursors]]:
+        cursors = self._snapshot_cursors() if use_progressive_cursors else {}
         c1, next_s = _prune_table_in_conn(
             conn,
             table="search_cache",
@@ -392,7 +416,7 @@ class ResearchCache:
             now=now,
             max_rows=max_rows_per_table,
             max_scan=max_scan_per_table,
-            start_cursors=self._prune_cursors["search_cache"] if use_progressive_cursors else (None, None),
+            start_cursors=cursors.get("search_cache", (None, None)),
         )
         c2, next_p = _prune_table_in_conn(
             conn,
@@ -401,7 +425,7 @@ class ResearchCache:
             now=now,
             max_rows=max_rows_per_table,
             max_scan=max_scan_per_table,
-            start_cursors=self._prune_cursors["page_cache"] if use_progressive_cursors else (None, None),
+            start_cursors=cursors.get("page_cache", (None, None)),
         )
         return (
             {"deleted_search_entries": c1, "deleted_page_entries": c2},
@@ -470,13 +494,7 @@ class ResearchCache:
                 """,
                 (key, provider.lower(), norm, payload, now.isoformat(), exp.isoformat()),
             )
-        if do_prune:
-            self._last_prune_at = now
-            self._writes_since_prune = 0
-            if next_cursors is not None:
-                self._prune_cursors = next_cursors
-        else:
-            self._writes_since_prune += 1
+        self._record_housekeeping_state(did_prune=do_prune, now=now, next_cursors=next_cursors)
 
     # --- Layer 2: Extracted Page Content Cache ---
 
@@ -590,13 +608,7 @@ class ResearchCache:
                 """,
                 (key, valid_provenance),
             )
-        if do_prune:
-            self._last_prune_at = now
-            self._writes_since_prune = 0
-            if next_cursors is not None:
-                self._prune_cursors = next_cursors
-        else:
-            self._writes_since_prune += 1
+        self._record_housekeeping_state(did_prune=do_prune, now=now, next_cursors=next_cursors)
 
     # --- Observability & Maintenance ---
 
@@ -641,9 +653,7 @@ class ResearchCache:
                 max_scan_per_table=scan_cap,
                 use_progressive_cursors=True,
             )
-        self._last_prune_at = now
-        self._writes_since_prune = 0
-        self._prune_cursors = next_cursors
+        self._record_housekeeping_state(did_prune=True, now=now, next_cursors=next_cursors)
         return deleted
 
     def clear(self, *, expired_only: bool = False) -> dict[str, int]:
@@ -662,7 +672,9 @@ class ResearchCache:
                 conn.execute("DELETE FROM page_cache_meta")
                 c2 = conn.execute("DELETE FROM page_cache").rowcount
                 deleted = {"deleted_search_entries": c1, "deleted_page_entries": c2}
-        self._last_prune_at = now
-        self._writes_since_prune = 0
-        self._prune_cursors = {"search_cache": (None, None), "page_cache": (None, None)}
+        self._record_housekeeping_state(
+            did_prune=True,
+            now=now,
+            next_cursors={"search_cache": (None, None), "page_cache": (None, None)},
+        )
         return deleted

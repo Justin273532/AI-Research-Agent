@@ -9,8 +9,11 @@ Stores all 3 persistence layers in a single portable file (`data/evidentia.db`):
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import threading
 from typing import Iterator
 
 from evidentia.security import (
@@ -96,14 +99,103 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 """
 
 
+_DB_CACHE_MAX_ENTRIES = 128
+_DB_REGISTRY_LOCK = threading.Lock()
+_DB_PATH_LOCKS: dict[str, threading.Lock] = {}
+_DB_INSTANCES: dict[str, tuple[tuple[int, int], "Database"]] = {}
+
+
+def _canonical_db_key(db_path: Path) -> str:
+    return os.path.realpath(str(db_path))
+
+
+def _file_identity_if_nonempty(db_path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(db_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _get_path_lock(canonical_key: str) -> threading.Lock:
+    with _DB_REGISTRY_LOCK:
+        lock = _DB_PATH_LOCKS.get(canonical_key)
+        if lock is None:
+            if len(_DB_PATH_LOCKS) >= _DB_CACHE_MAX_ENTRIES:
+                for key in list(_DB_PATH_LOCKS):
+                    if not _DB_PATH_LOCKS[key].locked():
+                        _DB_PATH_LOCKS.pop(key, None)
+                        _DB_INSTANCES.pop(key, None)
+                        if len(_DB_PATH_LOCKS) < _DB_CACHE_MAX_ENTRIES:
+                            break
+            lock = threading.Lock()
+            _DB_PATH_LOCKS[canonical_key] = lock
+        return lock
+
+
 class Database:
-    """Lightweight SQLite manager with WAL mode enabled for safe concurrent reads/writes."""
+    """Lightweight SQLite manager with WAL mode enabled for safe concurrent reads/writes.
+
+    Each `connect()` call opens and closes a connection owned strictly by the calling thread
+    (no shared cross-thread SQLite connections). Use `Database.for_path(path)` to reuse
+    per-canonical-path schema initialization across repeated API/pipeline operations while
+    keeping distinct database paths and deleted/replaced files strictly isolated.
+    """
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.permission_warnings: list[str] = []
         self._ensure_private_storage()
         self._init_schema()
+
+    @classmethod
+    def for_path(cls, db_path: str | Path) -> "Database":
+        """Return a reused `Database` handle per canonical path and file identity `(st_dev, st_ino)`.
+
+        Avoids redundant `SCHEMA_SQL` executions on repeated requests while re-initializing
+        automatically if the file is missing, empty, replaced (new inode), or a different path.
+        In-place file overwrites that preserve the same inode and non-zero size while the process
+        is running are not detected automatically; call `reset_schema_cache()` or restart.
+        Never caches `:memory:` databases.
+        """
+        path = Path(db_path)
+        if str(path) == ":memory:":
+            return cls(path)
+        canonical_key = _canonical_db_key(path)
+        sig = _file_identity_if_nonempty(path)
+        if sig is not None:
+            with _DB_REGISTRY_LOCK:
+                cached = _DB_INSTANCES.get(canonical_key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+        path_lock = _get_path_lock(canonical_key)
+        with path_lock:
+            sig = _file_identity_if_nonempty(path)
+            if sig is not None:
+                with _DB_REGISTRY_LOCK:
+                    cached = _DB_INSTANCES.get(canonical_key)
+                    if cached is not None and cached[0] == sig:
+                        return cached[1]
+            instance = cls(path)
+            sig_after = _file_identity_if_nonempty(path)
+            if sig_after is not None:
+                with _DB_REGISTRY_LOCK:
+                    if len(_DB_INSTANCES) >= _DB_CACHE_MAX_ENTRIES:
+                        oldest_key = next(iter(_DB_INSTANCES))
+                        _DB_INSTANCES.pop(oldest_key, None)
+                    _DB_INSTANCES[canonical_key] = (sig_after, instance)
+            return instance
+
+    @classmethod
+    def reset_schema_cache(cls) -> None:
+        """Clear memoized per-path `Database` instances (primarily for tests)."""
+        with _DB_REGISTRY_LOCK:
+            _DB_INSTANCES.clear()
+            for key in list(_DB_PATH_LOCKS):
+                if not _DB_PATH_LOCKS[key].locked():
+                    _DB_PATH_LOCKS.pop(key, None)
 
     def _database_file_paths(self) -> tuple[Path, Path, Path]:
         return (
