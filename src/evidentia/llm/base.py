@@ -49,6 +49,11 @@ class BaseLLMProvider(ABC):
     name: str
     model: str
 
+    @property
+    def quota_identity(self) -> str:
+        """Process-local quota bucket key shared by routers targeting the same provider account/model."""
+        return f"{self.name.strip().lower()}:{self.model.strip().lower()}"
+
     @abstractmethod
     async def generate(
         self,

@@ -8,13 +8,39 @@ class because the industry converged on the OpenAI Chat Completions wire protoco
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse
 from evidentia.security import redact_secrets
+
+
+def _api_key_fingerprint(api_key: str) -> str:
+    """Return a non-reversible short digest of an API key for quota-bucket keying (never raw keys)."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return "anon"
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_endpoint(base_url: str) -> str:
+    raw = (base_url or "").strip()
+    if not raw:
+        return "default"
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "https").lower()
+        netloc = (parsed.netloc or "").lower()
+        path = (parsed.path or "").rstrip("/")
+        if netloc:
+            return f"{scheme}://{netloc}{path}"
+    except ValueError:
+        pass
+    return raw.rstrip("/").lower()
 
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 _NON_RETRYABLE_HTTP_STATUS = frozenset({400, 401, 403, 404, 422})
@@ -303,6 +329,10 @@ class GeminiProvider(BaseLLMProvider):
         self.timeout_ms = timeout_ms
         self._client: Any | None = None
 
+    @property
+    def quota_identity(self) -> str:
+        return f"gemini:{_api_key_fingerprint(self.api_key)}:{self.model.strip().lower()}"
+
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai
@@ -390,6 +420,13 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.model = model
         self.extra_headers = extra_headers or {}
         self._client: Any | None = None
+
+    @property
+    def quota_identity(self) -> str:
+        return (
+            f"openai:{_normalize_endpoint(self.base_url)}:"
+            f"{_api_key_fingerprint(self.api_key)}:{self.model.strip().lower()}"
+        )
 
     def _get_client(self) -> Any:
         if self._client is None:
