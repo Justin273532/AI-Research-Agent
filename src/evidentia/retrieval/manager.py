@@ -191,10 +191,10 @@ class RetrievalManager:
             raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
 
             if not full_text:
-                # Only cache genuinely retrieved content. A failed fetch falls back to the search
-                # snippet in `excerpt` only, leaving `full_text` empty so provenance stays honest.
+                # Only cache genuinely retrieved full content. An intro extract or failed fetch
+                # stays in `excerpt` only, leaving `full_text` empty so provenance stays honest.
                 cacheable = False
-                if len(raw_content) > 150:
+                if len(raw_content) > 150 and hit.content_kind not in {"intro_extract", "search_snippet"}:
                     full_text = raw_content
                     cacheable = True
                 else:

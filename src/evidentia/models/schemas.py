@@ -41,6 +41,7 @@ class SearchResult(BaseModel):
     published_date: str | None = None
     score: float = 0.0
     raw_content: str | None = None
+    content_kind: Literal["full_page", "intro_extract", "search_snippet"] | None = None
 
 
 class SourceDocument(BaseModel):
