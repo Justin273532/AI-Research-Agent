@@ -88,6 +88,34 @@ def _clean_wikipedia_text(
     return sanitize_untrusted_text(plain, max_chars=max_chars).strip()
 
 
+def _extract_mediawiki_error(payload: Any) -> str | None:
+    """Return an error summary when a MediaWiki HTTP 200 payload contains an API-level error."""
+    if not isinstance(payload, dict):
+        return "invalid_json_object"
+    err = payload.get("error")
+    if isinstance(err, dict):
+        code = str(err.get("code") or "api_error").strip()
+        info = str(err.get("info") or "").strip()
+        return f"{code}: {info}" if info else code
+    if err:
+        return str(err)
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        first = errors[0]
+        if isinstance(first, dict):
+            return str(first.get("code") or first.get("text") or "api_error")
+        return str(first)
+    return None
+
+
+def _has_mediawiki_pages(payload: Any) -> bool:
+    """Return True iff `payload` is a non-error MediaWiki response containing `query.pages`."""
+    if _extract_mediawiki_error(payload) is not None:
+        return False
+    query_obj = payload.get("query")
+    return isinstance(query_obj, dict) and isinstance(query_obj.get("pages"), (dict, list))
+
+
 def _resolve_mediawiki_extracts(
     query_obj: dict[str, Any],
 ) -> tuple[dict[str, tuple[str, str]], dict[int, tuple[str, str]]]:
@@ -197,10 +225,9 @@ class WikipediaConnector(BaseSearchConnector):
                 if resp.status_code != 200:
                     return title, {}, {}
                 payload = resp.json()
-                query_obj = payload.get("query", {}) if isinstance(payload, dict) else {}
-                if not isinstance(query_obj, dict):
+                if not _has_mediawiki_pages(payload):
                     return title, {}, {}
-                by_title, by_pageid = _resolve_mediawiki_extracts(query_obj)
+                by_title, by_pageid = _resolve_mediawiki_extracts(payload["query"])
                 return title, by_title, by_pageid
             except Exception:
                 return title, {}, {}
@@ -225,6 +252,9 @@ class WikipediaConnector(BaseSearchConnector):
             resp = await client.get(WIKIPEDIA_API_URL, params=search_params)
             resp.raise_for_status()
             payload = resp.json()
+            mw_error = _extract_mediawiki_error(payload)
+            if mw_error is not None:
+                raise RuntimeError(f"Wikipedia API error: {mw_error}")
             raw_hits = payload.get("query", {}).get("search", []) if isinstance(payload, dict) else []
 
             # Preserve search order, pageid, and sanitized search snippet for every unique hit.
@@ -261,9 +291,8 @@ class WikipediaConnector(BaseSearchConnector):
                 )
                 if ex_resp.status_code == 200:
                     ex_payload = ex_resp.json()
-                    query_obj = ex_payload.get("query", {}) if isinstance(ex_payload, dict) else {}
-                    if isinstance(query_obj, dict):
-                        by_title, by_pageid = _resolve_mediawiki_extracts(query_obj)
+                    if _has_mediawiki_pages(ex_payload):
+                        by_title, by_pageid = _resolve_mediawiki_extracts(ex_payload["query"])
                         batch_succeeded = True
             except Exception:
                 batch_succeeded = False
