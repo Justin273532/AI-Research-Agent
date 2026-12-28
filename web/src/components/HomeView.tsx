@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import { BookOpenCheck, ExternalLink, KeyRound, Scale, Search, ShieldCheck } from "lucide-react";
 import { evidenceFromSummary } from "../lib/evidence";
-import { formatRelative, pluralize } from "../lib/labels";
+import { formatRelative, pluralize, resolveDepthBudgetStatus } from "../lib/labels";
 import { linkProps, runPath } from "../lib/router";
 import type { HealthStatus, RunSummary } from "../types";
 import { ResearchForm, type ResearchOptions } from "./ResearchForm";
@@ -120,6 +120,7 @@ export function HomeView({
         onSubmit={onSubmit}
         busy={starting}
         depthBudgets={health?.depth_budgets}
+        depthBudgetStatus={resolveDepthBudgetStatus(health, healthError)}
         disabledReason={disabledReason}
       />
 

@@ -1,7 +1,7 @@
 import { forwardRef, useId, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import type { Depth } from "../lib/api";
-import { getDepthOptions } from "../lib/labels";
+import { getDepthOptions, type DepthBudgetStatus } from "../lib/labels";
 import { Button, Kbd, Segmented } from "./ui";
 
 export interface ResearchOptions {
@@ -19,6 +19,8 @@ interface ResearchFormProps {
   busy?: boolean;
   /** Effective per-depth source budgets reported by `/api/health`. */
   depthBudgets?: Partial<Record<Depth, number>> | null;
+  /** Whether `/api/health` depth budgets are still loading, ready, or unavailable. */
+  depthBudgetStatus?: DepthBudgetStatus;
   /** When set, the form is disabled and this explains why. */
   disabledReason?: string | null;
   variant: "hero" | "compact";
@@ -27,11 +29,22 @@ interface ResearchFormProps {
 export const MAX_TOPIC_LENGTH = 500;
 
 export const ResearchForm = forwardRef<HTMLInputElement, ResearchFormProps>(function ResearchForm(
-  { topic, onTopicChange, options, onOptionsChange, onSubmit, busy, depthBudgets, disabledReason, variant },
+  {
+    topic,
+    onTopicChange,
+    options,
+    onOptionsChange,
+    onSubmit,
+    busy,
+    depthBudgets,
+    depthBudgetStatus,
+    disabledReason,
+    variant,
+  },
   inputRef
 ) {
   const id = useId();
-  const depthOptions = getDepthOptions(depthBudgets);
+  const depthOptions = getDepthOptions(depthBudgets, depthBudgetStatus);
   const tooShort = topic.trim().length > 0 && topic.trim().length < 3;
   const disabled = Boolean(disabledReason) || busy;
 
