@@ -1,0 +1,158 @@
+{
+  "valid_source_ids": ["S1", "S2", "S3"],
+  "cases": [
+    {
+      "name": "mixed_valid_source_and_claim",
+      "text": "Cells reached 400 Wh/kg [S1, C5].",
+      "expected_extracted": ["S1"],
+      "expected_sanitized": "Cells reached 400 Wh/kg [S1].",
+      "expected_removed": [],
+      "expected_ui_refs": [{"sourceId": "S1", "valid": true}],
+      "expected_ui_markdown": "Cells reached 400 Wh/kg [S1](#cite-k-0)."
+    },
+    {
+      "name": "mixed_claim_first_then_source",
+      "text": "Pilot lines target 2027 [C2, S2].",
+      "expected_extracted": ["S2"],
+      "expected_sanitized": "Pilot lines target 2027 [S2].",
+      "expected_removed": [],
+      "expected_ui_refs": [{"sourceId": "S2", "valid": true}],
+      "expected_ui_markdown": "Pilot lines target 2027 [S2](#cite-k-0)."
+    },
+    {
+      "name": "mixed_invalid_source_and_claim",
+      "text": "Hallucinated claim [S99, C2].",
+      "expected_extracted": ["S99"],
+      "expected_sanitized": "Hallucinated claim.",
+      "expected_removed": ["S99"],
+      "expected_ui_refs": [{"sourceId": "S99", "valid": false}],
+      "expected_ui_markdown": "Hallucinated claim [S99](#cite-k-0)."
+    },
+    {
+      "name": "semicolon_mixed_valid_invalid_dedup",
+      "text": "Multiple refs [S1; S99; C2; S1; C5; S2].",
+      "expected_extracted": ["S1", "S99", "S2"],
+      "expected_sanitized": "Multiple refs [S1][S2].",
+      "expected_removed": ["S99"],
+      "expected_ui_refs": [
+        {"sourceId": "S1", "valid": true},
+        {"sourceId": "S99", "valid": false},
+        {"sourceId": "S2", "valid": true}
+      ],
+      "expected_ui_markdown": "Multiple refs [S1](#cite-k-0)[S99](#cite-k-1)[S2](#cite-k-2)."
+    },
+    {
+      "name": "claim_only_comma_and_semicolon_and_adjacent",
+      "text": "[C1] Costs fell [C2; C3]. Margins grew [C4][S1].",
+      "expected_extracted": ["S1"],
+      "expected_sanitized": "Costs fell. Margins grew [S1].",
+      "expected_removed": [],
+      "expected_ui_refs": [{"sourceId": "S1", "valid": true}],
+      "expected_ui_markdown": "Costs fell. Margins grew [S1](#cite-k-0)."
+    },
+    {
+      "name": "ordinary_brackets_escaped_and_markdown_links",
+      "text": "Keep [a, b], [note], [2025], [S1, other], [s1], \\[S1\\], and [S1](https://example.org) alongside [S2]: costs fell.\n\n[S1]: https://example.org",
+      "expected_extracted": ["S2"],
+      "expected_sanitized": "Keep [a, b], [note], [2025], [S1, other], [s1], \\[S1\\], and [S1](https://example.org) alongside [S2]: costs fell.\n\n[S1]: https://example.org",
+      "expected_removed": [],
+      "expected_ui_refs": [{"sourceId": "S2", "valid": true}],
+      "expected_ui_markdown": "Keep [a, b], [note], [2025], [S1, other], [s1], \\[S1\\], and [S1](https://example.org) alongside [S2](#cite-k-0): costs fell.\n\n[S1]: https://example.org"
+    },
+    {
+      "name": "inline_code_spans_preserved",
+      "text": "Use `[S1, C5]` and ``[S99]`` literally, then cite [S1, C2].",
+      "expected_extracted": ["S1"],
+      "expected_sanitized": "Use `[S1, C5]` and ``[S99]`` literally, then cite [S1].",
+      "expected_removed": [],
+      "expected_ui_refs": [{"sourceId": "S1", "valid": true}],
+      "expected_ui_markdown": "Use `[S1, C5]` and ``[S99]`` literally, then cite [S1](#cite-k-0)."
+    },
+    {
+      "name": "fenced_backtick_and_tilde_code_blocks_preserved",
+      "text": "Intro [S1, C1].\n\n```python\nval = arr[S99]  # [S2, C5] [C3]\n```\n\n~~~text\n[S88, C4]\n~~~\n\nClosing [S2; C2].",
+      "expected_extracted": ["S1", "S2"],
+      "expected_sanitized": "Intro [S1].\n\n```python\nval = arr[S99]  # [S2, C5] [C3]\n```\n\n~~~text\n[S88, C4]\n~~~\n\nClosing [S2].",
+      "expected_removed": [],
+      "expected_ui_refs": [
+        {"sourceId": "S1", "valid": true},
+        {"sourceId": "S2", "valid": true}
+      ],
+      "expected_ui_markdown": "Intro [S1](#cite-k-0).\n\n```python\nval = arr[S99]  # [S2, C5] [C3]\n```\n\n~~~text\n[S88, C4]\n~~~\n\nClosing [S2](#cite-k-1)."
+    },
+    {
+      "name": "paragraph_newlines_preserved",
+      "text": "Paragraph\n[S1, C2]\n\nNext\n[C3]\n[S99, C4]\nEnd [S3].",
+      "expected_extracted": ["S1", "S99", "S3"],
+      "expected_sanitized": "Paragraph\n[S1]\n\nNext\n\n\nEnd [S3].",
+      "expected_removed": ["S99"],
+      "expected_ui_refs": [
+        {"sourceId": "S1", "valid": true},
+        {"sourceId": "S99", "valid": false},
+        {"sourceId": "S3", "valid": true}
+      ],
+      "expected_ui_markdown": "Paragraph\n[S1](#cite-k-0)\n\nNext\n\n[S99](#cite-k-1)\nEnd [S3](#cite-k-2)."
+    },
+    {
+      "name": "indented_code_block_preserved",
+      "text": "Intro [S1].\n\n    values = [S99, C2]\n\tmore = [S88]\n\nAfter [S2].",
+      "expected_extracted": ["S1", "S2"],
+      "expected_sanitized": "Intro [S1].\n\n    values = [S99, C2]\n\tmore = [S88]\n\nAfter [S2].",
+      "expected_removed": [],
+      "expected_ui_refs": [
+        {"sourceId": "S1", "valid": true},
+        {"sourceId": "S2", "valid": true}
+      ],
+      "expected_ui_markdown": "Intro [S1](#cite-k-0).\n\n    values = [S99, C2]\n\tmore = [S88]\n\nAfter [S2](#cite-k-1)."
+    },
+    {
+      "name": "blockquoted_fenced_and_indented_code_preserved",
+      "text": "> Intro [S1].\n>\n> ```python\n> values = [S99, C2]\n> ```\n>\n>     indented = [S88, C3]\n>\n> After [S2].\nParagraph\n>     immediate = [S77, C4]",
+      "expected_extracted": ["S1", "S2"],
+      "expected_sanitized": "> Intro [S1].\n>\n> ```python\n> values = [S99, C2]\n> ```\n>\n>     indented = [S88, C3]\n>\n> After [S2].\nParagraph\n>     immediate = [S77, C4]",
+      "expected_removed": [],
+      "expected_ui_refs": [
+        {"sourceId": "S1", "valid": true},
+        {"sourceId": "S2", "valid": true}
+      ],
+      "expected_ui_markdown": "> Intro [S1](#cite-k-0).\n>\n> ```python\n> values = [S99, C2]\n> ```\n>\n>     indented = [S88, C3]\n>\n> After [S2](#cite-k-1).\nParagraph\n>     immediate = [S77, C4]"
+    },
+    {
+      "name": "reference_style_markdown_links_preserved",
+      "text": "Read the [guide][S1], [S1][], [S1][alt], and [mult][S3] alongside [S2, C1] and [S2]: costs fell.\n\n[S1]: https://example.org/guide\n[alt]: https://example.org/alt \"Alt\"\n[S3]:\n  https://example.org/multi",
+      "expected_extracted": ["S2", "S2"],
+      "expected_sanitized": "Read the [guide][S1], [S1][], [S1][alt], and [mult][S3] alongside [S2] and [S2]: costs fell.\n\n[S1]: https://example.org/guide\n[alt]: https://example.org/alt \"Alt\"\n[S3]:\n  https://example.org/multi",
+      "expected_removed": [],
+      "expected_ui_refs": [
+        {"sourceId": "S2", "valid": true},
+        {"sourceId": "S2", "valid": true}
+      ],
+      "expected_ui_markdown": "Read the [guide][S1], [S1][], [S1][alt], and [mult][S3] alongside [S2](#cite-k-0) and [S2](#cite-k-1): costs fell.\n\n[S1]: https://example.org/guide\n[alt]: https://example.org/alt \"Alt\"\n[S3]:\n  https://example.org/multi"
+    },
+    {
+      "name": "undefined_ref_brackets_do_not_hide_invalid_citations",
+      "text": "Check [foo][S99] and [S88][].",
+      "expected_extracted": ["S99", "S88"],
+      "expected_sanitized": "Check [foo] and[].",
+      "expected_removed": ["S99", "S88"],
+      "expected_ui_refs": [
+        {"sourceId": "S99", "valid": false},
+        {"sourceId": "S88", "valid": false}
+      ],
+      "expected_ui_markdown": "Check [foo][S99](#cite-k-0) and [S88](#cite-k-1)[]."
+    },
+    {
+      "name": "escaped_backticks_do_not_hide_invalid_citations",
+      "text": "Literal \\`not code\\` [S99, C2] and \\`\\`also prose\\`\\` [S88] and `code\\` [S77] while \\\\`[S66]` stays code.",
+      "expected_extracted": ["S99", "S88", "S77"],
+      "expected_sanitized": "Literal \\`not code\\` and \\`\\`also prose\\`\\` and `code\\` while \\\\`[S66]` stays code.",
+      "expected_removed": ["S99", "S88", "S77"],
+      "expected_ui_refs": [
+        {"sourceId": "S99", "valid": false},
+        {"sourceId": "S88", "valid": false},
+        {"sourceId": "S77", "valid": false}
+      ],
+      "expected_ui_markdown": "Literal \\`not code\\` [S99](#cite-k-0) and \\`\\`also prose\\`\\` [S88](#cite-k-1) and `code\\` [S77](#cite-k-2) while \\\\`[S66]` stays code."
+    }
+  ]
+}
