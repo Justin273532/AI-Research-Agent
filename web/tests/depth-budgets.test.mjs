@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import esbuild from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DEFAULT_DEPTH_BUDGETS, DEPTH_OPTIONS, getDepthOptions } from "../src/lib/labels.ts";
+import { DEFAULT_DEPTH_BUDGETS, DEPTH_OPTIONS, getDepthOptions, resolveDepthBudgetStatus } from "../src/lib/labels.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(here, "..");
@@ -60,9 +60,36 @@ test("getDepthOptions aligns default and configured API depth budgets", () => {
     capped20.map((d) => d.maxSources),
     [5, 10, 20]
   );
+
+  // Loading & unavailable states must never present unconfirmed 5/10/14 numbers as active limits
+  assert.equal(resolveDepthBudgetStatus(null, false), "loading");
+  assert.equal(resolveDepthBudgetStatus(null, true), "unavailable");
+  assert.equal(resolveDepthBudgetStatus({}, false), "unavailable");
+  assert.equal(resolveDepthBudgetStatus({ depth_budgets: { quick: 2, standard: 2, deep: 2 } }, false), "ready");
+
+  const loadingOpts = getDepthOptions(undefined, "loading");
+  assert.deepEqual(
+    loadingOpts.map((d) => [d.maxSources, d.hint]),
+    [
+      [null, "loading source limit · about 1 min"],
+      [null, "loading source limit · 2–3 min"],
+      [null, "loading source limit · 3–5 min"],
+    ]
+  );
+
+  const unavailableOpts = getDepthOptions(undefined, "unavailable");
+  assert.deepEqual(
+    unavailableOpts.map((d) => [d.maxSources, d.hint]),
+    [
+      [null, "source limit unavailable · about 1 min"],
+      [null, "source limit unavailable · 2–3 min"],
+      [null, "source limit unavailable · 3–5 min"],
+    ]
+  );
+  assert.deepEqual(getDepthOptions(), unavailableOpts);
 });
 
-test("ResearchForm hero and compact variants render effective API depth budgets", async () => {
+test("ResearchForm hero and compact variants render effective API depth budgets and pending/unavailable states", async () => {
   const { ResearchForm } = await loadBundledComponent("src/components/ResearchForm.tsx");
   const baseProps = {
     topic: "",
@@ -71,6 +98,7 @@ test("ResearchForm hero and compact variants render effective API depth budgets"
     onOptionsChange: () => {},
     onSubmit: () => {},
     depthBudgets: { quick: 5, standard: 10, deep: 10 },
+    depthBudgetStatus: "ready",
   };
 
   const heroHtml = renderToStaticMarkup(React.createElement(ResearchForm, { ...baseProps, variant: "hero" }));
@@ -82,4 +110,34 @@ test("ResearchForm hero and compact variants render effective API depth budgets"
   const compactHtml = renderToStaticMarkup(React.createElement(ResearchForm, { ...baseProps, variant: "compact" }));
   assert.match(compactHtml, /Thorough \(up to 10 sources · 3–5 min\)/);
   assert.doesNotMatch(compactHtml, /14 sources/);
+
+  // Pending /api/health state (hero and compact): must show loading, never unconfirmed 5/10/14
+  for (const variant of ["hero", "compact"]) {
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(ResearchForm, {
+        ...baseProps,
+        variant,
+        depthBudgets: undefined,
+        depthBudgetStatus: "loading",
+      })
+    );
+    assert.match(loadingHtml, /loading source limit · about 1 min/);
+    assert.match(loadingHtml, /loading source limit · 3–5 min/);
+    assert.doesNotMatch(loadingHtml, /\b(5|10|14) sources\b/);
+  }
+
+  // Unavailable /api/health state (hero and compact): must show unavailable, never unconfirmed 5/10/14
+  for (const variant of ["hero", "compact"]) {
+    const unavailableHtml = renderToStaticMarkup(
+      React.createElement(ResearchForm, {
+        ...baseProps,
+        variant,
+        depthBudgets: undefined,
+        depthBudgetStatus: "unavailable",
+      })
+    );
+    assert.match(unavailableHtml, /source limit unavailable · about 1 min/);
+    assert.match(unavailableHtml, /source limit unavailable · 3–5 min/);
+    assert.doesNotMatch(unavailableHtml, /\b(5|10|14) sources\b/);
+  }
 });
