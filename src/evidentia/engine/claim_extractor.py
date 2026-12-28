@@ -68,8 +68,8 @@ async def extract_claims_for_source(
     focused_body = select_relevant_passages(body, relevance_query, max_chars=5500)
     framed_source = wrap_untrusted_content("untrusted_source_text", focused_body, max_chars=5600)
     if not source.published_date:
-        date_line = "Publication Date: unknown"
-    elif source.date_provenance == "published":
+        date_line = "Published Date: unknown"
+    elif source.date_provenance in {"published", None}:
         date_line = f"Published Date: {source.published_date}"
     elif source.date_provenance == "modified":
         date_line = f"Last Modified Date (publication date unknown): {source.published_date}"
