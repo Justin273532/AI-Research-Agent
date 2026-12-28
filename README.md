@@ -217,3 +217,9 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   bounded limits rather than force-terminating OS threads. Upstream AI or search requests
   already dispatched before cancellation takes effect may still incur provider usage or
   quota.
+- Parallel search phases (Stage 2 initial searches, Stage 4 skeptic counter-searches, and
+  Stage 6 tie-breaker searches) stream completed query steps incrementally as each query
+  finishes under a bounded concurrency cap (max 4 concurrent searches per phase), while
+  preserving planned query order for deterministic hit ranking, `S#`/`C#` IDs, source
+  budgets, and Evidence Graph construction. Any error or cancellation cancels and drains
+  all remaining pending search tasks cleanly with zero stray task exceptions.
