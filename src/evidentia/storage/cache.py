@@ -26,7 +26,8 @@ import sqlite3
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
-from evidentia.models.schemas import AuthorityTier, SearchResult
+from evidentia.models.schemas import AuthorityTier, DateProvenance, SearchResult
+from evidentia.retrieval.extractor import coerce_date_provenance, normalize_date
 from evidentia.storage.database import Database
 
 SEARCH_CACHE_KEY_VERSION = "v3"
@@ -485,9 +486,12 @@ class ResearchCache:
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT canonical_url, title, domain, authority_tier, published_date,
-                       cleaned_text, word_count, expires_at
-                FROM page_cache WHERE canonical_url = ?
+                SELECT p.canonical_url, p.title, p.domain, p.authority_tier, p.published_date,
+                       p.cleaned_text, p.word_count, p.expires_at,
+                       m.date_provenance AS date_provenance
+                FROM page_cache p
+                LEFT JOIN page_cache_meta m ON m.canonical_url = p.canonical_url
+                WHERE p.canonical_url = ?
                 """,
                 (key,),
             ).fetchone()
@@ -504,6 +508,13 @@ class ResearchCache:
                 (key,),
             )
             result = dict(row)
+            valid_date = normalize_date(result.get("published_date"), now=now)
+            result["published_date"] = valid_date
+            result["date_provenance"] = (
+                coerce_date_provenance(result.get("date_provenance"))
+                if valid_date is not None
+                else "unknown"
+            )
             result["cache_key"] = key
             result["canonical_url"] = canon
             return result
@@ -517,10 +528,15 @@ class ResearchCache:
         authority_tier: AuthorityTier,
         cleaned_text: str,
         published_date: str | None = None,
+        date_provenance: DateProvenance | None = None,
         ttl_hours: int | None = None,
     ) -> None:
         key = make_page_cache_key(url)
         now = self._now()
+        valid_date = normalize_date(published_date, now=now)
+        valid_provenance: DateProvenance = (
+            coerce_date_provenance(date_provenance) if valid_date is not None else "unknown"
+        )
         effective_ttl = self.ttl_hours if ttl_hours is None else ttl_hours
         exp = now + timedelta(hours=effective_ttl)
         word_count = len(cleaned_text.split())
@@ -557,12 +573,21 @@ class ResearchCache:
                     title,
                     domain,
                     authority_tier.value,
-                    published_date,
+                    valid_date,
                     cleaned_text,
                     word_count,
                     now.isoformat(),
                     exp.isoformat(),
                 ),
+            )
+            conn.execute(
+                """
+                INSERT INTO page_cache_meta (canonical_url, date_provenance)
+                VALUES (?, ?)
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    date_provenance = excluded.date_provenance
+                """,
+                (key, valid_provenance),
             )
         if do_prune:
             self._last_prune_at = now
@@ -633,6 +658,7 @@ class ResearchCache:
                 )
             else:
                 c1 = conn.execute("DELETE FROM search_cache").rowcount
+                conn.execute("DELETE FROM page_cache_meta")
                 c2 = conn.execute("DELETE FROM page_cache").rowcount
                 deleted = {"deleted_search_entries": c1, "deleted_page_entries": c2}
         self._last_prune_at = now

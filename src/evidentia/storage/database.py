@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS page_cache (
     hit_count INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS page_cache_meta (
+    canonical_url TEXT PRIMARY KEY,
+    date_provenance TEXT NOT NULL DEFAULT 'unknown',
+    FOREIGN KEY (canonical_url) REFERENCES page_cache(canonical_url) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS research_runs (
     run_id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,
