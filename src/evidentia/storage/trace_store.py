@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from typing import Any
 
@@ -15,8 +16,19 @@ class TraceStore:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    def save_report(self, report: ResearchReport) -> None:
-        with self.db.connect() as conn:
+    def save_report(
+        self,
+        report: ResearchReport,
+        *,
+        commit_gate: Callable[[Callable[[], None]], bool] | None = None,
+    ) -> bool:
+        """Persist a report and its steps atomically, optionally synchronized via `commit_gate`.
+
+        When `commit_gate` is provided, it wraps the final SQLite `COMMIT` statement so
+        cancellation and commit linearize cleanly: if `commit_gate` returns False, the
+        transaction rolls back and no report or step rows become visible.
+        """
+        with self.db.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO research_runs (
@@ -68,6 +80,18 @@ class TraceStore:
                         json.dumps(step.metadata),
                     ),
                 )
+
+            if commit_gate is not None:
+                def _commit_tx() -> None:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT;")
+
+                if not commit_gate(_commit_tx):
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    return False
+                return True
+        return True
 
     def get_report(self, run_id: str) -> ResearchReport | None:
         with self.db.connect() as conn:
