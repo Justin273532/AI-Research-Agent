@@ -124,7 +124,11 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   ordered/repeated/blank or semantic query parameters (such as `ref`) remain distinct.
   Legacy unversioned and `v2` cache rows are never read by `v3` lookups and are not
   destructively migrated or deleted on startup; they expire naturally via TTL
-  (`clear(expired_only=True)`) or explicit cache clearing.
+  (`clear(expired_only=True)`) or explicit cache clearing. Expired `search_cache` and
+  `page_cache` rows are pruned transactionally using UTC datetime comparison via
+  `ResearchCache.prune_expired()` (bounded batch size and scan cap), amortized
+  write-triggered housekeeping (no background polling loop), and `clear(expired_only=True)`
+  without ever touching saved reports, step traces, or evaluation history.
 - Research depth source budgets are governed by `EVIDENTIA_MAX_SOURCES` (range `2–30`,
   default `14`): `quick` (Brief) uses up to `min(cap, 5)` sources, `standard` (Balanced)
   uses up to `min(cap, 10)` sources, and `deep` (Thorough) uses up to `cap` sources
