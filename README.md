@@ -131,3 +131,9 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   Actual source counts depend on available retrievable evidence and never exceed the
   effective budget; `/api/health`, `evidentia doctor`, `evidentia research`, and the
   workbench depth selector all report the active effective limits for your configured cap.
+- The Wikipedia connector uses the documented MediaWiki TextExtracts intro contract
+  (`exintro=1`, `explaintext=1`, `exchars<=1200`, `exlimit<=20`, `redirects=1`) with
+  bounded-concurrency per-title fallback on partial batch responses and sanitized
+  `list=search` snippet fallback on extract failure. Intro extracts are labeled as
+  `intro_extract` (never full-page text) so hydration either fetches the actual article
+  or keeps honest excerpt-only provenance.
