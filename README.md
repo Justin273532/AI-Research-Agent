@@ -172,3 +172,13 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   groups subdomains and port variants under one registrable site (preserving distinct
   organizations under multi-part public suffixes such as `.co.uk`/`.ac.uk`) without altering
   strict resource-identity cache keys.
+- SQLite schema initialization is memoized per canonical path and file identity
+  (`st_dev`, `st_ino`) and API storage handles (`ResearchCache`/`TraceStore`) are reused
+  per `(canonical_db_path, ttl_hours)` without sharing cross-thread SQLite connections
+  (every `Database.connect()` still opens a thread-owned connection and enforces POSIX
+  file-permission checks). Deleted, replaced, or distinct database paths initialize
+  independently. Background research/evaluation job startup (`ResearchPipeline.from_settings`)
+  and single-pass HTML/PDF page extraction are offloaded via `asyncio.to_thread` with
+  bounded worker concurrency (max 4 concurrent extraction workers), while lightweight
+  quote verification (~7 ms/claim on 20 KB pages) remains inline. Note that pure-Python
+  HTML parsing in threads remains bounded by the CPython GIL under concurrent CPU load.
