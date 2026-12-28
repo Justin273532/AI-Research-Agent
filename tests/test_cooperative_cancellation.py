@@ -499,22 +499,36 @@ def test_pdf_extraction_stops_cooperatively_between_pages_on_cancel_and_deadline
     assert pages_read == []
 
 
-async def test_cancel_during_save_report_deletes_ghost_report_and_raises_cancelled(
+async def test_cancel_pipeline_without_explicit_event_before_sqlite_commit_rolls_back(
     tmp_path: Path,
 ) -> None:
-    db = Database(tmp_path / "cancel_during_save.db")
-    settings = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "cancel_during_save.db"))
+    """Cancelling pipeline.run() without an explicit cancel_event while held before COMMIT must roll back."""
+    db = Database(tmp_path / "rollback_before_commit.db")
+    settings = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "rollback_before_commit.db"))
     store = TraceStore(db)
-    cancel_event = threading.Event()
+
+    entered_before_commit = threading.Event()
+    release_worker = threading.Event()
+    worker_finished = threading.Event()
+    commit_outcomes: list[bool] = []
 
     orig_save = store.save_report
 
-    def _raced_save(report) -> None:
-        orig_save(report)
-        # Simulate cancel arriving mid-SQLite save
-        cancel_event.set()
+    def _paused_before_commit(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            entered_before_commit.set()
+            release_worker.wait(timeout=5.0)
+            assert commit_gate is not None
+            return commit_gate(commit_tx)
 
-    store.save_report = _raced_save  # type: ignore[method-assign]
+        try:
+            outcome = orig_save(report, commit_gate=_wrapped_gate)
+            commit_outcomes.append(outcome)
+            return outcome
+        finally:
+            worker_finished.set()
+
+    store.save_report = _paused_before_commit  # type: ignore[method-assign]
 
     class _InstantLLM(BaseLLMProvider):
         name = "instant"
@@ -530,7 +544,7 @@ async def test_cancel_during_save_report_deletes_ghost_report_and_raises_cancell
             return [
                 SearchResult(
                     title="Solid Source",
-                    url="https://example.org/raced",
+                    url="https://example.org/pre-commit-cancel",
                     snippet="Solid summary.",
                     provider=self.name,
                     raw_content="Laboratory cells achieved 400 Wh/kg in controlled tests. " * 6,
@@ -550,14 +564,261 @@ async def test_cancel_during_save_report_deletes_ghost_report_and_raises_cancell
         trace_store=store,
     )
 
-    with pytest.raises(asyncio.CancelledError):
-        await pipeline.run(
-            "Race during save",
+    # Deliberately omit cancel_event to verify every run creates and synchronizes its own controller
+    run_task = asyncio.create_task(
+        pipeline.run(
+            "Cancel before SQLite commit without explicit event",
             depth="quick",
             use_cache=False,
             enable_skeptic=False,
-            run_id="run_race0001",
-            cancel_event=cancel_event,
+            run_id="run_precom01",
+        )
+    )
+    assert await asyncio.to_thread(entered_before_commit.wait, 5.0)
+
+    t0 = time.perf_counter()
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=1.0)
+    assert (time.perf_counter() - t0) * 1000 < 500.0
+
+    # Release the held SQLite save worker and confirm transaction rolled back cleanly
+    release_worker.set()
+    assert await asyncio.to_thread(worker_finished.wait, 5.0)
+
+    assert commit_outcomes == [False]
+    assert store.get_report("run_precom01") is None
+    assert store.get_steps("run_precom01") == []
+    assert store.count_runs() == 0
+
+
+async def test_api_cancel_before_sqlite_commit_rolls_back_without_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """API cancel arriving before COMMIT must roll back atomically without calling delete_run()."""
+    db_path = tmp_path / "api_pre_commit_cancel.db"
+    db = Database(db_path)
+    settings = Settings(_env_file=None, gemini_api_key="dummy", evidentia_db_path=str(db_path))
+    store = TraceStore(db)
+
+    entered_before_commit = threading.Event()
+    release_worker = threading.Event()
+    worker_finished = threading.Event()
+    orig_save = store.save_report
+
+    def _paused_before_commit(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            entered_before_commit.set()
+            release_worker.wait(timeout=5.0)
+            assert commit_gate is not None
+            return commit_gate(commit_tx)
+
+        try:
+            return orig_save(report, commit_gate=_wrapped_gate)
+        finally:
+            worker_finished.set()
+
+    def _forbid_delete(_run_id: str) -> bool:
+        raise AssertionError("Transactional rollback must not rely on post-save delete_run()")
+
+    store.save_report = _paused_before_commit  # type: ignore[method-assign]
+    store.delete_run = _forbid_delete  # type: ignore[method-assign]
+
+    class _InstantLLM(BaseLLMProvider):
+        name = "instant"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2) -> LLMResponse:
+            return LLMResponse(text=_make_stage_payload(system_prompt), provider=self.name, model=self.model)
+
+    class _InstantSearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return [
+                SearchResult(
+                    title="Solid Source",
+                    url="https://example.org/api-pre-commit",
+                    snippet="Solid summary.",
+                    provider=self.name,
+                    raw_content="Laboratory cells achieved 400 Wh/kg in controlled tests. " * 6,
+                )
+            ]
+
+    def _build_pipeline(_settings: Settings) -> ResearchPipeline:
+        router = LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        )
+        return ResearchPipeline(
+            settings=settings,
+            router=router,
+            retrieval=RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _InstantSearch()}),
+            trace_store=store,
         )
 
-    assert store.get_report("run_race0001") is None
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "get_settings", lambda: settings)
+    monkeypatch.setattr(server.ResearchPipeline, "from_settings", staticmethod(_build_pipeline))
+
+    started = await server.start_research(
+        server.ResearchRequest(topic="API cancel before commit", depth="quick", use_cache=False, enable_skeptic=False)
+    )
+    run_id = started["run_id"]
+    live = server._live_runs[run_id]
+
+    assert await asyncio.to_thread(entered_before_commit.wait, 5.0)
+    cancel_resp = await server.cancel_research(run_id)
+    assert cancel_resp == {"run_id": run_id, "status": "cancelling"}
+    assert live.task is not None
+    await asyncio.wait_for(live.task, timeout=1.0)
+    assert live.status == "cancelled"
+
+    release_worker.set()
+    assert await asyncio.to_thread(worker_finished.wait, 5.0)
+
+    assert live.status == "cancelled"
+    assert store.get_report(run_id) is None
+    assert store.get_steps(run_id) == []
+
+
+async def test_cancel_after_sqlite_commit_preserves_completed_status_and_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When SQLite COMMIT completes before cancel arrives, both API and direct pipeline stay completed."""
+    # --- Part 1: API cancel arriving right after COMMIT completes (before save worker returns) ---
+    db_path = tmp_path / "post_commit_api.db"
+    db = Database(db_path)
+    settings = Settings(_env_file=None, gemini_api_key="dummy", evidentia_db_path=str(db_path))
+    store = TraceStore(db)
+
+    committed_ready = threading.Event()
+    release_after_commit = threading.Event()
+    orig_save = store.save_report
+
+    def _paused_after_commit(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            assert commit_gate is not None
+            committed = commit_gate(commit_tx)
+            committed_ready.set()
+            release_after_commit.wait(timeout=5.0)
+            return committed
+
+        return orig_save(report, commit_gate=_wrapped_gate)
+
+    store.save_report = _paused_after_commit  # type: ignore[method-assign]
+
+    class _InstantLLM(BaseLLMProvider):
+        name = "instant"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2) -> LLMResponse:
+            return LLMResponse(text=_make_stage_payload(system_prompt), provider=self.name, model=self.model)
+
+    class _InstantSearch(BaseSearchConnector):
+        name = "duckduckgo"
+
+        async def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+            return [
+                SearchResult(
+                    title="Solid Source",
+                    url="https://example.org/post-commit",
+                    snippet="Solid summary.",
+                    provider=self.name,
+                    raw_content="Laboratory cells achieved 400 Wh/kg in controlled tests. " * 6,
+                )
+            ]
+
+    def _build_pipeline(_settings: Settings) -> ResearchPipeline:
+        router = LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        )
+        return ResearchPipeline(
+            settings=settings,
+            router=router,
+            retrieval=RetrievalManager(cache=ResearchCache(db), connectors={"duckduckgo": _InstantSearch()}),
+            trace_store=store,
+        )
+
+    monkeypatch.setattr(server, "_live_runs", {})
+    monkeypatch.setattr(server, "get_settings", lambda: settings)
+    monkeypatch.setattr(server.ResearchPipeline, "from_settings", staticmethod(_build_pipeline))
+
+    started = await server.start_research(
+        server.ResearchRequest(topic="API cancel after commit", depth="quick", use_cache=False, enable_skeptic=False)
+    )
+    run_id = started["run_id"]
+    live = server._live_runs[run_id]
+
+    assert await asyncio.to_thread(committed_ready.wait, 5.0)
+    # Cancel arrives after COMMIT succeeded: must NOT cancel or delete; must preserve completed!
+    cancel_resp = await server.cancel_research(run_id)
+    assert cancel_resp == {"run_id": run_id, "status": "completed"}
+    assert live.status == "completed"
+
+    release_after_commit.set()
+    assert live.task is not None
+    await asyncio.wait_for(live.task, timeout=2.0)
+
+    assert live.status == "completed"
+    assert all(ev["event_type"] != "run_cancelled" for ev in live.events)
+    saved_report = store.get_report(run_id)
+    assert saved_report is not None
+    assert saved_report.run_id == run_id
+    assert len(store.get_steps(run_id)) >= 1
+
+    # --- Part 2: Direct pipeline.run() task cancelled right after COMMIT succeeded ---
+    db2 = Database(tmp_path / "post_commit_direct.db")
+    settings2 = Settings(_env_file=None, evidentia_db_path=str(tmp_path / "post_commit_direct.db"))
+    store2 = TraceStore(db2)
+    committed_ready_2 = threading.Event()
+    release_after_commit_2 = threading.Event()
+    orig_save_2 = store2.save_report
+
+    def _paused_after_commit_2(report, *, commit_gate=None) -> bool:
+        def _wrapped_gate(commit_tx):
+            assert commit_gate is not None
+            committed = commit_gate(commit_tx)
+            committed_ready_2.set()
+            release_after_commit_2.wait(timeout=5.0)
+            return committed
+
+        return orig_save_2(report, commit_gate=_wrapped_gate)
+
+    store2.save_report = _paused_after_commit_2  # type: ignore[method-assign]
+    pipeline2 = ResearchPipeline(
+        settings=settings2,
+        router=LLMRouter(
+            fast_providers=[_InstantLLM()],
+            deep_providers=[_InstantLLM()],
+            min_interval_seconds=0.0,
+            retry_base_delay=0.0,
+        ),
+        retrieval=RetrievalManager(cache=ResearchCache(db2), connectors={"duckduckgo": _InstantSearch()}),
+        trace_store=store2,
+    )
+
+    direct_task = asyncio.create_task(
+        pipeline2.run(
+            "Direct task cancel after commit",
+            depth="quick",
+            use_cache=False,
+            enable_skeptic=False,
+            run_id="run_postcom2",
+        )
+    )
+    assert await asyncio.to_thread(committed_ready_2.wait, 5.0)
+    direct_task.cancel()
+    # Give event loop a turn to deliver CancelledError to the shielded await, then release worker
+    await asyncio.sleep(0)
+    release_after_commit_2.set()
+    returned_report = await asyncio.wait_for(direct_task, timeout=2.0)
+
+    assert returned_report.run_id == "run_postcom2"
+    assert store2.get_report("run_postcom2") is not None
+    assert len(store2.get_steps("run_postcom2")) >= 1
