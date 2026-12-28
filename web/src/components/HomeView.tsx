@@ -119,6 +119,7 @@ export function HomeView({
         onOptionsChange={onOptionsChange}
         onSubmit={onSubmit}
         busy={starting}
+        depthBudgets={health?.depth_budgets}
         disabledReason={disabledReason}
       />
 

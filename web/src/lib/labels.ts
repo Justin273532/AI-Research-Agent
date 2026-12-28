@@ -54,11 +54,46 @@ export const STAGE_LABELS: Record<string, string> = {
 /** Pipeline stages in execution order (used for the live progress stepper). */
 export const STAGE_ORDER = ["planner", "search", "extract", "claims", "skeptic", "graph", "synthesize"] as const;
 
-export const DEPTH_OPTIONS: Array<{ id: "quick" | "standard" | "deep"; label: string; hint: string }> = [
-  { id: "quick", label: "Brief", hint: "~5 sources · about 1 min" },
-  { id: "standard", label: "Balanced", hint: "~10 sources · 2–3 min" },
-  { id: "deep", label: "Thorough", hint: "~14 sources · 3–5 min" },
+export type DepthId = "quick" | "standard" | "deep";
+
+export const DEFAULT_DEPTH_BUDGETS: Record<DepthId, number> = {
+  quick: 5,
+  standard: 10,
+  deep: 14,
+};
+
+export interface DepthOption {
+  id: DepthId;
+  label: string;
+  maxSources: number;
+  duration: string;
+  hint: string;
+}
+
+const DEPTH_META: Array<{ id: DepthId; label: string; duration: string }> = [
+  { id: "quick", label: "Brief", duration: "about 1 min" },
+  { id: "standard", label: "Balanced", duration: "2–3 min" },
+  { id: "deep", label: "Thorough", duration: "3–5 min" },
 ];
+
+export function getDepthOptions(depthBudgets?: Partial<Record<DepthId, number>> | null): DepthOption[] {
+  return DEPTH_META.map((meta) => {
+    const raw = depthBudgets?.[meta.id];
+    const maxSources =
+      typeof raw === "number" && Number.isFinite(raw) && raw >= 1
+        ? Math.floor(raw)
+        : DEFAULT_DEPTH_BUDGETS[meta.id];
+    return {
+      id: meta.id,
+      label: meta.label,
+      maxSources,
+      duration: meta.duration,
+      hint: `up to ${pluralize(maxSources, "source")} · ${meta.duration}`,
+    };
+  });
+}
+
+export const DEPTH_OPTIONS: DepthOption[] = getDepthOptions();
 
 export function depthLabel(depth: string): string {
   return DEPTH_OPTIONS.find((d) => d.id === depth)?.label || depth;

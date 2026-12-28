@@ -671,6 +671,7 @@ export default function App() {
                 onOptionsChange={setOptions}
                 onSubmit={() => startResearch()}
                 busy={starting}
+                depthBudgets={health?.depth_budgets}
                 disabledReason={canResearch ? null : "Add an API key to research"}
               />
             </div>
