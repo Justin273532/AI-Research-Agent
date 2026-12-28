@@ -156,6 +156,8 @@ class Database:
 
         Avoids redundant `SCHEMA_SQL` executions on repeated requests while re-initializing
         automatically if the file is missing, empty, replaced (new inode), or a different path.
+        In-place file overwrites that preserve the same inode and non-zero size while the process
+        is running are not detected automatically; call `reset_schema_cache()` or restart.
         Never caches `:memory:` databases.
         """
         path = Path(db_path)
