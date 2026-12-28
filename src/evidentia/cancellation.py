@@ -13,45 +13,125 @@ from typing import Iterator
 class RunCancelController:
     """Thread-safe cancellation controller synchronized at the SQLite commit boundary.
 
-    Linearizes cancellation against transaction commit under a fast mutex:
-    - If cancel arrives before commit, `request_cancel()` sets the event and returns True,
-      and `commit_transaction()` declines to commit so SQLite rolls back cleanly.
-    - If commit succeeds first, `commit_transaction()` marks the run committed and returns True,
-      and any later `request_cancel()` returns False so `completed` status is preserved.
+    Uses a 4-state machine (`active` -> `committing` -> `committed` | `cancelled`) where the
+    internal mutex is NEVER held across SQLite I/O:
+    - If cancel arrives before commit begins, `request_cancel_async()` / `try_request_cancel()`
+      transitions immediately to `cancelled` and `commit_transaction()` declines to commit so
+      SQLite rolls back atomically.
+    - If a commit is already executing (`committing`), `request_cancel_async()` waits for the
+      commit outcome off the event loop (`asyncio.to_thread`) without blocking event-loop ticks.
+      If commit succeeds, `committed` wins and `request_cancel_async()` returns False; if commit
+      fails and rolls back, `cancelled` wins and it returns True.
     """
 
     def __init__(self, event: threading.Event | None = None) -> None:
         self.event = event if event is not None else threading.Event()
         self._lock = threading.Lock()
-        self._committed = False
+        self._state: str = "active"  # active | committing | committed | cancelled
+        self._cancel_pending: bool = False
+        self._commit_done: threading.Event | None = None
 
     @property
     def is_committed(self) -> bool:
         with self._lock:
-            return self._committed
+            return self._state == "committed"
 
     @property
     def is_cancelled(self) -> bool:
         with self._lock:
-            if self._committed:
+            if self._state == "committed":
+                return False
+            if self._state == "cancelled":
+                return True
+            if self._state == "committing":
                 return False
             return self.event.is_set()
 
-    def request_cancel(self) -> bool:
-        """Request cancellation; returns False if the report transaction already committed."""
+    def _begin_cancel_locked(self) -> tuple[bool | None, threading.Event | None]:
+        """Attempt immediate state transition under `_lock` (never blocks on I/O).
+
+        Returns `(True, None)` if cancelled, `(False, None)` if already committed, or
+        `(None, commit_done)` if a commit is currently in flight.
+        """
+        if self._state == "committed":
+            return False, None
+        if self._state == "cancelled":
+            self.event.set()
+            return True, None
+        if self._state == "committing":
+            self._cancel_pending = True
+            return None, self._commit_done
+        self._state = "cancelled"
+        self.event.set()
+        return True, None
+
+    def try_request_cancel(self) -> bool:
+        """Non-blocking cancellation request safe for synchronous event-loop callbacks.
+
+        Returns True if cancellation won immediately, False if commit is already in flight
+        or committed (marking pending cancel in case an in-flight commit fails).
+        """
         with self._lock:
-            if self._committed:
+            outcome, _ = self._begin_cancel_locked()
+            return bool(outcome)
+
+    def request_cancel(self) -> bool:
+        """Synchronous cancellation request (for worker threads / non-event-loop callers)."""
+        with self._lock:
+            outcome, commit_done = self._begin_cancel_locked()
+        if outcome is not None:
+            return outcome
+        if commit_done is not None:
+            commit_done.wait()
+        with self._lock:
+            if self._state == "committed":
                 return False
+            self._state = "cancelled"
+            self.event.set()
+            return True
+
+    async def request_cancel_async(self) -> bool:
+        """Async cancellation request that never blocks the running event loop during slow commits."""
+        with self._lock:
+            outcome, commit_done = self._begin_cancel_locked()
+        if outcome is not None:
+            return outcome
+        if commit_done is not None:
+            await asyncio.to_thread(commit_done.wait)
+        with self._lock:
+            if self._state == "committed":
+                return False
+            self._state = "cancelled"
             self.event.set()
             return True
 
     def commit_transaction(self, commit_fn: Callable[[], None]) -> bool:
-        """Atomically check cancellation and execute `commit_fn()` under the commit gate."""
+        """Claim the commit boundary and execute `commit_fn()` without holding `_lock` across I/O."""
         with self._lock:
-            if self.event.is_set():
+            if self._state != "active" or self.event.is_set():
+                self._state = "cancelled"
                 return False
+            self._state = "committing"
+            commit_done = threading.Event()
+            self._commit_done = commit_done
+
+        try:
             commit_fn()
-            self._committed = True
+        except BaseException:
+            with self._lock:
+                if self._cancel_pending or self.event.is_set():
+                    self._state = "cancelled"
+                    self.event.set()
+                else:
+                    self._state = "active"
+                self._commit_done = None
+                commit_done.set()
+            raise
+
+        with self._lock:
+            self._state = "committed"
+            self._commit_done = None
+            commit_done.set()
             return True
 
 
