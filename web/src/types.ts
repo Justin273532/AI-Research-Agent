@@ -13,6 +13,8 @@ export type ConflictType =
   | "source_quality_gap"
   | "unresolved_debate";
 
+export type DateProvenance = "published" | "modified" | "created" | "unknown";
+
 export interface SourceDocument {
   source_id: string;
   url: string;
@@ -21,6 +23,7 @@ export interface SourceDocument {
   provider: string;
   authority_tier: AuthorityTier;
   published_date: string | null;
+  date_provenance?: DateProvenance | null;
   excerpt: string;
   full_text: string;
   from_cache: boolean;
@@ -36,6 +39,7 @@ export interface AtomicClaim {
   verbatim_quote: string;
   quote_verified: boolean;
   published_date: string | null;
+  date_provenance?: DateProvenance | null;
   topic_cluster: string;
   authority_tier: AuthorityTier;
   confidence: number;

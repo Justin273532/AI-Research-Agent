@@ -1,3 +1,5 @@
+import type { DateProvenance } from "../types";
+
 export type ThemePreference = "light" | "dark" | "system";
 export type ThemeMode = "light" | "dark";
 export type AccentColor = "blue" | "ocean" | "plum" | "ink";
@@ -125,16 +127,65 @@ export function sourceNumber(sid: string): string {
 }
 
 export function formatDateShort(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
-  // Date-only strings (YYYY-MM-DD / YYYY-MM) should not shift with the local timezone
-  if (/^\d{4}-\d{2}(-\d{2})?$/.test(iso)) {
-    const [y, m, day] = iso.split("-").map(Number);
-    const local = new Date(y, (m || 1) - 1, day || 1);
-    return local.toLocaleDateString(undefined, day ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", year: "numeric" });
+  if (!iso || typeof iso !== "string") return "";
+  const trimmed = iso.trim();
+  if (!trimmed) return "";
+  // Date-only strings (YYYY-MM-DD / YYYY-MM) must pass strict Gregorian calendar validation
+  // (preventing JS Date rollover such as 2025-02-31 -> Mar 3, 2025) and avoid timezone shifting.
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
+  if (ymdMatch) {
+    const y = Number(ymdMatch[1]);
+    const m = Number(ymdMatch[2]);
+    const day = ymdMatch[3] ? Number(ymdMatch[3]) : null;
+    if (m < 1 || m > 12) return "";
+    if (day !== null && (day < 1 || day > 31)) return "";
+    const local = new Date(y, m - 1, day ?? 1);
+    if (
+      Number.isNaN(local.getTime()) ||
+      local.getFullYear() !== y ||
+      local.getMonth() !== m - 1 ||
+      (day !== null && local.getDate() !== day)
+    ) {
+      return "";
+    }
+    return local.toLocaleDateString(
+      undefined,
+      day !== null ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", year: "numeric" }
+    );
   }
+  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ]/);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]);
+    const m = Number(isoPrefix[2]);
+    const day = Number(isoPrefix[3]);
+    const check = new Date(y, m - 1, day);
+    if (
+      m < 1 ||
+      m > 12 ||
+      day < 1 ||
+      day > 31 ||
+      check.getFullYear() !== y ||
+      check.getMonth() !== m - 1 ||
+      check.getDate() !== day
+    ) {
+      return "";
+    }
+  }
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+export function formatSourceDate(
+  publishedDate: string | null | undefined,
+  dateProvenance?: DateProvenance | null
+): string {
+  const short = formatDateShort(publishedDate);
+  if (!short) return "";
+  if (dateProvenance === "published") return `Published ${short}`;
+  if (dateProvenance === "modified") return `Updated ${short}`;
+  if (dateProvenance === "created") return `Created ${short}`;
+  return `Date ${short}`;
 }
 
 export function formatRelative(iso: string): string {

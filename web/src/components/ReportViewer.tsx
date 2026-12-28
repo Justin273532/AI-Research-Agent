@@ -22,6 +22,7 @@ import {
   depthLabel,
   formatDateShort,
   formatDuration,
+  formatSourceDate,
   pluralize,
   safeHttpUrl,
   sourceNumber,
@@ -100,7 +101,9 @@ function SourceButton({
       </span>
       <span className="block text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
         {source.domain} · {TIER_LABELS[source.authority_tier] || "Web article"}
-        {source.published_date ? ` · ${formatDateShort(source.published_date)}` : ""}
+        {formatSourceDate(source.published_date, source.date_provenance)
+          ? ` · ${formatSourceDate(source.published_date, source.date_provenance)}`
+          : ""}
       </span>
     </button>
   );
@@ -434,10 +437,11 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
           {report.sources.map((s) => {
             const href = safeHttpUrl(s.url);
             const fallbackLabel = (s.url || "").trim();
+            const dateLabel = formatSourceDate(s.published_date, s.date_provenance);
             return (
               <li key={s.source_id} className="break-words">
                 {s.title} — {s.domain}
-                {s.published_date ? `, ${formatDateShort(s.published_date)}` : ""}
+                {dateLabel ? `, ${dateLabel}` : ""}
                 {href ? (
                   <>
                     {" "}
