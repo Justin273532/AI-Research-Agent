@@ -134,6 +134,7 @@ async def test_hydration_classifies_linked_source_not_community_discovery_channe
     async def _fake_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
         return FetchedPage(
             text=f"Complete technical report content retrieved from {url} with detailed evidence and benchmarks.",
+            title="Reuters Battery Manufacturing Audit",
             published_date="2026-01-15",
             date_provenance="published",
         )
@@ -144,7 +145,7 @@ async def test_hydration_classifies_linked_source_not_community_discovery_channe
     manager = RetrievalManager(cache=cache, connectors={})
     hits = [
         SearchResult(
-            title="Reuters Linked via HN",
+            title="Editorialized HN Submission Title",
             url="https://WWW.REUTERS.COM:443/technology/battery-audit",
             snippet="short",
             provider="hackernews",
@@ -159,11 +160,11 @@ async def test_hydration_classifies_linked_source_not_community_discovery_channe
     ]
 
     docs, _ = await manager.hydrate_sources(hits, max_sources=5, use_cache=True)
-    by_title = {d.title: d for d in docs}
-    assert by_title["Reuters Linked via HN"].domain == "reuters.com"
-    assert by_title["Reuters Linked via HN"].authority_tier == AuthorityTier.ESTABLISHED_MEDIA
-    assert by_title["HN Discussion Thread"].domain == "news.ycombinator.com"
-    assert by_title["HN Discussion Thread"].authority_tier == AuthorityTier.COMMUNITY_OPINION
+    by_domain = {d.domain: d for d in docs}
+    assert by_domain["reuters.com"].title == "Reuters Battery Manufacturing Audit"
+    assert by_domain["reuters.com"].authority_tier == AuthorityTier.ESTABLISHED_MEDIA
+    assert by_domain["news.ycombinator.com"].title == "HN Discussion Thread"
+    assert by_domain["news.ycombinator.com"].authority_tier == AuthorityTier.COMMUNITY_OPINION
 
 
 async def test_hn_connector_and_hydration_never_attribute_community_text_to_linked_articles(
@@ -402,3 +403,186 @@ def test_site_key_parity_for_com_ph_ipv6_and_uts46_idn() -> None:
     assert extract_site_key("https://münchen.de。/b") == "xn--mnchen-3ya.de"
     assert extract_site_key("https://sub.bücher.com.ph/a") == "xn--bcher-kva.com.ph"
     assert extract_site_key("https://www.bücher.com.ph/b") == "xn--bcher-kva.com.ph"
+
+
+async def test_hn_submission_title_and_date_never_ground_or_pollute_linked_arxiv_article(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Block editorialized HN submission titles, HN posting dates, and URLs from grounding linked articles."""
+    import httpx
+    from evidentia.engine.claim_extractor import extract_claims_for_source
+    from evidentia.llm.base import BaseLLMProvider, LLMResponse
+    from evidentia.llm.router import LLMRouter
+    from evidentia.models.schemas import SourceDocument
+    from evidentia.retrieval.extractor import extract_page_title
+    from evidentia.retrieval.specialist import HackerNewsConnector
+
+    # Verify HTML article title extractor reads actual article metadata/title cleanly
+    assert (
+        extract_page_title(
+            '<html><head><meta name="citation_title" content="Sulfide Electrolyte Stability">'
+            "<title>Fallback Title</title></head></html>"
+        )
+        == "Sulfide Electrolyte Stability"
+    )
+    assert extract_page_title("<html><body><h1>Heading Title</h1></body></html>") == "Heading Title"
+    assert extract_page_title("<html><body>No title</body></html>") is None
+
+    hn_story = {
+        "objectID": "9001",
+        "title": "Study established a rate of 500",
+        "url": "https://arxiv.org/abs/2409.00001",
+        "created_at": "2025-04-01T12:00:00Z",
+        "points": 120,
+        "num_comments": 0,
+        "story_text": "",
+    }
+
+    class _MockResp:
+        status_code = 200
+
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, params=None):
+            if (params or {}).get("tags") == "story":
+                return _MockResp({"hits": [hn_story]})
+            return _MockResp({"hits": []})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _MockClient)
+    hn_hits = await HackerNewsConnector().search("rate 500", max_results=1)
+    assert len(hn_hits) == 1
+    assert hn_hits[0].url == "https://arxiv.org/abs/2409.00001"
+    assert hn_hits[0].title == "Linked article (arxiv.org)"
+    assert "500" not in hn_hits[0].title
+    assert hn_hits[0].published_date is None
+    assert hn_hits[0].date_provenance == "unknown"
+
+    # Case A: Fetched arXiv page has NO title and NO date -> neutral title + unknown date, NOT HN metadata
+    async def _fake_fetch_no_meta(url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(
+            text="Laboratory prototypes reached 400 Wh/kg under controlled testing conditions.",
+            title=None,
+            published_date=None,
+            date_provenance="unknown",
+        )
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch_no_meta)
+    cache = ResearchCache(Database(tmp_path / "hn_meta_clean.db"))
+    manager = RetrievalManager(cache=cache, connectors={})
+
+    # Even when raw SearchResult carries HN submission title & posting date, hydration strips both!
+    raw_hn_linked = SearchResult(
+        title="Study established a rate of 500",
+        url="https://arxiv.org/abs/2409.00001",
+        snippet="",
+        provider="hackernews",
+        published_date="2025-04-01",
+        date_provenance="created",
+    )
+    docs, _ = await manager.hydrate_sources([raw_hn_linked], max_sources=5, use_cache=True)
+    assert len(docs) == 1
+    doc = docs[0]
+    assert doc.authority_tier == AuthorityTier.PRIMARY_ACADEMIC
+    assert doc.title == "Linked article (arxiv.org)"
+    assert "500" not in doc.title
+    assert doc.published_date is None
+    assert doc.date_provenance == "unknown"
+
+    cached_entry = cache.get_page("https://arxiv.org/abs/2409.00001")
+    assert cached_entry is not None
+    assert cached_entry["title"] == "Linked article (arxiv.org)"
+    assert cached_entry["published_date"] is None
+    assert cached_entry["date_provenance"] == "unknown"
+
+    class _Rate500LLM(BaseLLMProvider):
+        name = "fake-rate-500"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, temperature=0.2, json_mode=False, max_tokens=2048):
+            return LLMResponse(
+                text=(
+                    '{"claims": [{"statement": "Study established a rate of 500 in prototypes.", '
+                    '"verbatim_quote": "Laboratory prototypes reached 400 Wh/kg under controlled testing conditions.", '
+                    '"topic_cluster": "Metrics", "confidence": 0.9}]}'
+                ),
+                provider=self.name,
+                model=self.model,
+            )
+
+    router = LLMRouter(fast_providers=[_Rate500LLM()], min_interval_seconds=0.0)
+    claims, _ = await extract_claims_for_source(router, "battery rate", doc, ["Metrics"])
+    assert len(claims) == 1
+    assert claims[0].quote_verified is False
+    assert claims[0].receipt_source == "none"
+    assert "500" in claims[0].verification_note
+
+    # Case B: Defense-in-depth in claim_extractor when called directly with HN submission title OR URL title
+    direct_hn_doc = SourceDocument(
+        source_id="S2",
+        url="https://arxiv.org/abs/2409.00001",
+        title="Study established a rate of 500",
+        domain="arxiv.org",
+        provider="hackernews",
+        authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
+        full_text="Laboratory prototypes reached 400 Wh/kg under controlled testing conditions.",
+    )
+    direct_hn_claims, _ = await extract_claims_for_source(router, "battery rate", direct_hn_doc, ["Metrics"])
+    assert direct_hn_claims[0].quote_verified is False
+    assert "500" in direct_hn_claims[0].verification_note
+
+    url_title_doc = SourceDocument(
+        source_id="S3",
+        url="https://arxiv.org/abs/500",
+        title="https://arxiv.org/abs/500",
+        domain="arxiv.org",
+        provider="tavily",
+        authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
+        full_text="Laboratory prototypes reached 400 Wh/kg under controlled testing conditions.",
+    )
+    url_title_claims, _ = await extract_claims_for_source(router, "battery rate", url_title_doc, ["Metrics"])
+    assert url_title_claims[0].quote_verified is False
+    assert "500" in url_title_claims[0].verification_note
+
+    # Case C: When fetched article DOES have its own title & publication date, hydration uses them!
+    async def _fake_fetch_with_meta(url: str, timeout: float = 12.0) -> FetchedPage:
+        return FetchedPage(
+            text="Laboratory prototypes reached 400 Wh/kg under controlled testing conditions.",
+            title="Sulfide Solid-State Electrolyte Stability",
+            published_date="2024-11-14",
+            date_provenance="published",
+        )
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch_with_meta)
+    docs_real_meta, _ = await manager.hydrate_sources(
+        [
+            SearchResult(
+                title="Study established a rate of 500",
+                url="https://arxiv.org/abs/2409.00002",
+                provider="hackernews",
+                published_date="2025-04-01",
+                date_provenance="created",
+            )
+        ],
+        max_sources=5,
+        use_cache=True,
+    )
+    assert docs_real_meta[0].title == "Sulfide Solid-State Electrolyte Stability"
+    assert docs_real_meta[0].published_date == "2024-11-14"
+    assert docs_real_meta[0].date_provenance == "published"
