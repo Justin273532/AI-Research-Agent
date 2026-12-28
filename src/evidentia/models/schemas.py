@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -73,6 +73,8 @@ class AtomicClaim(BaseModel):
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     # Human-readable reason when a claim could not be verified (empty when verified)
     verification_note: str = ""
+    # Which saved source input verified this receipt ("full_text", "excerpt", "none"); None on legacy reports
+    receipt_source: Literal["full_text", "excerpt", "none"] | None = None
 
 
 class EdgeRelation(str, Enum):

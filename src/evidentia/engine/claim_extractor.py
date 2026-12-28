@@ -44,7 +44,10 @@ async def extract_claims_for_source(
     max_claims: int = 4,
 ) -> tuple[list[AtomicClaim], LLMResponse | None]:
     """Decompose a single SourceDocument into verified AtomicClaims."""
-    body = (source.full_text or source.excerpt).strip()
+    full_text_body = (source.full_text or "").strip()
+    excerpt_body = (source.excerpt or "").strip()
+    using_full_text = len(full_text_body) >= 40
+    body = full_text_body if using_full_text else excerpt_body
     if len(body) < 40:
         return [], None
 
@@ -86,16 +89,24 @@ async def extract_claims_for_source(
 
     claims: list[AtomicClaim] = []
     for idx, draft in enumerate(payload.claims[:max_claims], start=1):
-        quote_found = verify_quote_in_text(draft.verbatim_quote, body) or (
-            bool(source.excerpt) and verify_quote_in_text(draft.verbatim_quote, source.excerpt)
-        )
+        if using_full_text and verify_quote_in_text(draft.verbatim_quote, full_text_body):
+            matched_source = "full_text"
+            evidence_body = full_text_body
+        elif excerpt_body and verify_quote_in_text(draft.verbatim_quote, excerpt_body):
+            matched_source = "excerpt"
+            evidence_body = excerpt_body
+        else:
+            matched_source = "none"
+            evidence_body = ""
+
+        quote_found = matched_source != "none"
         published_date = source.published_date or ""
         published_year = published_date[:4] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", published_date) else ""
         ungrounded = (
             find_ungrounded_numbers(
                 draft.statement,
                 draft.verbatim_quote,
-                body,
+                evidence_body,
                 source.title,
                 published_date,
                 published_year,
@@ -104,8 +115,9 @@ async def extract_claims_for_source(
             else []
         )
         verified = quote_found and not ungrounded
+        receipt_source = matched_source if verified else "none"
         if not quote_found:
-            note = "The quoted text could not be found in the source page."
+            note = "The quoted text could not be found in the source text or excerpt."
         elif ungrounded:
             note = "The summary mentions figures not found in the source: " + ", ".join(ungrounded) + "."
         else:
@@ -122,6 +134,7 @@ async def extract_claims_for_source(
                 authority_tier=source.authority_tier,
                 confidence=draft.confidence if verified else min(draft.confidence, 0.45),
                 verification_note=note,
+                receipt_source=receipt_source,
             )
         )
     return claims, resp
