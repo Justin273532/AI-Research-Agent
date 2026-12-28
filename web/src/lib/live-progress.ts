@@ -115,8 +115,11 @@ export function applyProgressEvent<T extends LiveProgressState>(prev: T, ev: Pro
 
   const typedCounters = parseProgressCounters(ev.counters);
   if (typedCounters) {
-    next.counters = typedCounters;
-  } else if (ev.event_type === "conflicts_updated") {
+    next.counters =
+      ev.event_type === "conflicts_updated" || ev.event_type === "conflict_found"
+        ? { ...typedCounters, conflicts: next.conflicts.length }
+        : typedCounters;
+  } else if (ev.event_type === "conflicts_updated" || ev.event_type === "conflict_found") {
     next.counters = { ...next.counters, conflicts: next.conflicts.length };
   }
 
