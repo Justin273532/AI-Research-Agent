@@ -162,16 +162,80 @@ const CLAIM_REF_RE = /\s?\[\s*C\d+(?:\s*,\s*C\d+)*\s*\]/g;
 const GROUP_RE = /\[\s*(S\d+(?:\s*[,;]\s*S\d+)+)\s*\]/g;
 const SINGLE_RE = /\[(S\d+)\]/g;
 
-function sentenceBefore(text: string, index: number): string {
-  const before = text.slice(0, index).replace(/(\s*\[S\d+\])+\s*$/, "");
+const MAX_SENTENCE_CONTEXT_CHARS = 500;
+
+const NON_TERMINAL_ABBREVIATIONS = new Set([
+  "dr", "mr", "mrs", "ms", "prof", "st", "rev", "gen", "gov", "sen", "rep", "pres",
+  "capt", "lt", "col", "sgt", "fig", "figs", "ref", "refs", "eq", "eqs", "sec", "ch",
+  "vol", "no", "nos", "pp", "vs", "cf", "ed", "eds", "approx", "est", "dept",
+  "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+]);
+
+const CONTINUATION_ABBREVIATIONS = new Set(["etc", "jr", "sr", "inc", "ltd", "corp", "co"]);
+const DOTTED_INITIALISM_RE = /(?:^|[\s([{"'“‘])(?:[a-z]{1,2}\.){2,}$/i;
+const ALWAYS_MID_DOTTED_RE = /(?:^|[\s([{"'“‘])(?:e\.g|i\.e)\.$/i;
+const ET_AL_RE = /(?:^|[\s([{"'“‘])et\s+al\.$/i;
+const TITLE_INITIAL_RE = /(?:^|[\s([{"'“‘])(?:[Dd]r|[Mm]rs?|[Mm]s|[Pp]rof)\.\s+[A-Z]\.$/;
+
+function isAbbreviationPeriod(prefixWithDot: string, afterDot: string): boolean {
+  const nextNonSpace = afterDot[0] || "";
+  if (ALWAYS_MID_DOTTED_RE.test(prefixWithDot) || ET_AL_RE.test(prefixWithDot) || TITLE_INITIAL_RE.test(prefixWithDot)) {
+    return true;
+  }
+  // Chained initials like "J. R. Smith"
+  if (/(?:^|[\s([{"'“‘])[A-Z]\.$/.test(prefixWithDot) && /^[A-Z]\./.test(afterDot)) {
+    return true;
+  }
+  const wordMatch = prefixWithDot.match(/(?:^|[\s([{"'“‘])([a-z]{1,8})\.$/i);
+  if (wordMatch) {
+    const word = wordMatch[1].toLowerCase();
+    if (NON_TERMINAL_ABBREVIATIONS.has(word)) return true;
+    if (word === "p" && /^\d/.test(afterDot)) return true;
+    if (CONTINUATION_ABBREVIATIONS.has(word)) {
+      return Boolean(nextNonSpace) && /^[a-z0-9,;)\]]/.test(nextNonSpace);
+    }
+  }
+  if (DOTTED_INITIALISM_RE.test(prefixWithDot)) {
+    return Boolean(nextNonSpace) && /^[a-z0-9,;)\]]/.test(nextNonSpace);
+  }
+  return false;
+}
+
+export function sentenceBefore(text: string, index: number): string {
+  const fullBefore = text.slice(0, index).replace(/(\s*\[S\d+\])+\s*$/, "");
+  const windowStart = Math.max(0, fullBefore.length - MAX_SENTENCE_CONTEXT_CHARS);
+  const before = fullBefore.slice(windowStart);
   let start = 0;
+  let foundBoundary = false;
+
   for (let i = before.length - 2; i >= 0; i--) {
     const ch = before[i];
-    if (ch === "\n" || ((ch === "." || ch === "!" || ch === "?") && /\s/.test(before[i + 1] || ""))) {
+    if (ch === "\n") {
       start = i + 1;
+      foundBoundary = true;
+      break;
+    }
+    if ((ch === "." || ch === "!" || ch === "?") && /\s/.test(before[i + 1] || "")) {
+      if (ch === ".") {
+        const afterDot = before.slice(i + 1).trimStart();
+        if (isAbbreviationPeriod(before.slice(0, i + 1), afterDot)) {
+          continue;
+        }
+      }
+      start = i + 1;
+      foundBoundary = true;
       break;
     }
   }
+
+  // If clipped by the bounded lookback window with no sentence boundary, advance past any partial word.
+  if (!foundBoundary && windowStart > 0 && !/\s/.test(fullBefore[windowStart - 1] || "")) {
+    const firstSpace = before.search(/\s/);
+    if (firstSpace !== -1 && firstSpace + 1 < before.length) {
+      start = firstSpace + 1;
+    }
+  }
+
   return before
     .slice(start)
     .replace(/\[S\d+\]/g, "")
@@ -297,6 +361,57 @@ export interface QuoteHighlight {
   start: number;
   end: number;
   verified: boolean;
+}
+
+export type ReceiptSource = "full_text" | "excerpt" | "saved_text" | "none";
+
+export interface ResolvedReceipt {
+  provenance: ReceiptSource;
+  span: [number, number] | null;
+}
+
+/**
+ * Resolve which saved source text (`full_text` vs `excerpt`) actually verifies a claim receipt
+ * and locate its exact token span inside that text. Never upgrades an unverified claim.
+ *
+ * Legacy saved reports lack `receipt_source` and historically copied failed-fetch snippets into
+ * `full_text` (while truncating `excerpt` to 450 chars). For legacy claims located in `full_text`,
+ * return `"saved_text"` so highlights are preserved without misclaiming full-page provenance.
+ */
+export function resolveReceiptProvenance(
+  claim: AtomicClaim,
+  source: SourceDocument,
+  fullTextSpans?: TokenSpan[],
+  excerptSpans?: TokenSpan[]
+): ResolvedReceipt {
+  if (!claim.quote_verified || claim.receipt_source === "none") {
+    return { provenance: "none", span: null };
+  }
+  const fullText = source.full_text || "";
+  const excerpt = source.excerpt || "";
+
+  if (claim.receipt_source === "full_text") {
+    const span = fullText ? findQuoteSpan(fullText, claim.verbatim_quote, fullTextSpans) : null;
+    return span ? { provenance: "full_text", span } : { provenance: "none", span: null };
+  }
+  if (claim.receipt_source === "excerpt") {
+    const span = excerpt ? findQuoteSpan(excerpt, claim.verbatim_quote, excerptSpans) : null;
+    return span ? { provenance: "excerpt", span } : { provenance: "none", span: null };
+  }
+
+  // Legacy saved report without explicit `receipt_source`:
+  // - If only `excerpt` exists (or quote appears only in `excerpt`), provenance is unambiguously `excerpt`.
+  // - If quote appears in `full_text`, provenance is unknown (`saved_text`) because legacy fallbacks
+  //   also stored search snippets (>450 chars or <=450 chars) in `full_text`.
+  if (fullText) {
+    const fullSpan = findQuoteSpan(fullText, claim.verbatim_quote, fullTextSpans);
+    if (fullSpan) return { provenance: "saved_text", span: fullSpan };
+  }
+  if (excerpt) {
+    const excerptSpan = findQuoteSpan(excerpt, claim.verbatim_quote, excerptSpans);
+    if (excerptSpan) return { provenance: "excerpt", span: excerptSpan };
+  }
+  return { provenance: "none", span: null };
 }
 
 /** Locate all claim quotes in a source text, dropping overlaps (earliest wins). */

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BookOpenText, CheckCircle2, ExternalLink, TriangleAlert, X } from "lucide-react";
-import { rankClaimsForCitation, type CitationRef } from "../lib/evidence";
+import { rankClaimsForCitation, resolveReceiptProvenance, type CitationRef } from "../lib/evidence";
 import { TIER_LABELS, formatDateShort, safeHttpUrl, sourceNumber } from "../lib/labels";
 import type { ResearchReport } from "../types";
 import { Badge, Button } from "./ui";
@@ -30,6 +30,10 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
   const source = report.sources.find((s) => s.source_id === citation.sourceId);
   const claims = open && source ? rankClaimsForCitation(report, citation.sourceId, citation.sentence, sectionClaimIds) : [];
   const best = claims[0];
+  const bestReceipt = useMemo(
+    () => (best && source ? resolveReceiptProvenance(best, source) : null),
+    [best, source]
+  );
   const anyVerified = report.evidence_graph.claims.some((c) => c.source_id === citation.sourceId && c.quote_verified);
 
   const close = useCallback((restoreFocus = false) => {
@@ -172,9 +176,17 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
 
               {best ? (
                 <div className="space-y-2">
-                  {best.quote_verified ? (
+                  {best.quote_verified && bestReceipt?.provenance === "full_text" ? (
                     <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
-                      Quote found on the page
+                      Quote confirmed (full text)
+                    </Badge>
+                  ) : best.quote_verified && bestReceipt?.provenance === "saved_text" ? (
+                    <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                      Quote confirmed (saved text · provenance unknown)
+                    </Badge>
+                  ) : best.quote_verified && bestReceipt?.provenance === "excerpt" ? (
+                    <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                      Quote confirmed (excerpt only)
                     </Badge>
                   ) : (
                     <Badge tone="caution" icon={<TriangleAlert size={12} aria-hidden="true" />}>

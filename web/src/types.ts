@@ -39,6 +39,8 @@ export interface AtomicClaim {
   confidence: number;
   /** Why a claim could not be verified (empty or missing when verified). */
   verification_note?: string;
+  /** Which saved source text verified this receipt ("full_text" | "excerpt" | "none"); absent on legacy reports. */
+  receipt_source?: "full_text" | "excerpt" | "none" | null;
 }
 
 export interface EvidenceEdge {

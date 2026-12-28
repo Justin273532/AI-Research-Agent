@@ -16,7 +16,7 @@ from evidentia.retrieval.base import (
 from evidentia.retrieval.extractor import MAX_PAGE_CHARS, fetch_and_extract_page, normalize_date
 from evidentia.retrieval.specialist import ArxivConnector, HackerNewsConnector, WikipediaConnector
 from evidentia.retrieval.web_search import DuckDuckGoConnector, TavilyConnector
-from evidentia.security import redact_secrets
+from evidentia.security import redact_secrets, sanitize_untrusted_text
 from evidentia.storage.cache import ResearchCache, canonicalize_url
 
 
@@ -187,21 +187,23 @@ class RetrievalManager:
                     from_cache = True
                     page_cache_hits += 1
 
+            snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
+            raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
+
             if not full_text:
                 # Only cache genuinely retrieved content. A failed fetch falls back to the search
-                # snippet for this run, but must not be cached as if it were the page.
+                # snippet in `excerpt` only, leaving `full_text` empty so provenance stays honest.
                 cacheable = False
-                if hit.raw_content and len(hit.raw_content.strip()) > 150:
-                    full_text = hit.raw_content.strip()
+                if len(raw_content) > 150:
+                    full_text = raw_content
                     cacheable = True
                 else:
                     page = await fetch_and_extract_page(hit.url, timeout=self.http_timeout)
                     published_date = published_date or page.published_date
-                    if len(page.text) > len(hit.snippet):
-                        full_text = page.text
+                    page_text = (page.text or "").strip()
+                    if page_text and len(page_text) > len(snippet_text):
+                        full_text = page_text
                         cacheable = True
-                    else:
-                        full_text = hit.snippet
 
                 if use_cache and cacheable and full_text:
                     await asyncio.to_thread(
@@ -214,7 +216,10 @@ class RetrievalManager:
                         published_date=published_date,
                     )
 
-            excerpt = (hit.snippet or full_text[:350]).strip()
+            if full_text:
+                excerpt = (snippet_text or full_text[:350]).strip()[:450]
+            else:
+                excerpt = (snippet_text or raw_content).strip()[:MAX_PAGE_CHARS]
             return SourceDocument(
                 source_id=f"S{idx}",
                 url=hit.url,
@@ -223,10 +228,10 @@ class RetrievalManager:
                 provider=hit.provider,
                 authority_tier=tier,
                 published_date=published_date,
-                excerpt=excerpt[:450],
+                excerpt=excerpt,
                 full_text=full_text[:MAX_PAGE_CHARS],
                 from_cache=from_cache,
-                word_count=len(full_text.split()),
+                word_count=len((full_text or excerpt).split()),
             )
 
         docs = await asyncio.gather(
