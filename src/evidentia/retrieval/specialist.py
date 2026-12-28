@@ -17,8 +17,9 @@ import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 import httpx
 
-from evidentia.models.schemas import SearchResult
+from evidentia.models.schemas import DateProvenance, SearchResult
 from evidentia.retrieval.base import BaseSearchConnector, is_safe_http_url
+from evidentia.retrieval.extractor import normalize_date
 from evidentia.security import is_safe_xml_payload, sanitize_untrusted_text
 
 USER_AGENT = "EvidentiaResearchBot/0.1 (+https://github.com/Justin273532/AI-Research-Agent)"
@@ -389,7 +390,8 @@ class ArxivConnector(BaseSearchConnector):
             title = " ".join((entry.findtext("atom:title", "", ns) or "").split())
             summary = " ".join((entry.findtext("atom:summary", "", ns) or "").split())
             url = (entry.findtext("atom:id", "", ns) or "").strip()
-            published = (entry.findtext("atom:published", "", ns) or "")[:10] or None
+            published = normalize_date((entry.findtext("atom:published", "", ns) or "").strip())
+            date_provenance: DateProvenance = "published" if published else "unknown"
             if not url or not title:
                 continue
             authors = [
@@ -406,6 +408,7 @@ class ArxivConnector(BaseSearchConnector):
                     snippet=summary[:400],
                     provider=self.name,
                     published_date=published,
+                    date_provenance=date_provenance,
                     raw_content=full_abstract,
                     score=0.9,
                 )
@@ -474,7 +477,8 @@ class HackerNewsConnector(BaseSearchConnector):
             url = hn_thread_url if (top_comments and hn_thread_url) else (linked_url or hn_thread_url)
             if not url:
                 continue
-            created = (hit.get("created_at") or "")[:10] or None
+            created = normalize_date((hit.get("created_at") or "").strip())
+            date_provenance: DateProvenance = "created" if created else "unknown"
             points = hit.get("points") or 0
             comments_count = hit.get("num_comments") or 0
             story_text = _strip_html_comment(hit.get("story_text") or "")
@@ -485,7 +489,7 @@ class HackerNewsConnector(BaseSearchConnector):
 
             raw_parts = [
                 f"Hacker News Discussion: {title}",
-                f"Date: {created or 'unknown'} | Points: {points} | Comments: {comments_count}",
+                f"Created: {created or 'unknown'} | Points: {points} | Comments: {comments_count}",
             ]
             if linked_url:
                 raw_parts.append(f"Linked Article: {linked_url}")
@@ -502,6 +506,7 @@ class HackerNewsConnector(BaseSearchConnector):
                     snippet=snippet,
                     provider=self.name,
                     published_date=created,
+                    date_provenance=date_provenance,
                     raw_content=raw_content,
                     score=min(1.0, 0.35 + (points / 500.0)),
                 )

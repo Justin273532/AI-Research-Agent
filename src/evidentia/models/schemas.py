@@ -31,6 +31,9 @@ AUTHORITY_WEIGHT: dict[AuthorityTier, float] = {
 }
 
 
+DateProvenance = Literal["published", "modified", "created", "unknown"]
+
+
 class SearchResult(BaseModel):
     """A single search hit returned by any search connector (Tavily, DDG, Wikipedia, arXiv, HN)."""
 
@@ -39,6 +42,7 @@ class SearchResult(BaseModel):
     snippet: str = ""
     provider: str
     published_date: str | None = None
+    date_provenance: DateProvenance | None = None
     score: float = 0.0
     raw_content: str | None = None
     content_kind: Literal["full_page", "intro_extract", "search_snippet"] | None = None
@@ -54,6 +58,7 @@ class SourceDocument(BaseModel):
     provider: str
     authority_tier: AuthorityTier
     published_date: str | None = None
+    date_provenance: DateProvenance | None = None
     excerpt: str = ""
     full_text: str = ""
     from_cache: bool = False
@@ -71,6 +76,7 @@ class AtomicClaim(BaseModel):
     verbatim_quote: str = ""
     quote_verified: bool = False
     published_date: str | None = None
+    date_provenance: DateProvenance | None = None
     topic_cluster: str = "General"
     authority_tier: AuthorityTier = AuthorityTier.ESTABLISHED_MEDIA
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)

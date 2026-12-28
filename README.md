@@ -149,3 +149,14 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   and are backfilled by later ranked candidates while preserving deterministic rank
   ordering, contiguous `S#` IDs, Stage 6 tie-breaker caps, and the fail-closed
   no-evidence guard.
+- Source date normalization validates real Gregorian calendar dates (including leap
+  years such as `2024-02-29` and `2000-02-29`, while rejecting impossible dates such
+  as `2025-02-31`, `2023-02-29`, and `1900-02-29`) across the supported historical
+  range `1900` through `current UTC year + 1`. Metadata provenance is tracked
+  explicitly (`published`, `created`, `modified`, `unknown`) with `published`
+  precedence over `created`, `modified`, and generic/unclassified date tags, and
+  invalid raw dates never leak as confirmed publication metadata. Page-cache date
+  provenance is persisted non-destructively in a companion `page_cache_meta` table
+  (`ON DELETE CASCADE`); pre-existing cached rows remain readable without migration,
+  re-validate stored dates on read, and default unannotated legacy dates conservatively
+  to `unknown`.

@@ -9,8 +9,13 @@ from pydantic import BaseModel, Field
 
 from evidentia.llm.base import LLMResponse, TaskRole
 from evidentia.llm.router import LLMRouter
-from evidentia.models.schemas import AtomicClaim, SourceDocument
-from evidentia.retrieval.extractor import find_ungrounded_numbers, verify_quote_in_text
+from evidentia.models.schemas import AtomicClaim, DateProvenance, SourceDocument
+from evidentia.retrieval.extractor import (
+    coerce_date_provenance,
+    find_ungrounded_numbers,
+    normalize_date,
+    verify_quote_in_text,
+)
 from evidentia.retrieval.passages import select_relevant_passages
 from evidentia.security import redact_secrets, wrap_untrusted_content
 
@@ -67,9 +72,24 @@ async def extract_claims_for_source(
     relevance_query = " ".join([topic, *target_clusters])
     focused_body = select_relevant_passages(body, relevance_query, max_chars=5500)
     framed_source = wrap_untrusted_content("untrusted_source_text", focused_body, max_chars=5600)
+    normalized_date = normalize_date(source.published_date)
+    effective_provenance: DateProvenance = (
+        coerce_date_provenance(source.date_provenance) if normalized_date else "unknown"
+    )
+    if not normalized_date:
+        date_line = "Publication Date: unknown"
+    elif effective_provenance == "published":
+        date_line = f"Published Date: {normalized_date}"
+    elif effective_provenance == "modified":
+        date_line = f"Last Modified Date (publication date unknown): {normalized_date}"
+    elif effective_provenance == "created":
+        date_line = f"Created Date (publication date unknown): {normalized_date}"
+    else:
+        date_line = f"Unclassified Source Date (publication date unknown): {normalized_date}"
+
     framed_metadata = wrap_untrusted_content(
         "untrusted_source_text",
-        f"Source Title: {source.title}\nPublished Date: {source.published_date or 'unknown'}",
+        f"Source Title: {source.title}\n{date_line}",
         max_chars=1000,
     )
     user_prompt = (
@@ -100,16 +120,19 @@ async def extract_claims_for_source(
             evidence_body = ""
 
         quote_found = matched_source != "none"
-        published_date = source.published_date or ""
-        published_year = published_date[:4] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", published_date) else ""
+        # Only confirmed, calendar-valid `published` metadata may ground publication-date numbers.
+        # Modified, created, unknown/unset, or invalid dates cannot verify a publication year.
+        date_grounding: tuple[str, ...] = ()
+        if normalized_date and effective_provenance == "published":
+            published_year = normalized_date[:4] if re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", normalized_date) else ""
+            date_grounding = (normalized_date, published_year)
         ungrounded = (
             find_ungrounded_numbers(
                 draft.statement,
                 draft.verbatim_quote,
                 evidence_body,
                 source.title,
-                published_date,
-                published_year,
+                *date_grounding,
             )
             if quote_found
             else []
@@ -129,7 +152,8 @@ async def extract_claims_for_source(
                 statement=draft.statement.strip(),
                 verbatim_quote=draft.verbatim_quote.strip(),
                 quote_verified=verified,
-                published_date=source.published_date,
+                published_date=normalized_date,
+                date_provenance=effective_provenance,
                 topic_cluster=draft.topic_cluster.strip() or "General",
                 authority_tier=source.authority_tier,
                 confidence=draft.confidence if verified else min(draft.confidence, 0.45),

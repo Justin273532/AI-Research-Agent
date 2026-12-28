@@ -8,7 +8,7 @@ import {
 import {
   TIER_LABELS,
   TIER_ORDER,
-  formatDateShort,
+  formatSourceDate,
   pluralize,
   safeHttpUrl,
   sourceNumber,
@@ -84,7 +84,9 @@ function SourceList({
                   <span className="block text-sm font-semibold leading-snug line-clamp-2">{s.title}</span>
                   <span className="block text-xs mt-1" style={{ color: "var(--text-muted)" }}>
                     {s.domain} · {TIER_LABELS[s.authority_tier] || "Web article"}
-                    {s.published_date ? ` · ${formatDateShort(s.published_date)}` : ""}
+                    {formatSourceDate(s.published_date, s.date_provenance)
+                      ? ` · ${formatSourceDate(s.published_date, s.date_provenance)}`
+                      : ""}
                     {!s.full_text && s.content_kind === "intro_extract"
                       ? " · Intro extract"
                       : !s.full_text && s.content_kind === "search_snippet"
@@ -280,7 +282,9 @@ function SourceReader({
         <h2 className="text-base font-semibold leading-snug">{source.title}</h2>
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
-          {source.published_date && <Badge tone="neutral">{formatDateShort(source.published_date)}</Badge>}
+          {formatSourceDate(source.published_date, source.date_provenance) && (
+            <Badge tone="neutral">{formatSourceDate(source.published_date, source.date_provenance)}</Badge>
+          )}
           {!fullText && isIntroExtract && <Badge tone="neutral">Intro extract</Badge>}
           {!fullText && !isIntroExtract && (source.excerpt_kind === "search_snippet" || source.content_kind === "search_snippet") && (
             <Badge tone="neutral">Search snippet</Badge>

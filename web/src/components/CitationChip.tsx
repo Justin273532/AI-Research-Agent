@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { BookOpenText, CheckCircle2, ExternalLink, TriangleAlert, X } from "lucide-react";
 import { rankClaimsForCitation, resolveReceiptProvenance, type CitationRef } from "../lib/evidence";
-import { TIER_LABELS, formatDateShort, safeHttpUrl, sourceNumber } from "../lib/labels";
+import { TIER_LABELS, formatSourceDate, safeHttpUrl, sourceNumber } from "../lib/labels";
 import type { ResearchReport } from "../types";
 import { Badge, Button } from "./ui";
 
@@ -156,7 +156,9 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
                 <div className="min-w-0">
                   <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
                     Source {num} · {TIER_LABELS[source.authority_tier] || "Web article"}
-                    {source.published_date ? ` · ${formatDateShort(source.published_date)}` : ""}
+                    {formatSourceDate(source.published_date, source.date_provenance)
+                      ? ` · ${formatSourceDate(source.published_date, source.date_provenance)}`
+                      : ""}
                   </p>
                   <p className="font-semibold leading-snug mt-0.5 line-clamp-2">{source.title}</p>
                   <p className="text-xs mt-0.5" style={{ color: "var(--text-subtle)" }}>
