@@ -19,6 +19,7 @@ import time
 import uuid
 
 from evidentia.cancellation import (
+    RunCancelController,
     cancellation_scope,
     is_cancelled,
     raise_if_cancelled,
@@ -92,19 +93,24 @@ class ResearchPipeline:
         enable_skeptic: bool | None = None,
         on_progress: ProgressCallback | None = None,
         run_id: str | None = None,
-        cancel_event: threading.Event | None = None,
+        cancel_event: RunCancelController | threading.Event | None = None,
     ) -> ResearchReport:
         """Execute a complete auditable research run and persist it to SQLite."""
-        with cancellation_scope(cancel_event) as active_cancel:
-            return await self._run_scoped(
-                topic,
-                depth=depth,
-                use_cache=use_cache,
-                enable_skeptic=enable_skeptic,
-                on_progress=on_progress,
-                run_id=run_id,
-                cancel_event=active_cancel,
-            )
+        with cancellation_scope(cancel_event, ensure=True) as controller:
+            assert controller is not None
+            try:
+                return await self._run_scoped(
+                    topic,
+                    depth=depth,
+                    use_cache=use_cache,
+                    enable_skeptic=enable_skeptic,
+                    on_progress=on_progress,
+                    run_id=run_id,
+                    controller=controller,
+                )
+            except asyncio.CancelledError:
+                controller.request_cancel()
+                raise
 
     async def _run_scoped(
         self,
@@ -115,8 +121,9 @@ class ResearchPipeline:
         enable_skeptic: bool | None,
         on_progress: ProgressCallback | None,
         run_id: str | None,
-        cancel_event: threading.Event | None,
+        controller: RunCancelController,
     ) -> ResearchReport:
+        cancel_event = controller
         raise_if_cancelled(cancel_event)
         run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
         t0 = time.perf_counter()
@@ -584,32 +591,43 @@ class ResearchPipeline:
             metrics=metrics,
         )
         report.markdown = render_report_markdown(report)
-        raise_if_cancelled(cancel_event)
+        raise_if_cancelled(controller)
 
-        def _save_report_if_active() -> bool:
-            if is_cancelled(cancel_event):
-                return False
-            self.trace_store.save_report(report)
-            if is_cancelled(cancel_event):
-                try:
-                    self.trace_store.delete_run(report.run_id)
-                except Exception:
-                    pass
-                return False
-            return True
+        save_fn = self.trace_store.save_report
+        supports_commit_gate = "commit_gate" in inspect.signature(save_fn).parameters
 
-        saved = await asyncio.to_thread(_save_report_if_active)
-        if not saved or is_cancelled(cancel_event):
+        def _save_report_tx() -> bool:
+            if controller.is_cancelled:
+                return False
+            if supports_commit_gate:
+                return bool(save_fn(report, commit_gate=controller.commit_transaction))
+            return controller.commit_transaction(lambda: save_fn(report))
+
+        save_future = asyncio.ensure_future(asyncio.to_thread(_save_report_tx))
+        save_future.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+        try:
+            saved = await asyncio.shield(save_future)
+        except asyncio.CancelledError:
+            if controller.request_cancel():
+                raise
+            # Commit won atomically before cancellation reached the gate; wait for return and preserve completion.
+            saved = await save_future
+
+        if not saved:
             raise asyncio.CancelledError("Research run cancelled before saving report.")
 
-        await self._emit(
-            on_progress,
-            ProgressEvent(
-                run_id=run_id,
-                event_type="run_complete",
-                stage="complete",
-                message=f"Research complete ({report.run_id})",
-                payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
-            ),
-        )
+        try:
+            await self._emit(
+                on_progress,
+                ProgressEvent(
+                    run_id=run_id,
+                    event_type="run_complete",
+                    stage="complete",
+                    message=f"Research complete ({report.run_id})",
+                    payload={"run_id": report.run_id, "overall_consensus": report.overall_consensus},
+                ),
+            )
+        except asyncio.CancelledError:
+            if not controller.is_committed:
+                raise
         return report
