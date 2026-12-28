@@ -371,6 +371,20 @@ export interface ResolvedReceipt {
 }
 
 /**
+ * Legacy fallback runs copied search snippets into `full_text`, leaving `full_text === excerpt`
+ * without an explicit `receipt_source`. Treat identical legacy fields conservatively as excerpt-only.
+ */
+export function isLegacyDuplicateSnippetSource(
+  source: SourceDocument,
+  claims: AtomicClaim[] = []
+): boolean {
+  const fullText = (source.full_text || "").trim();
+  const excerpt = (source.excerpt || "").trim();
+  if (!fullText || !excerpt || fullText !== excerpt) return false;
+  return !claims.some((c) => c.receipt_source === "full_text");
+}
+
+/**
  * Resolve which saved source text (`full_text` vs `excerpt`) actually verifies a claim receipt
  * and locate its exact token span inside that text. Never upgrades an unverified claim.
  */
@@ -396,7 +410,9 @@ export function resolveReceiptProvenance(
   }
 
   // Legacy saved report without explicit `receipt_source`: infer conservatively without upgrading.
-  if (fullText) {
+  // Identical legacy `full_text` and `excerpt` may come from old snippet-copied fallbacks.
+  const legacyDuplicate = Boolean(fullText && excerpt) && fullText.trim() === excerpt.trim();
+  if (fullText && !legacyDuplicate) {
     const fullSpan = findQuoteSpan(fullText, claim.verbatim_quote, fullTextSpans);
     if (fullSpan) return { provenance: "full_text", span: fullSpan };
   }

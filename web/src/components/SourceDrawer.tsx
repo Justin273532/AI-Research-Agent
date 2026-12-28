@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, TriangleAlert } from "lucide-react";
-import { locateQuotes, resolveReceiptProvenance, tokenizeWithSpans } from "../lib/evidence";
+import {
+  isLegacyDuplicateSnippetSource,
+  locateQuotes,
+  resolveReceiptProvenance,
+  tokenizeWithSpans,
+} from "../lib/evidence";
 import {
   TIER_LABELS,
   TIER_ORDER,
@@ -165,14 +170,26 @@ function SourceReader({
     return map;
   }, [claims, source, fullTextSpans, excerptSpans]);
 
+  const legacyDuplicateSnippet = useMemo(
+    () => isLegacyDuplicateSnippetSource(source, claims),
+    [source, claims]
+  );
+
+  const hasVerifiedExcerptClaims = useMemo(
+    () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "excerpt"),
+    [claims, resolvedByClaimId]
+  );
+  const showFullTextSection = Boolean(fullText) && !legacyDuplicateSnippet;
+  const showExcerptSection = Boolean(excerpt) && (!showFullTextSection || hasVerifiedExcerptClaims);
+
   const fullTextClaims = useMemo(
     () =>
       claims.filter((claim) => {
         const res = resolvedByClaimId.get(claim.claim_id);
         if (claim.quote_verified) return res?.provenance === "full_text";
-        return Boolean(fullText);
+        return showFullTextSection;
       }),
-    [claims, resolvedByClaimId, fullText]
+    [claims, resolvedByClaimId, showFullTextSection]
   );
 
   const excerptClaims = useMemo(
@@ -180,17 +197,10 @@ function SourceReader({
       claims.filter((claim) => {
         const res = resolvedByClaimId.get(claim.claim_id);
         if (claim.quote_verified) return res?.provenance === "excerpt";
-        return !fullText && Boolean(excerpt);
+        return !showFullTextSection && Boolean(excerpt);
       }),
-    [claims, resolvedByClaimId, fullText, excerpt]
+    [claims, resolvedByClaimId, showFullTextSection, excerpt]
   );
-
-  const hasVerifiedExcerptClaims = useMemo(
-    () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "excerpt"),
-    [claims, resolvedByClaimId]
-  );
-  const showFullTextSection = Boolean(fullText);
-  const showExcerptSection = Boolean(excerpt) && (!fullText || hasVerifiedExcerptClaims);
 
   // Bring the selected quote into view; otherwise start at the top of the source
   useEffect(() => {
@@ -201,14 +211,18 @@ function SourceReader({
     else topRef.current?.scrollIntoView({ block: "nearest" });
   }, [source.source_id, selectedClaimId]);
 
-  const fullLocated = useMemo(
-    () => new Set(showFullTextSection ? locateQuotes(fullText, fullTextClaims).map((h) => h.claimId) : []),
+  const fullHighlights = useMemo(
+    () => (showFullTextSection ? locateQuotes(fullText, fullTextClaims) : []),
     [showFullTextSection, fullText, fullTextClaims]
   );
-  const excerptLocated = useMemo(
-    () => new Set(showExcerptSection ? locateQuotes(excerpt, excerptClaims).map((h) => h.claimId) : []),
+  const excerptHighlights = useMemo(
+    () => (showExcerptSection ? locateQuotes(excerpt, excerptClaims) : []),
     [showExcerptSection, excerpt, excerptClaims]
   );
+  const fullLocated = useMemo(() => new Set(fullHighlights.map((h) => h.claimId)), [fullHighlights]);
+  const excerptLocated = useMemo(() => new Set(excerptHighlights.map((h) => h.claimId)), [excerptHighlights]);
+  const hasUnverifiedFullHighlights = useMemo(() => fullHighlights.some((h) => !h.verified), [fullHighlights]);
+  const hasUnverifiedExcerptHighlights = useMemo(() => excerptHighlights.some((h) => !h.verified), [excerptHighlights]);
 
   return (
     <div className="space-y-4 anim-panel" ref={topRef}>
@@ -307,12 +321,16 @@ function SourceReader({
                       )}
                       {inFullText && (
                         <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
-                          Highlighted in full text below
+                          {claim.quote_verified && resolved?.provenance === "full_text"
+                            ? "Highlighted in full text below"
+                            : "Unverified passage shown in full text below"}
                         </span>
                       )}
                       {!inFullText && inExcerpt && (
                         <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
-                          Highlighted in search excerpt below
+                          {claim.quote_verified && resolved?.provenance === "excerpt"
+                            ? "Highlighted in search excerpt below"
+                            : "Unverified passage shown in excerpt below"}
                         </span>
                       )}
                     </span>
@@ -342,8 +360,12 @@ function SourceReader({
           <div className="space-y-1.5" data-receipt-section="excerpt">
             <h3 className="text-sm font-semibold">Search excerpt (partial snippet)</h3>
             <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
-              {showFullTextSection
+              {hasUnverifiedExcerptHighlights
+                ? "Solid highlights mark verified excerpt quotes; dashed amber highlights mark unverified passages needing a check."
+                : showFullTextSection
                 ? "Highlighted passages below were verified only in the search excerpt, not in the full page text."
+                : legacyDuplicateSnippet
+                ? "This saved source has identical excerpt and page text fields, so it is treated conservatively as a search excerpt."
                 : "Only a search excerpt was saved for this source; the full page text was not retrieved."}
             </p>
             <div
@@ -364,7 +386,9 @@ function SourceReader({
           <div className="space-y-1.5" data-receipt-section="full_text">
             <h3 className="text-sm font-semibold">Full page text</h3>
             <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
-              Highlighted passages match exact quotes verified in the retrieved page text. Select one to focus its point above.
+              {hasUnverifiedFullHighlights
+                ? "Solid highlights mark verified quotes; dashed amber highlights mark unverified passages needing a check. Select one to focus its point above."
+                : "Highlighted passages match exact quotes verified in the retrieved page text. Select one to focus its point above."}
             </p>
             <div
               className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
