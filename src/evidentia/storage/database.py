@@ -9,8 +9,11 @@ Stores all 3 persistence layers in a single portable file (`data/evidentia.db`):
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import threading
 from typing import Iterator
 
 from evidentia.security import (
@@ -96,14 +99,87 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 """
 
 
+_SCHEMA_CACHE_MAX_ENTRIES = 128
+_SCHEMA_REGISTRY_LOCK = threading.Lock()
+_SCHEMA_PATH_LOCKS: dict[str, threading.Lock] = {}
+_INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int]] = {}
+
+
+def _canonical_db_key(db_path: Path) -> str:
+    return os.path.realpath(str(db_path))
+
+
+def _file_identity_if_nonempty(db_path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(db_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _get_path_lock(canonical_key: str) -> threading.Lock:
+    with _SCHEMA_REGISTRY_LOCK:
+        lock = _SCHEMA_PATH_LOCKS.get(canonical_key)
+        if lock is None:
+            if len(_SCHEMA_PATH_LOCKS) >= _SCHEMA_CACHE_MAX_ENTRIES:
+                for key in list(_SCHEMA_PATH_LOCKS):
+                    if not _SCHEMA_PATH_LOCKS[key].locked():
+                        _SCHEMA_PATH_LOCKS.pop(key, None)
+                        _INITIALIZED_DB_SIGNATURES.pop(key, None)
+                        if len(_SCHEMA_PATH_LOCKS) < _SCHEMA_CACHE_MAX_ENTRIES:
+                            break
+            lock = threading.Lock()
+            _SCHEMA_PATH_LOCKS[canonical_key] = lock
+        return lock
+
+
 class Database:
-    """Lightweight SQLite manager with WAL mode enabled for safe concurrent reads/writes."""
+    """Lightweight SQLite manager with WAL mode enabled for safe concurrent reads/writes.
+
+    Each `connect()` call opens and closes a connection owned strictly by the calling thread
+    (no shared cross-thread SQLite connections). Schema initialization is memoized per
+    canonical path and file identity `(st_dev, st_ino)` so repeated requests against the same
+    initialized database avoid redundant `SCHEMA_SQL` executions while deleted, replaced, or
+    distinct database paths still initialize independently.
+    """
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.permission_warnings: list[str] = []
         self._ensure_private_storage()
-        self._init_schema()
+        self._ensure_schema_initialized()
+
+    @classmethod
+    def reset_schema_cache(cls) -> None:
+        """Clear memoized schema initialization signatures (primarily for tests)."""
+        with _SCHEMA_REGISTRY_LOCK:
+            _INITIALIZED_DB_SIGNATURES.clear()
+            for key in list(_SCHEMA_PATH_LOCKS):
+                if not _SCHEMA_PATH_LOCKS[key].locked():
+                    _SCHEMA_PATH_LOCKS.pop(key, None)
+
+    def _ensure_schema_initialized(self) -> None:
+        if str(self.db_path) == ":memory:":
+            self._init_schema()
+            return
+        canonical_key = _canonical_db_key(self.db_path)
+        path_lock = _get_path_lock(canonical_key)
+        with path_lock:
+            sig = _file_identity_if_nonempty(self.db_path)
+            if sig is not None:
+                with _SCHEMA_REGISTRY_LOCK:
+                    if _INITIALIZED_DB_SIGNATURES.get(canonical_key) == sig:
+                        return
+            self._init_schema()
+            sig_after = _file_identity_if_nonempty(self.db_path)
+            if sig_after is not None:
+                with _SCHEMA_REGISTRY_LOCK:
+                    if len(_INITIALIZED_DB_SIGNATURES) >= _SCHEMA_CACHE_MAX_ENTRIES:
+                        oldest_key = next(iter(_INITIALIZED_DB_SIGNATURES))
+                        _INITIALIZED_DB_SIGNATURES.pop(oldest_key, None)
+                    _INITIALIZED_DB_SIGNATURES[canonical_key] = sig_after
 
     def _database_file_paths(self) -> tuple[Path, Path, Path]:
         return (
