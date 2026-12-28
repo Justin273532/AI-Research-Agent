@@ -13,6 +13,7 @@ import time
 from typing import Any, TypeVar
 from pydantic import BaseModel, ValidationError
 
+from evidentia.cancellation import raise_if_cancelled
 from evidentia.config import Settings
 from evidentia.llm.base import (
     BaseLLMProvider,
@@ -435,17 +436,21 @@ class LLMRouter:
         prefer_different_from: set[str] | None = None,
     ) -> LLMResponse:
         """Execute a call with shared provider pacing/cooldown + automatic failover."""
+        raise_if_cancelled()
         pool = self._pool_for(role, prefer_different_from=prefer_different_from)
         errors: list[str] = []
 
         for provider in pool:
+            raise_if_cancelled()
             quota_id = provider_quota_identity(provider)
             for attempt in range(self.max_retries_per_provider):
+                raise_if_cancelled()
                 try:
                     await self._pace(provider)
                 except QuotaCooldownExceededError as cooldown_exc:
                     errors.append(f"[{provider.name}] {cooldown_exc}")
                     break
+                raise_if_cancelled()
 
                 pacer_token = bind_active_provider_pacer(lambda _p=provider: self._pace(_p))
                 try:
@@ -455,6 +460,7 @@ class LLMRouter:
                         json_mode=json_mode,
                         temperature=temperature,
                     )
+                    raise_if_cancelled()
                     resp, input_tokens, output_tokens, provider_label = _validate_router_response(
                         provider.name, raw_resp
                     )
@@ -513,6 +519,7 @@ class LLMRouter:
         last_error: Exception | None = None
 
         for attempt in range(max_validation_retries + 1):
+            raise_if_cancelled()
             resp = await self.generate_text(
                 role=role,
                 system_prompt=enriched_system,

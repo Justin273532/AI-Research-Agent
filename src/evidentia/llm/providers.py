@@ -18,6 +18,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+from evidentia.cancellation import current_cancel_event, raise_if_cancelled
 from evidentia.llm.base import (
     BaseLLMProvider,
     LLMProviderError,
@@ -440,12 +441,29 @@ class GeminiProvider(BaseLLMProvider):
         self.name = name
         self.timeout_ms = timeout_ms
         self._client: Any | None = None
+        self._client_owned: bool = False
+        self._client_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def quota_identity(self) -> str:
         return f"gemini:{_api_key_fingerprint(self.api_key)}:{self.model.strip().lower()}"
 
     def _get_client(self) -> Any:
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if (
+            self._client is not None
+            and self._client_owned
+            and self._client_loop is not None
+            and self._client_loop.is_closed()
+        ):
+            self._client = None
+            self._client_owned = False
+            self._client_loop = None
+
         if self._client is None:
             from google import genai
             from google.genai import types
@@ -458,6 +476,8 @@ class GeminiProvider(BaseLLMProvider):
                 api_key=self.api_key,
                 http_options=types.HttpOptions(**http_kwargs),
             )
+            self._client_owned = True
+            self._client_loop = running_loop
         return self._client
 
     async def generate(
@@ -468,6 +488,7 @@ class GeminiProvider(BaseLLMProvider):
         json_mode: bool = False,
         temperature: float = 0.2,
     ) -> LLMResponse:
+        raise_if_cancelled()
         from google.genai import types
 
         start = time.perf_counter()
@@ -479,17 +500,36 @@ class GeminiProvider(BaseLLMProvider):
             config_kwargs["response_mime_type"] = "application/json"
 
         config = types.GenerateContentConfig(**config_kwargs)
-
-        def _call() -> Any:
-            client = self._get_client()
-            return client.models.generate_content(
-                model=self.model,
-                contents=user_prompt,
-                config=config,
-            )
+        timeout_seconds = max(1.0, self.timeout_ms / 1000.0)
+        cancel_event = current_cancel_event()
 
         try:
-            response = await asyncio.to_thread(_call)
+            client = self._get_client()
+            aio_models = getattr(getattr(client, "aio", None), "models", None)
+            aio_generate = getattr(aio_models, "generate_content", None)
+            if callable(aio_generate):
+                response = await asyncio.wait_for(
+                    aio_generate(
+                        model=self.model,
+                        contents=user_prompt,
+                        config=config,
+                    ),
+                    timeout=timeout_seconds,
+                )
+            else:
+                def _call() -> Any:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
+                    return client.models.generate_content(
+                        model=self.model,
+                        contents=user_prompt,
+                        config=config,
+                    )
+
+                response = await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout_seconds)
+                raise_if_cancelled(cancel_event)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
             raise LLMProviderError(
@@ -499,6 +539,7 @@ class GeminiProvider(BaseLLMProvider):
                 retry_after_seconds=_extract_retry_after_seconds(exc, msg),
             ) from exc
 
+        raise_if_cancelled(cancel_event)
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         try:
             text = _extract_gemini_response_text(self.name, response, self.api_key)
@@ -568,6 +609,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         json_mode: bool = False,
         temperature: float = 0.2,
     ) -> LLMResponse:
+        raise_if_cancelled()
         start = time.perf_counter()
         try:
             client = self._get_client()
@@ -587,7 +629,10 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             kwargs["response_format"] = {"type": "json_object"}
 
         try:
+            raise_if_cancelled()
             completion = await client.chat.completions.create(**kwargs)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
             status_code = _extract_status_code(exc)
@@ -598,9 +643,13 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 and ("response_format" in msg.lower() or "json_object" in msg.lower())
             ):
                 kwargs.pop("response_format", None)
+                raise_if_cancelled()
                 await pace_active_provider_retry()
+                raise_if_cancelled()
                 try:
                     completion = await client.chat.completions.create(**kwargs)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as retry_exc:
                     retry_msg = redact_secrets(str(retry_exc), [self.api_key])
                     raise LLMProviderError(
@@ -617,6 +666,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                     retry_after_seconds=_extract_retry_after_seconds(exc, msg),
                 ) from exc
 
+        raise_if_cancelled()
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         try:
             text = _extract_openai_completion_text(self.name, completion, self.api_key)
