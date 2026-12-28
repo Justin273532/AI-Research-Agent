@@ -238,11 +238,16 @@ class RetrievalManager:
                 published_date = normalize_date(hit.published_date) or hit.published_date
 
                 if use_cache:
-                    cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
+                    try:
+                        cached_page = await asyncio.to_thread(self.cache.get_page, hit.url)
+                    except Exception:
+                        cached_page = None
                     if cached_page is not None:
-                        full_text = cached_page["cleaned_text"]
-                        published_date = published_date or cached_page.get("published_date")
-                        from_cache = True
+                        cached_text = (cached_page.get("cleaned_text") or "").strip()
+                        if len(cached_text) >= MIN_USABLE_TEXT_CHARS:
+                            full_text = cached_text
+                            published_date = published_date or cached_page.get("published_date")
+                            from_cache = True
 
                 snippet_text = sanitize_untrusted_text(hit.snippet or "", max_chars=MAX_PAGE_CHARS).strip()
                 raw_content = sanitize_untrusted_text(hit.raw_content or "", max_chars=MAX_PAGE_CHARS).strip()
@@ -271,15 +276,19 @@ class RetrievalManager:
                                 cacheable = True
 
                     if use_cache and cacheable and full_text:
-                        await asyncio.to_thread(
-                            self.cache.set_page,
-                            url=hit.url,
-                            title=hit.title,
-                            domain=domain,
-                            authority_tier=tier,
-                            cleaned_text=full_text,
-                            published_date=published_date,
-                        )
+                        try:
+                            await asyncio.to_thread(
+                                self.cache.set_page,
+                                url=hit.url,
+                                title=hit.title,
+                                domain=domain,
+                                authority_tier=tier,
+                                cleaned_text=full_text,
+                                published_date=published_date,
+                            )
+                        except Exception:
+                            # Keep the fetched evidence even if a transient cache write fails.
+                            pass
 
                 if full_text:
                     if snippet_text:
