@@ -11,6 +11,7 @@ from evidentia.retrieval.base import (
     BaseSearchConnector,
     classify_authority_tier,
     extract_domain,
+    extract_site_key,
     is_safe_http_url,
 )
 from evidentia.retrieval.extractor import (
@@ -94,14 +95,14 @@ def rank_search_hits(
 
     primary: list[SearchResult] = []
     deferred: list[SearchResult] = []
-    per_domain: dict[str, int] = {}
+    per_site: dict[str, int] = {}
     for hit in interleaved:
         if not is_safe_http_url(hit.url):
             continue
-        domain = extract_domain(hit.url)
-        if per_domain.get(domain, 0) < max_per_domain:
+        site_key = extract_site_key(hit.url)
+        if per_site.get(site_key, 0) < max_per_domain:
             primary.append(hit)
-            per_domain[domain] = per_domain.get(domain, 0) + 1
+            per_site[site_key] = per_site.get(site_key, 0) + 1
         else:
             deferred.append(hit)
     return primary + deferred
