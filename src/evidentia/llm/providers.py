@@ -8,15 +8,31 @@ class because the industry converged on the OpenAI Chat Completions wire protoco
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+import ipaddress
 import math
 import re
 import time
 from typing import Any
 from urllib.parse import urlparse
 
-from evidentia.llm.base import BaseLLMProvider, LLMProviderError, LLMResponse
+from evidentia.llm.base import (
+    BaseLLMProvider,
+    LLMProviderError,
+    LLMResponse,
+    pace_active_provider_retry,
+)
 from evidentia.security import redact_secrets
+
+_DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443}
+_MAX_RETRY_AFTER_SECONDS = 86400.0
+_RETRY_AFTER_TEXT_RE = re.compile(
+    r"(?:retry(?:[\s_-]+after|[\s_-]+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b"
+    r"|retry[\s_-]*after\s*[:=]\s*(\d+(?:\.\d+)?)(?:\s*(?:s|sec|secs|second|seconds))?\b)",
+    flags=re.IGNORECASE,
+)
 
 
 def _api_key_fingerprint(api_key: str) -> str:
@@ -34,13 +50,109 @@ def _normalize_endpoint(base_url: str) -> str:
     try:
         parsed = urlparse(raw)
         scheme = (parsed.scheme or "https").lower()
-        netloc = (parsed.netloc or "").lower()
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
         path = (parsed.path or "").rstrip("/")
-        if netloc:
-            return f"{scheme}://{netloc}{path}"
+        if hostname:
+            if ":" in hostname:
+                try:
+                    hostname = ipaddress.ip_address(hostname).compressed
+                except ValueError:
+                    pass
+                host_part = f"[{hostname}]"
+            else:
+                host_part = hostname
+            default_port = _DEFAULT_SCHEME_PORTS.get(scheme)
+            if port is not None and port != default_port:
+                authority = f"{host_part}:{port}"
+            else:
+                authority = host_part
+            return f"{scheme}://{authority}{path}"
     except ValueError:
         pass
     return raw.rstrip("/").lower()
+
+
+def _get_header_ci(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        try:
+            for key, value in headers.items():
+                if isinstance(key, str) and key.lower() == target and value is not None:
+                    return str(value)
+        except Exception:
+            return None
+    return None
+
+
+def _parse_retry_after_value(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            return None
+        return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, val))
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds):
+            return None
+        return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, seconds))
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delta):
+        return None
+    return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, delta))
+
+
+def _extract_retry_after_seconds(exc: Exception, message: str) -> float | None:
+    """Extract a structured Retry-After cooldown (seconds) from SDK response headers or text hints."""
+    header_sources = (
+        getattr(getattr(exc, "response", None), "headers", None),
+        getattr(exc, "headers", None),
+    )
+    for headers in header_sources:
+        raw_retry_after = _get_header_ci(headers, "retry-after")
+        if raw_retry_after is not None:
+            parsed = _parse_retry_after_value(raw_retry_after)
+            if parsed is not None:
+                return parsed
+        raw_retry_after_ms = _get_header_ci(headers, "retry-after-ms")
+        if raw_retry_after_ms is not None:
+            try:
+                ms_val = float(raw_retry_after_ms.strip())
+            except ValueError:
+                ms_val = float("nan")
+            if math.isfinite(ms_val):
+                return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, ms_val / 1000.0))
+
+    direct_attr = getattr(exc, "retry_after", None)
+    if direct_attr is not None:
+        parsed_attr = _parse_retry_after_value(direct_attr)
+        if parsed_attr is not None:
+            return parsed_attr
+
+    match = _RETRY_AFTER_TEXT_RE.search(message or "")
+    if match:
+        token = match.group(1) or match.group(2)
+        if token is not None:
+            return _parse_retry_after_value(token)
+    return None
 
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 _NON_RETRYABLE_HTTP_STATUS = frozenset({400, 401, 403, 404, 422})
@@ -338,9 +450,13 @@ class GeminiProvider(BaseLLMProvider):
             from google import genai
             from google.genai import types
 
+            http_kwargs: dict[str, Any] = {"timeout": self.timeout_ms}
+            retry_options_cls = getattr(types, "HttpRetryOptions", None)
+            if retry_options_cls is not None:
+                http_kwargs["retry_options"] = retry_options_cls(attempts=1)
             self._client = genai.Client(
                 api_key=self.api_key,
-                http_options=types.HttpOptions(timeout=self.timeout_ms),
+                http_options=types.HttpOptions(**http_kwargs),
             )
         return self._client
 
@@ -377,7 +493,10 @@ class GeminiProvider(BaseLLMProvider):
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
             raise LLMProviderError(
-                self.name, msg, retryable=_is_retryable_provider_error(exc, msg)
+                self.name,
+                msg,
+                retryable=_is_retryable_provider_error(exc, msg),
+                retry_after_seconds=_extract_retry_after_seconds(exc, msg),
             ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -437,6 +556,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 base_url=self.base_url,
                 default_headers=self.extra_headers or None,
                 timeout=45.0,
+                max_retries=0,
             )
         return self._client
 
@@ -470,9 +590,15 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             completion = await client.chat.completions.create(**kwargs)
         except Exception as exc:
             msg = redact_secrets(str(exc), [self.api_key])
-            # Some OpenRouter :free endpoints don't accept response_format; retry once without it.
-            if json_mode and ("response_format" in msg.lower() or "json_object" in msg.lower()):
+            status_code = _extract_status_code(exc)
+            # Some OpenRouter :free endpoints don't accept response_format; retry once without it via pacer.
+            if (
+                json_mode
+                and status_code not in _RETRYABLE_HTTP_STATUS
+                and ("response_format" in msg.lower() or "json_object" in msg.lower())
+            ):
                 kwargs.pop("response_format", None)
+                await pace_active_provider_retry()
                 try:
                     completion = await client.chat.completions.create(**kwargs)
                 except Exception as retry_exc:
@@ -481,10 +607,14 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                         self.name,
                         retry_msg,
                         retryable=_is_retryable_provider_error(retry_exc, retry_msg),
+                        retry_after_seconds=_extract_retry_after_seconds(retry_exc, retry_msg),
                     ) from retry_exc
             else:
                 raise LLMProviderError(
-                    self.name, msg, retryable=_is_retryable_provider_error(exc, msg)
+                    self.name,
+                    msg,
+                    retryable=_is_retryable_provider_error(exc, msg),
+                    retry_after_seconds=_extract_retry_after_seconds(exc, msg),
                 ) from exc
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
