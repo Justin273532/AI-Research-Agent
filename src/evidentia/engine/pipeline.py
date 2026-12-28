@@ -241,19 +241,8 @@ class ResearchPipeline:
         ) -> None:
             nonlocal current_conflicts
             current_conflicts = list(graph_conflicts)
-            prefix = "Updated Conflict" if updated else "Conflict"
-            for conflict in current_conflicts:
-                await self._emit(
-                    on_progress,
-                    ProgressEvent(
-                        run_id=run_id,
-                        event_type="conflict_found",
-                        stage="graph",
-                        message=f"{prefix} [{conflict.conflict_type.value}]: {conflict.topic}",
-                        payload=conflict.model_dump(),
-                        counters=_progress_counters(),
-                    ),
-                )
+            # Emit the authoritative snapshot FIRST so live UI replaces stale conflict IDs and
+            # updates `counters.conflicts` atomically before any per-conflict compatibility events.
             await self._emit(
                 on_progress,
                 ProgressEvent(
@@ -269,6 +258,19 @@ class ResearchPipeline:
                     counters=_progress_counters(),
                 ),
             )
+            prefix = "Updated Conflict" if updated else "Conflict"
+            for conflict in current_conflicts:
+                await self._emit(
+                    on_progress,
+                    ProgressEvent(
+                        run_id=run_id,
+                        event_type="conflict_found",
+                        stage="graph",
+                        message=f"{prefix} [{conflict.conflict_type.value}]: {conflict.topic}",
+                        payload=conflict.model_dump(),
+                        counters=_progress_counters(),
+                    ),
+                )
 
         async def record_step(
             stage: str,
@@ -585,7 +587,7 @@ class ResearchPipeline:
         graph: EvidenceGraph
         graph, g_resp = await build_evidence_graph(run_router, topic, claims, sources)
         raise_if_cancelled(cancel_event)
-        current_conflicts = list(graph.conflicts)
+        await _emit_conflicts_snapshot(graph.conflicts, updated=False)
         await record_step(
             stage="graph",
             action="Build Evidence Graph & detect conflicts",
@@ -594,7 +596,6 @@ class ResearchPipeline:
             provider=f"{g_resp.provider}:{g_resp.model}" if g_resp else "",
             duration_ms=int((time.perf_counter() - g_start) * 1000),
         )
-        await _emit_conflicts_snapshot(graph.conflicts, updated=False)
 
         # ======================================================================
         # STAGE 6: Targeted Tie-Breaker Search for Unresolved Conflicts
@@ -707,7 +708,7 @@ class ResearchPipeline:
                         run_router, topic, claims, sources, prior_conflicts=prior_conflicts
                     )
                     raise_if_cancelled(cancel_event)
-                    current_conflicts = list(graph.conflicts)
+                    await _emit_conflicts_snapshot(graph.conflicts, updated=True)
                     resolved_now = sum(1 for c in graph.conflicts if c.resolved)
                     await record_step(
                         stage="graph",
@@ -717,7 +718,6 @@ class ResearchPipeline:
                         provider=f"{g2_resp.provider}:{g2_resp.model}" if g2_resp else "",
                         duration_ms=int((time.perf_counter() - g2_start) * 1000),
                     )
-                    await _emit_conflicts_snapshot(graph.conflicts, updated=True)
 
         # ======================================================================
         # STAGE 7: Grounded Report Synthesis & SQLite Persistence
