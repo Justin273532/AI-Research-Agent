@@ -12,6 +12,7 @@ from evidentia.evals.judge import evaluate_report_against_case
 from evidentia.models.schemas import BenchmarkCase, CaseEvalResult, EvalSuiteReport
 
 DEFAULT_BENCHMARK_PATH = Path(__file__).parent / "benchmarks.json"
+VALID_EVAL_DEPTHS = frozenset({"quick", "standard", "deep"})
 
 
 def load_benchmarks(path: Path | None = None) -> list[BenchmarkCase]:
@@ -29,9 +30,21 @@ async def run_eval_suite(
     use_cache: bool = True,
 ) -> EvalSuiteReport:
     """Run the research pipeline across benchmark questions with known answers and save scores."""
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(
+                f"Invalid eval limit: {limit!r}. Must be a positive integer (>= 1) or None."
+            )
+    if depth not in VALID_EVAL_DEPTHS:
+        raise ValueError(
+            f"Invalid eval depth: {depth!r}. Expected one of {sorted(VALID_EVAL_DEPTHS)}."
+        )
+
     cases = load_benchmarks(benchmark_path)
-    if limit is not None and limit > 0:
+    if limit is not None:
         cases = cases[:limit]
+    if not cases:
+        raise ValueError("Benchmark suite contains no cases to evaluate.")
 
     results: list[CaseEvalResult] = []
     for case in cases:
@@ -41,7 +54,7 @@ async def run_eval_suite(
             use_cache=use_cache,
             enable_skeptic=True,
         )
-        case_result = await evaluate_report_against_case(pipeline.router, case, report)
+        case_result = await evaluate_report_against_case(pipeline.router.scoped(), case, report)
         results.append(case_result)
 
     n = max(1, len(results))
