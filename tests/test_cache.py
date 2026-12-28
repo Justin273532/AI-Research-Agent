@@ -331,3 +331,70 @@ async def test_hydrate_sources_preserves_distinct_resource_identities(tmp_path: 
     assert cache.get_page("https://example.com/docs")["cleaned_text"].endswith("A")
     assert cache.get_page("https://example.com/docs/")["cleaned_text"].endswith("B")
     assert cache.get_page("https://example.com/docs?ref=v1")["cleaned_text"].endswith("C")
+
+
+async def test_empty_query_segments_and_delimiter_stay_distinct_in_cache_and_hydration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    from evidentia.retrieval.extractor import FetchedPage
+
+    distinct_query_targets = [
+        "https://example.com/path",
+        "https://example.com/path?",
+        "https://example.com/path?&",
+        "https://example.com/path?&&",
+        "https://example.com/path?a=1&b=2",
+        "https://example.com/path?a=1&&b=2",
+        "https://example.com/path?&a=1&b=2",
+        "https://example.com/path?a=1&b=2&",
+    ]
+
+    # Confirm HTTPX itself sends 8 distinct request targets and our cache keys stay 1:1 distinct
+    raw_targets = [httpx.Request("GET", u).url.raw_path for u in distinct_query_targets]
+    assert len(set(raw_targets)) == 8
+    assert len({make_page_cache_key(u) for u in distinct_query_targets}) == 8
+
+    # Fragment `?` must not create a query, explicit `?` keeps `?`, and tracking-only drops `?`
+    assert canonicalize_url("https://example.com/path?#frag") == "https://example.com/path?"
+    assert canonicalize_url("https://example.com/path#frag?notquery") == "https://example.com/path"
+    assert canonicalize_url("https://example.com/path?utm_source=hn") == "https://example.com/path"
+    assert canonicalize_url("https://example.com/path?a=1&&utm_source=hn&b=2") == "https://example.com/path?a=1&&b=2"
+    assert canonicalize_url("https://example.com/path?&a=1&utm_source=hn") == "https://example.com/path?&a=1"
+    assert canonicalize_url("https://example.com/path?a=1&utm_source=hn&") == "https://example.com/path?a=1&"
+
+    # End-to-end hydration: 8 distinct targets must trigger 8 separate fetches and cache 8 bodies
+    fetched_urls: list[str] = []
+
+    async def _fake_fetch(url: str, timeout: float = 12.0) -> FetchedPage:
+        fetched_urls.append(url)
+        idx = distinct_query_targets.index(url)
+        return FetchedPage(
+            text=f"Distinct extracted page payload number {idx} for {url} " + ("content " * 25),
+            published_date="2026-01-01",
+        )
+
+    monkeypatch.setattr("evidentia.retrieval.manager.fetch_and_extract_page", _fake_fetch)
+
+    cache = ResearchCache(Database(tmp_path / "empty_segments.db"), ttl_hours=24)
+    manager = RetrievalManager(cache=cache, connectors={})
+    hits = [
+        SearchResult(title=f"Target {i}", url=u, snippet="short", provider="tavily")
+        for i, u in enumerate(distinct_query_targets)
+    ]
+
+    docs_first, hits_first = await manager.hydrate_sources(hits, max_sources=10, use_cache=True)
+    assert hits_first == 0
+    assert len(fetched_urls) == 8
+    assert [d.url for d in docs_first] == distinct_query_targets
+    for i, doc in enumerate(docs_first):
+        assert f"payload number {i} for {distinct_query_targets[i]}" in doc.full_text
+
+    # Second hydration must serve all 8 from cache with zero additional fetches and no cross-contamination
+    fetched_urls.clear()
+    docs_second, hits_second = await manager.hydrate_sources(hits, max_sources=10, use_cache=True)
+    assert hits_second == 8
+    assert fetched_urls == []
+    for i, doc in enumerate(docs_second):
+        assert doc.from_cache is True
+        assert f"payload number {i} for {distinct_query_targets[i]}" in doc.full_text
