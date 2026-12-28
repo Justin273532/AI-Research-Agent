@@ -160,3 +160,13 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   (`ON DELETE CASCADE`); pre-existing cached rows remain readable without migration,
   re-validate stored dates on read, and default unannotated legacy dates conservatively
   to `unknown`.
+- Source authority classification (`classify_authority_tier`) evaluates the actual linked
+  resource's normalized hostname (case-insensitive, port/userinfo/trailing-dot/`www.`
+  stripped) rather than inheriting the discovery connector's tier—so established media,
+  academic papers, and official documentation discovered via community connectors (such as
+  Hacker News) retain their true tier while community discussions remain `community_opinion`,
+  and arbitrary prefixes (such as `docs.*`) are never auto-trusted. Independence and domain
+  diversity accounting (`extract_site_key` in backend ranking and frontend evidence ratings)
+  groups subdomains and port variants under one registrable site (preserving distinct
+  organizations under multi-part public suffixes such as `.co.uk`/`.ac.uk`) without altering
+  strict resource-identity cache keys.
