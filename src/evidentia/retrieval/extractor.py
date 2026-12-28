@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import date as calendar_date, datetime, timezone
@@ -11,8 +12,8 @@ from email.utils import parsedate_to_datetime
 import io
 import json
 import re
+import threading
 from urllib.parse import urljoin
-from weakref import WeakKeyDictionary
 from bs4 import BeautifulSoup
 import httpx
 
@@ -29,18 +30,30 @@ from evidentia.security import (
 
 # Cleaned page text kept per source. Passage selection later decides what the LLM actually reads.
 MAX_PAGE_CHARS = 20000
-# Bound concurrent CPU-heavy HTML/PDF extraction worker threads off the asyncio event loop.
+# Hard ceiling on concurrent CPU-heavy HTML/PDF extraction worker threads off the asyncio event loop.
+# Using a dedicated bounded ThreadPoolExecutor ensures worker permits stay held until the thread
+# genuinely finishes—even when an awaiting coroutine is cancelled or hits a PDF timeout—without
+# delaying cancellation responsiveness on the event loop.
 EXTRACT_MAX_CONCURRENCY = 4
-_EXTRACT_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_PDF_EXTRACT_MIN_TIMEOUT = 10.0
+_EXTRACT_EXECUTOR_LOCK = threading.Lock()
+_EXTRACT_EXECUTOR: ThreadPoolExecutor | None = None
 
 
-def _get_extract_semaphore() -> asyncio.Semaphore:
+def _get_extract_executor() -> ThreadPoolExecutor:
+    global _EXTRACT_EXECUTOR
+    with _EXTRACT_EXECUTOR_LOCK:
+        if _EXTRACT_EXECUTOR is None:
+            _EXTRACT_EXECUTOR = ThreadPoolExecutor(
+                max_workers=EXTRACT_MAX_CONCURRENCY,
+                thread_name_prefix="evidentia-extract",
+            )
+        return _EXTRACT_EXECUTOR
+
+
+async def _run_in_extract_executor(func, *args):
     loop = asyncio.get_running_loop()
-    sem = _EXTRACT_SEMAPHORES.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(EXTRACT_MAX_CONCURRENCY)
-        _EXTRACT_SEMAPHORES[loop] = sem
-    return sem
+    return await loop.run_in_executor(_get_extract_executor(), func, *args)
 
 
 # Documented historical date acceptance range for source metadata normalization:
@@ -659,10 +672,10 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                 content_type = (resp.headers.get("content-type") or "").lower()
                 if _looks_like_pdf(current_url, content_type):
                     data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
-                    async with _get_extract_semaphore():
-                        text, pdf_title, extracted_date = await asyncio.wait_for(
-                            asyncio.to_thread(_extract_pdf_bundle, data), timeout=max(10.0, timeout * 2)
-                        )
+                    text, pdf_title, extracted_date = await asyncio.wait_for(
+                        _run_in_extract_executor(_extract_pdf_bundle, data),
+                        timeout=max(_PDF_EXTRACT_MIN_TIMEOUT, timeout * 2),
+                    )
                     return FetchedPage(
                         text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
                         title=pdf_title,
@@ -685,10 +698,9 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                         text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
                         content_kind="text",
                     )
-                async with _get_extract_semaphore():
-                    clean_text, page_title, extracted_date = await asyncio.to_thread(
-                        _extract_html_bundle, raw_text, MAX_PAGE_CHARS
-                    )
+                clean_text, page_title, extracted_date = await _run_in_extract_executor(
+                    _extract_html_bundle, raw_text, MAX_PAGE_CHARS
+                )
                 return FetchedPage(
                     text=clean_text,
                     title=page_title,
