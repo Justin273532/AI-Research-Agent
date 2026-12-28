@@ -114,3 +114,13 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   calibrated probabilities or independent assessments of truth. A verified
   receipt is not by itself proof of a claim. If no usable claims are obtained,
   research fails explicitly rather than generating a purported sourced conclusion.
+- SQLite page cache keys use a versioned contract (`v2::<canonical_url>`) built from
+  conservative URL normalization: scheme/host casing, empty origin paths (`/`),
+  client-side `#fragment`s, and explicitly supported ad/campaign tracking parameters
+  (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_id`,
+  `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `igshid`) are normalized,
+  while distinct origins (`http` vs `https`, `www.` vs apex, explicit ports), path
+  slashes/casing, and ordered/repeated/blank or semantic query parameters (such as
+  `ref`) remain distinct. Legacy unversioned `page_cache` rows are never read by `v2`
+  lookups and are not destructively migrated or deleted on startup; they expire
+  naturally via TTL (`clear(expired_only=True)`) or explicit cache clearing.
