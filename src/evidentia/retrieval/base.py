@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import ipaddress
+import re
 from urllib.parse import urlparse
 
 from evidentia.models.schemas import AuthorityTier, SearchResult
@@ -71,6 +73,40 @@ COMMUNITY_DOMAINS = (
 )
 
 
+# Common two-label public suffixes used to group subdomains under one registrable site
+# for independence/diversity accounting without conflating distinct organizations under e.g. `.co.uk` or `.ac.uk`.
+_MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "nhs.uk", "police.uk", "mod.uk", "sch.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp",
+    "co.nz", "org.nz", "govt.nz", "ac.nz", "net.nz",
+    "co.in", "org.in", "gov.in", "ac.in", "edu.in", "nic.in", "net.in",
+    "com.br", "org.br", "gov.br", "edu.br", "net.br",
+    "com.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "net.cn",
+    "com.sg", "org.sg", "gov.sg", "edu.sg",
+    "co.kr", "or.kr", "go.kr", "ac.kr",
+    "co.za", "org.za", "gov.za", "ac.za",
+    "com.mx", "org.mx", "gob.mx", "edu.mx",
+    "com.tw", "org.tw", "gov.tw", "edu.tw",
+    "com.hk", "org.hk", "gov.hk", "edu.hk",
+    "co.id", "or.id", "go.id", "ac.id", "sch.id", "web.id",
+    "com.tr", "org.tr", "gov.tr", "edu.tr",
+    "com.ar", "org.ar", "gov.ar", "edu.ar",
+    "com.pl", "org.pl", "gov.pl", "edu.pl",
+    "co.il", "org.il", "gov.il", "ac.il",
+    "gc.ca", "europa.eu",
+})
+
+_DOMAIN_TIER_ENTRIES: tuple[tuple[str, AuthorityTier], ...] = (
+    *((d, AuthorityTier.PRIMARY_ACADEMIC) for d in ACADEMIC_DOMAINS),
+    *((d, AuthorityTier.OFFICIAL_PRIMARY) for d in OFFICIAL_DOMAINS),
+    *((d, AuthorityTier.ESTABLISHED_MEDIA) for d in ESTABLISHED_DOMAINS),
+    *((d, AuthorityTier.COMMUNITY_OPINION) for d in COMMUNITY_DOMAINS),
+)
+
+_INVALID_HOST_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f/\\@]")
+
+
 def is_safe_http_url(url: str) -> bool:
     """Ensure a URL is a public http/https URL without credentials or internal/private targets."""
     return validate_public_url_syntax(url) is not None
@@ -80,34 +116,104 @@ def _matches_domain(domain: str, candidates: tuple[str, ...]) -> bool:
     return any(domain == d or domain.endswith(f".{d}") for d in candidates)
 
 
+def normalize_hostname(url_or_host: str) -> str:
+    """Extract a normalized lowercase hostname without port, userinfo, or trailing FQDN dot.
+
+    Does NOT alter resource-identity cache keys (handled separately by `canonicalize_url`).
+    """
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return "unknown"
+    has_scheme = "://" in raw
+    try:
+        parsed = urlparse(raw if has_scheme else f"http://{raw}")
+        if has_scheme and parsed.scheme.lower() not in {"http", "https"}:
+            return "unknown"
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return "unknown"
+        host = parsed.hostname
+    except ValueError:
+        return "unknown"
+    if not host:
+        return "unknown"
+    host = host.strip().lower()
+    if _INVALID_HOST_CHARS_RE.search(host):
+        return "unknown"
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+        return "unknown"
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return "unknown"
+    return host
+
+
 def extract_domain(url: str) -> str:
-    parsed = urlparse(url)
-    host = (parsed.netloc or "").lower()
-    if host.startswith("www."):
+    """Return the normalized display/classification hostname for `url` (without port or leading `www.`)."""
+    host = normalize_hostname(url)
+    if host == "unknown":
+        return "unknown"
+    if host.startswith("www.") and host.count(".") >= 2:
         host = host[4:]
     return host or "unknown"
 
 
+def extract_site_key(url_or_host: str) -> str:
+    """Return a registrable-site grouping key for domain diversity & independence accounting.
+
+    Distinct subdomains of the same site (e.g. `blog.example.com` and `docs.example.com`,
+    or `news.bbc.co.uk` and `www.bbc.co.uk`) map to the same site key so arbitrary subdomains
+    or explicit ports are not counted as independent sources.
+    """
+    host = extract_domain(url_or_host)
+    if host == "unknown":
+        return "unknown"
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(labels) <= 2:
+        return host
+    last_two = ".".join(labels[-2:])
+    if last_two in _MULTI_PART_PUBLIC_SUFFIXES:
+        return ".".join(labels[-3:])
+    return last_two
+
+
 def classify_authority_tier(url: str, provider: str = "") -> AuthorityTier:
-    """Assign a transparent epistemic credibility tier based on domain & source type."""
+    """Assign a transparent epistemic credibility tier from the normalized source hostname.
+
+    Classification uses the actual linked resource's normalized hostname (case-insensitive,
+    port/userinfo/trailing-dot/www stripped) rather than blindly inheriting the discovery
+    connector's tier. Established, academic, and official sources discovered through community
+    connectors retain their source tier, while community-hosted URLs remain `COMMUNITY_OPINION`.
+    Most-specific domain entries take precedence (e.g. `docs.github.com` over `github.com`,
+    `spectrum.ieee.org` over `ieee.org`). Arbitrary prefixes (`docs.*`, `developer.*`) are never
+    auto-trusted as official.
+    """
     domain = extract_domain(url)
-    provider_l = provider.lower()
+    if domain == "unknown":
+        return AuthorityTier.GENERAL_WEB
 
-    if provider_l == "arxiv" or _matches_domain(domain, ACADEMIC_DOMAINS):
-        return AuthorityTier.PRIMARY_ACADEMIC
+    best_tier: AuthorityTier | None = None
+    best_len = -1
+    for candidate, tier in _DOMAIN_TIER_ENTRIES:
+        if domain == candidate or domain.endswith(f".{candidate}"):
+            if len(candidate) > best_len:
+                best_len = len(candidate)
+                best_tier = tier
 
-    if (
-        domain.endswith(".gov")
-        or domain.endswith(".edu")
-        or _matches_domain(domain, OFFICIAL_DOMAINS)
-    ):
+    if best_tier is not None:
+        return best_tier
+
+    if domain.endswith(".gov") or domain.endswith(".edu"):
         return AuthorityTier.OFFICIAL_PRIMARY
-
-    if provider_l == "hackernews" or _matches_domain(domain, COMMUNITY_DOMAINS):
-        return AuthorityTier.COMMUNITY_OPINION
-
-    if provider_l == "wikipedia" or _matches_domain(domain, ESTABLISHED_DOMAINS):
-        return AuthorityTier.ESTABLISHED_MEDIA
 
     return AuthorityTier.GENERAL_WEB
 
