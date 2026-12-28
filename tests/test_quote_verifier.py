@@ -194,3 +194,150 @@ async def test_claim_extractor_rejects_partial_numeric_statements_and_allows_iso
     # Claim 2 retains exact 50–100 and $50 and cites ISO publication year 2025 -> verified
     assert claims[1].quote_verified is True
     assert claims[1].verification_note == ""
+    assert claims[1].receipt_source == "full_text"
+
+
+async def test_claim_extractor_records_full_text_excerpt_and_none_provenance() -> None:
+    from evidentia.models.schemas import AtomicClaim
+
+    class _ProvenanceLLM(BaseLLMProvider):
+        name = "mock-fast"
+        model = "v1"
+
+        def __init__(self, claims_list: list[dict]) -> None:
+            self._claims_list = claims_list
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.2):
+            return LLMResponse(
+                text=json.dumps({"claims": self._claims_list}),
+                provider=self.name,
+                model=self.model,
+            )
+
+    # 1. Source with differing full_text and excerpt
+    mixed_source = SourceDocument(
+        source_id="S1",
+        url="https://example.org/battery-study",
+        title="Battery Pilot Study",
+        domain="example.org",
+        provider="tavily",
+        authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
+        published_date="2025-05-01",
+        full_text=(
+            "Full page body reports laboratory cells achieved 900 cycles at 400 Wh/kg "
+            "under controlled room-temperature cycling conditions."
+        ),
+        excerpt=(
+            "Search snippet highlights pilot pack costs fell below $75/kWh in independent "
+            "manufacturing audits during Q1."
+        ),
+    )
+    mixed_llm = _ProvenanceLLM(
+        [
+            {
+                "statement": "Laboratory cells achieved 900 cycles at 400 Wh/kg.",
+                "verbatim_quote": "laboratory cells achieved 900 cycles at 400 Wh/kg under controlled room-temperature cycling",
+                "topic_cluster": "Performance",
+                "confidence": 0.9,
+            },
+            {
+                "statement": "Pilot pack costs fell below $75/kWh in manufacturing audits.",
+                "verbatim_quote": "pilot pack costs fell below $75/kWh in independent manufacturing audits",
+                "topic_cluster": "Cost",
+                "confidence": 0.85,
+            },
+            {
+                # Quote is excerpt-only, but statement sneaks in 900 from full_text (absent from excerpt!)
+                "statement": "Pilot pack costs fell below $75/kWh over 900 cycles.",
+                "verbatim_quote": "pilot pack costs fell below $75/kWh in independent manufacturing audits",
+                "topic_cluster": "Cost",
+                "confidence": 0.85,
+            },
+            {
+                "statement": "All EVs shipped with solid-state packs in 2024.",
+                "verbatim_quote": "all EVs already shipped with solid-state packs globally in 2024",
+                "topic_cluster": "Timeline",
+                "confidence": 0.8,
+            },
+        ]
+    )
+    mixed_claims, _ = await extract_claims_for_source(
+        LLMRouter(fast_providers=[mixed_llm], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Battery study",
+        mixed_source,
+        ["Performance", "Cost"],
+    )
+    assert len(mixed_claims) == 4
+    assert mixed_claims[0].quote_verified is True
+    assert mixed_claims[0].receipt_source == "full_text"
+    assert mixed_claims[1].quote_verified is True
+    assert mixed_claims[1].receipt_source == "excerpt"
+    assert mixed_claims[2].quote_verified is False
+    assert mixed_claims[2].receipt_source == "none"
+    assert "900" in mixed_claims[2].verification_note
+    assert mixed_claims[3].quote_verified is False
+    assert mixed_claims[3].receipt_source == "none"
+
+    # 2. Excerpt-only source (empty full_text) MUST record receipt_source="excerpt", never "full_text"
+    excerpt_only_source = SourceDocument(
+        source_id="S2",
+        url="https://example.org/snippet-only",
+        title="Snippet Only",
+        domain="example.org",
+        provider="duckduckgo",
+        authority_tier=AuthorityTier.ESTABLISHED_MEDIA,
+        full_text="",
+        excerpt="Independent tests confirmed thermal stability up to 120 C in sulfide electrolyte samples.",
+    )
+    excerpt_llm = _ProvenanceLLM(
+        [
+            {
+                "statement": "Independent tests confirmed thermal stability up to 120 C.",
+                "verbatim_quote": "Independent tests confirmed thermal stability up to 120 C in sulfide electrolyte samples",
+                "topic_cluster": "Safety",
+                "confidence": 0.85,
+            }
+        ]
+    )
+    ex_claims, _ = await extract_claims_for_source(
+        LLMRouter(fast_providers=[excerpt_llm], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Safety",
+        excerpt_only_source,
+        ["Safety"],
+    )
+    assert len(ex_claims) == 1
+    assert ex_claims[0].quote_verified is True
+    assert ex_claims[0].receipt_source == "excerpt"
+
+    # 3. Short (<40 char) full_text falls back to excerpt input -> must NOT falsely upgrade to full_text
+    short_full_source = SourceDocument(
+        source_id="S3",
+        url="https://example.org/short-full",
+        title="Short Full Text",
+        domain="example.org",
+        provider="duckduckgo",
+        authority_tier=AuthorityTier.GENERAL_WEB,
+        full_text="Thermal stability up to 120 C.",
+        excerpt="Independent tests confirmed thermal stability up to 120 C in sulfide electrolyte samples.",
+    )
+    short_claims, _ = await extract_claims_for_source(
+        LLMRouter(fast_providers=[excerpt_llm], min_interval_seconds=0.0, retry_base_delay=0.0),
+        "Safety",
+        short_full_source,
+        ["Safety"],
+    )
+    assert len(short_claims) == 1
+    assert short_claims[0].quote_verified is True
+    assert short_claims[0].receipt_source == "excerpt"
+
+    # 4. Legacy persisted AtomicClaim without receipt_source deserializes cleanly with None
+    legacy = AtomicClaim.model_validate(
+        {
+            "claim_id": "C1",
+            "source_id": "S1",
+            "statement": "Legacy claim.",
+            "verbatim_quote": "Legacy verbatim quote text.",
+            "quote_verified": True,
+        }
+    )
+    assert legacy.receipt_source is None
