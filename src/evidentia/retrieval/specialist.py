@@ -11,16 +11,26 @@ from __future__ import annotations
 import asyncio
 import html
 import re
+from typing import Any
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 import httpx
 
 from evidentia.models.schemas import SearchResult
-from evidentia.retrieval.base import BaseSearchConnector
+from evidentia.retrieval.base import BaseSearchConnector, is_safe_http_url
 from evidentia.security import is_safe_xml_payload, sanitize_untrusted_text
 
 USER_AGENT = "EvidentiaResearchBot/0.1 (+https://github.com/Justin273532/AI-Research-Agent)"
+
+# Official MediaWiki TextExtracts API limits (https://www.mediawiki.org/wiki/Extension:TextExtracts/en#API):
+# - `exchars` valid range is 1..1200.
+# - Multi-title extracts require `exintro=1` and allow at most `exlimit=20` per request.
+WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKIPEDIA_MAX_EXCHARS = 1200
+WIKIPEDIA_MAX_EXLIMIT = 20
+WIKIPEDIA_FALLBACK_CONCURRENCY = 2
+WIKIPEDIA_MAX_FALLBACK_REQUESTS = 5
 
 _ARXIV_STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
@@ -58,74 +68,264 @@ def _strip_html_comment(raw_html: str) -> str:
     return sanitize_untrusted_text(" ".join(soup.get_text(" ", strip=True).split()), max_chars=2000)
 
 
+def _clean_wikipedia_text(
+    raw_text: str,
+    *,
+    is_html: bool = False,
+    max_chars: int = WIKIPEDIA_MAX_EXCHARS,
+) -> str:
+    """Clean and sanitize Wikipedia search snippets (HTML) or plain-text intro extracts."""
+    if not raw_text:
+        return ""
+    if is_html:
+        unescaped = html.unescape(raw_text)
+        soup = BeautifulSoup(unescaped, "html.parser")
+        for tag in soup(["script", "style"]):
+            tag.decompose()
+        plain = " ".join(soup.get_text(" ", strip=True).split())
+    else:
+        plain = raw_text
+    return sanitize_untrusted_text(plain, max_chars=max_chars).strip()
+
+
+def _resolve_mediawiki_extracts(
+    query_obj: dict[str, Any],
+) -> tuple[dict[str, tuple[str, str]], dict[int, tuple[str, str]]]:
+    """Parse MediaWiki `query` pages, normalized titles, and redirects into extract/URL lookups."""
+    by_title: dict[str, tuple[str, str]] = {}
+    by_pageid: dict[int, tuple[str, str]] = {}
+
+    pages = query_obj.get("pages", {})
+    if isinstance(pages, dict):
+        page_iter = pages.values()
+    elif isinstance(pages, list):
+        page_iter = pages
+    else:
+        page_iter = ()
+
+    for page in page_iter:
+        if not isinstance(page, dict) or ("missing" in page and page.get("missing") is not False):
+            continue
+        p_title = str(page.get("title") or "").strip()
+        extract = _clean_wikipedia_text(str(page.get("extract") or ""), max_chars=WIKIPEDIA_MAX_EXCHARS)
+        raw_url = str(page.get("fullurl") or "").strip()
+        full_url = raw_url if (raw_url and is_safe_http_url(raw_url)) else ""
+        entry = (extract, full_url)
+        if p_title:
+            by_title[p_title] = entry
+        pageid = page.get("pageid")
+        if isinstance(pageid, int) and pageid > 0:
+            by_pageid[pageid] = entry
+
+    # Follow MediaWiki `normalized` and `redirects` chains so original search titles resolve.
+    alias_to_target: dict[str, str] = {}
+    for key in ("normalized", "redirects"):
+        mappings = query_obj.get(key)
+        if not isinstance(mappings, list):
+            continue
+        for item in mappings:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("from") or "").strip()
+            dst = str(item.get("to") or "").strip()
+            if src and dst:
+                alias_to_target[src] = dst
+
+    for src in list(alias_to_target):
+        cur = src
+        visited: set[str] = set()
+        while cur in alias_to_target and cur not in visited:
+            visited.add(cur)
+            cur = alias_to_target[cur]
+        if cur in by_title and src not in by_title:
+            by_title[src] = by_title[cur]
+
+    return by_title, by_pageid
+
+
 class WikipediaConnector(BaseSearchConnector):
-    """Free Wikipedia MediaWiki Search + Full Plain-Text Extract API (0 API keys required)."""
+    """Free Wikipedia MediaWiki Search + Intro Extract API (0 API keys required).
+
+    Uses documented MediaWiki TextExtracts parameters (`exintro=1`, `explaintext=1`,
+    `exchars<=1200`, `exlimit<=20`) so multi-title batches return intro extracts for all
+    hits, falls back with bounded concurrency on partial batch responses, preserves sanitized
+    search snippets on extract failure, and labels intro extracts explicitly rather than as
+    full-page text.
+    """
 
     name = "wikipedia"
 
-    def __init__(self, timeout: float = 12.0) -> None:
+    def __init__(
+        self,
+        timeout: float = 12.0,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        fallback_concurrency: int = WIKIPEDIA_FALLBACK_CONCURRENCY,
+        max_fallback_requests: int = WIKIPEDIA_MAX_FALLBACK_REQUESTS,
+    ) -> None:
         self.timeout = timeout
+        self._transport = transport
+        self.fallback_concurrency = max(1, min(int(fallback_concurrency), 4))
+        self.max_fallback_requests = max(0, min(int(max_fallback_requests), WIKIPEDIA_MAX_EXLIMIT))
+
+    def _build_intro_extract_params(self, titles: list[str]) -> dict[str, Any]:
+        return {
+            "action": "query",
+            "prop": "extracts|info",
+            "exintro": 1,
+            "explaintext": 1,
+            "exchars": WIKIPEDIA_MAX_EXCHARS,
+            "exlimit": max(1, min(len(titles), WIKIPEDIA_MAX_EXLIMIT)),
+            "inprop": "url",
+            "redirects": 1,
+            "titles": "|".join(titles),
+            "format": "json",
+        }
+
+    async def _fetch_single_intro_fallback(
+        self,
+        client: httpx.AsyncClient,
+        sem: asyncio.Semaphore,
+        title: str,
+    ) -> tuple[str, dict[str, tuple[str, str]], dict[int, tuple[str, str]]]:
+        async with sem:
+            try:
+                resp = await client.get(
+                    WIKIPEDIA_API_URL,
+                    params=self._build_intro_extract_params([title]),
+                )
+                if resp.status_code != 200:
+                    return title, {}, {}
+                payload = resp.json()
+                query_obj = payload.get("query", {}) if isinstance(payload, dict) else {}
+                if not isinstance(query_obj, dict):
+                    return title, {}, {}
+                by_title, by_pageid = _resolve_mediawiki_extracts(query_obj)
+                return title, by_title, by_pageid
+            except Exception:
+                return title, {}, {}
 
     async def search(self, query: str, max_results: int = 3) -> list[SearchResult]:
+        if max_results <= 0:
+            return []
+        srlimit = max(1, min(int(max_results), WIKIPEDIA_MAX_EXLIMIT))
         headers = {"User-Agent": USER_AGENT}
         search_params = {
             "action": "query",
             "list": "search",
             "srsearch": query,
-            "srlimit": max_results,
+            "srlimit": srlimit,
             "format": "json",
         }
-        async with httpx.AsyncClient(timeout=self.timeout, headers=headers) as client:
-            resp = await client.get("https://en.wikipedia.org/w/api.php", params=search_params)
-            resp.raise_for_status()
-            hits = resp.json().get("query", {}).get("search", [])
+        client_kwargs: dict[str, Any] = {"timeout": self.timeout, "headers": headers}
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
 
-            titles = [hit.get("title", "") for hit in hits if hit.get("title")]
-            if not titles:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(WIKIPEDIA_API_URL, params=search_params)
+            resp.raise_for_status()
+            payload = resp.json()
+            raw_hits = payload.get("query", {}).get("search", []) if isinstance(payload, dict) else []
+
+            # Preserve search order, pageid, and sanitized search snippet for every unique hit.
+            entries: list[tuple[str, int | None, str]] = []
+            seen_titles: set[str] = set()
+            for hit in raw_hits:
+                if not isinstance(hit, dict):
+                    continue
+                raw_title = str(hit.get("title") or "").strip()
+                if not raw_title or raw_title in seen_titles:
+                    continue
+                seen_titles.add(raw_title)
+                pageid = hit.get("pageid") if isinstance(hit.get("pageid"), int) else None
+                search_snippet = _clean_wikipedia_text(
+                    str(hit.get("snippet") or ""),
+                    is_html=True,
+                    max_chars=WIKIPEDIA_MAX_EXCHARS,
+                )
+                entries.append((raw_title, pageid, search_snippet))
+                if len(entries) >= srlimit:
+                    break
+
+            if not entries:
                 return []
 
-            # Fetch full plain-text article extracts in a single batched API call
-            extract_map: dict[str, tuple[str, str]] = {}
+            titles = [title for title, _, _ in entries]
+            by_title: dict[str, tuple[str, str]] = {}
+            by_pageid: dict[int, tuple[str, str]] = {}
+            batch_succeeded = False
             try:
-                ex_params = {
-                    "action": "query",
-                    "prop": "extracts|info",
-                    "explaintext": 1,
-                    "exchars": 10000,
-                    "inprop": "url",
-                    "titles": "|".join(titles),
-                    "format": "json",
-                }
-                ex_resp = await client.get("https://en.wikipedia.org/w/api.php", params=ex_params)
+                ex_resp = await client.get(
+                    WIKIPEDIA_API_URL,
+                    params=self._build_intro_extract_params(titles),
+                )
                 if ex_resp.status_code == 200:
-                    pages = ex_resp.json().get("query", {}).get("pages", {})
-                    for page in pages.values():
-                        p_title = page.get("title", "")
-                        if p_title:
-                            extract_map[p_title] = (
-                                (page.get("extract") or "").strip(),
-                                page.get("fullurl") or "",
-                            )
+                    ex_payload = ex_resp.json()
+                    query_obj = ex_payload.get("query", {}) if isinstance(ex_payload, dict) else {}
+                    if isinstance(query_obj, dict):
+                        by_title, by_pageid = _resolve_mediawiki_extracts(query_obj)
+                        batch_succeeded = True
             except Exception:
-                pass
+                batch_succeeded = False
+
+            # If a valid batch response omitted extracts for some titles (e.g. continuation/truncation),
+            # run bounded per-title intro fallbacks without hammering a failing endpoint.
+            if batch_succeeded and self.max_fallback_requests > 0:
+                missing_titles: list[str] = []
+                for title, pageid, _ in entries:
+                    ext, _ = by_title.get(title) or (by_pageid.get(pageid) if pageid is not None else None) or ("", "")
+                    if not ext:
+                        missing_titles.append(title)
+                if missing_titles:
+                    sem = asyncio.Semaphore(self.fallback_concurrency)
+                    fallback_targets = missing_titles[: self.max_fallback_requests]
+                    fallback_results = await asyncio.gather(
+                        *[self._fetch_single_intro_fallback(client, sem, t) for t in fallback_targets]
+                    )
+                    for _, fb_titles, fb_pageids in fallback_results:
+                        for t_key, val in fb_titles.items():
+                            prev_ext, prev_url = by_title.get(t_key, ("", ""))
+                            by_title[t_key] = (val[0] or prev_ext, val[1] or prev_url)
+                        for pid_key, val in fb_pageids.items():
+                            prev_ext, prev_url = by_pageid.get(pid_key, ("", ""))
+                            by_pageid[pid_key] = (val[0] or prev_ext, val[1] or prev_url)
 
             results: list[SearchResult] = []
-            for title in titles:
-                slug = quote(title.replace(" ", "_"), safe="")
+            for raw_title, pageid, search_snippet in entries:
+                slug = quote(raw_title.replace(" ", "_"), safe="")
                 default_url = f"https://en.wikipedia.org/wiki/{slug}"
-                extract, full_url = extract_map.get(title, ("", ""))
-                page_url = full_url or default_url
+                t_ext, t_url = by_title.get(raw_title, ("", ""))
+                p_ext, p_url = by_pageid.get(pageid, ("", "")) if pageid is not None else ("", "")
+                extract = t_ext or p_ext
+                page_url = t_url or p_url or default_url
+                safe_title = sanitize_untrusted_text(raw_title, max_chars=300).strip() or raw_title
 
-                results.append(
-                    SearchResult(
-                        title=f"{title} — Wikipedia",
-                        url=page_url,
-                        snippet=extract[:400],
-                        provider=self.name,
-                        raw_content=extract if len(extract) > 400 else None,
-                        score=0.75,
+                if extract:
+                    # Intro extracts are explicitly labeled via `content_kind="intro_extract"` with
+                    # `raw_content=None` so hydration fetches the actual full page or keeps excerpt-only provenance.
+                    results.append(
+                        SearchResult(
+                            title=f"{safe_title} — Wikipedia",
+                            url=page_url,
+                            snippet=extract,
+                            provider=self.name,
+                            raw_content=None,
+                            content_kind="intro_extract",
+                            score=0.75,
+                        )
                     )
-                )
+                else:
+                    results.append(
+                        SearchResult(
+                            title=f"{safe_title} — Wikipedia",
+                            url=page_url,
+                            snippet=search_snippet,
+                            provider=self.name,
+                            raw_content=None,
+                            content_kind="search_snippet",
+                            score=0.75,
+                        )
+                    )
             return results
 
 
