@@ -9,6 +9,13 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_MAX_SOURCES = 14
+DEPTH_MAX_SOURCES: dict[str, int] = {
+    "quick": 5,
+    "standard": 10,
+    "deep": DEFAULT_MAX_SOURCES,
+}
+
 
 class Settings(BaseSettings):
     """Runtime configuration for LLM providers, search connectors, and caching."""
@@ -39,13 +46,29 @@ class Settings(BaseSettings):
     # --- Storage & Pipeline Settings ---
     evidentia_db_path: str = Field(default="data/evidentia.db")
     evidentia_cache_ttl_hours: int = Field(default=72, ge=1)
-    evidentia_max_sources: int = Field(default=10, ge=2, le=30)
+    evidentia_max_sources: int = Field(default=DEFAULT_MAX_SOURCES, ge=2, le=30)
     evidentia_enable_skeptic: bool = Field(default=True)
     evidentia_http_timeout: float = Field(default=15.0, ge=3.0)
 
     @property
     def db_path(self) -> Path:
         return Path(self.evidentia_db_path)
+
+    def effective_max_sources(self, depth: str = "standard") -> int:
+        """Return the effective source budget for `depth` under the configured cap.
+
+        - `quick`: up to `min(cap, 5)`
+        - `standard`: up to `min(cap, 10)`
+        - `deep`: up to `cap` (defaults to 14; respects explicit lower or higher caps in [2, 30])
+        """
+        if depth == "deep":
+            return self.evidentia_max_sources
+        depth_target = DEPTH_MAX_SOURCES.get(depth, DEPTH_MAX_SOURCES["standard"])
+        return min(self.evidentia_max_sources, depth_target)
+
+    def effective_depth_budgets(self) -> dict[str, int]:
+        """Return effective source limits for every supported research depth."""
+        return {depth: self.effective_max_sources(depth) for depth in DEPTH_MAX_SOURCES}
 
     def configured_llm_providers(self) -> list[str]:
         """Return names of LLM providers that currently have credentials configured."""
