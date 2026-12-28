@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+from evidentia.cancellation import raise_if_cancelled
 from evidentia.config import Settings
 from evidentia.models.schemas import DateProvenance, SearchResult, SourceDocument
 from evidentia.retrieval.base import (
@@ -166,6 +167,7 @@ class RetrievalManager:
         max_results: int = 4,
         use_cache: bool = True,
     ) -> SearchExecutionResult:
+        raise_if_cancelled()
         start = time.perf_counter()
         connector = self.connectors.get(provider)
         if connector is None:
@@ -173,20 +175,26 @@ class RetrievalManager:
 
         if use_cache:
             cached = await asyncio.to_thread(self.cache.get_search, provider, query, max_results)
+            raise_if_cancelled()
             if cached is not None:
                 elapsed = int((time.perf_counter() - start) * 1000)
                 return SearchExecutionResult(provider, query, cached, True, elapsed)
 
         try:
+            raise_if_cancelled()
             results = await connector.search(query, max_results=max_results)
+            raise_if_cancelled()
             if use_cache and results:
                 await asyncio.to_thread(self.cache.set_search, provider, query, max_results, results)
             elapsed = int((time.perf_counter() - start) * 1000)
             return SearchExecutionResult(provider, query, results, False, elapsed)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             elapsed = int((time.perf_counter() - start) * 1000)
             # Automatic web fallback: if Tavily fails, gracefully try DuckDuckGo!
             if provider == "tavily" and "duckduckgo" in self.connectors:
+                raise_if_cancelled()
                 fallback = await self.search_one(
                     "duckduckgo", query, max_results=max_results, use_cache=use_cache
                 )
@@ -215,6 +223,7 @@ class RetrievalManager:
         """
         if max_sources <= 0:
             return [], 0
+        raise_if_cancelled()
 
         seen = set(existing_urls or set())
         ranked_candidates: list[SearchResult] = []
@@ -235,7 +244,9 @@ class RetrievalManager:
         sem = asyncio.Semaphore(effective_concurrency)
 
         async def _hydrate_candidate(rank_idx: int, hit: SearchResult) -> tuple[int, SourceDocument]:
+            raise_if_cancelled()
             async with sem:
+                raise_if_cancelled()
                 domain = extract_domain(hit.url)
                 tier = classify_authority_tier(hit.url, hit.provider)
                 # Community discovery channels (e.g. Hacker News) linking to an external article
@@ -293,9 +304,13 @@ class RetrievalManager:
                         cacheable = True
                     else:
                         try:
+                            raise_if_cancelled()
                             page = await fetch_and_extract_page(hit.url, timeout=self.http_timeout)
+                        except asyncio.CancelledError:
+                            raise
                         except Exception:
                             page = None
+                        raise_if_cancelled()
                         if page is not None:
                             if page.title and (
                                 is_community_linked_external
@@ -310,6 +325,7 @@ class RetrievalManager:
                                 cacheable = True
 
                     resolved_date = select_preferred_date(date_candidates)
+                    raise_if_cancelled()
                     if use_cache and cacheable and full_text:
                         try:
                             await asyncio.to_thread(
@@ -375,6 +391,7 @@ class RetrievalManager:
         cursor = 0
 
         while cursor < attempt_limit and len(primary_docs) < max_sources:
+            raise_if_cancelled()
             open_primary_slots = max_sources - len(primary_docs)
             remaining_attempts = attempt_limit - cursor
             wave_size = min(open_primary_slots, remaining_attempts)

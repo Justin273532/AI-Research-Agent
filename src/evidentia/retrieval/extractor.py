@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -13,10 +13,12 @@ import io
 import json
 import re
 import threading
+import time
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import httpx
 
+from evidentia.cancellation import current_cancel_event, is_cancelled, raise_if_cancelled
 from evidentia.models.schemas import DateProvenance
 from evidentia.security import (
     MAX_FETCH_BYTES,
@@ -38,6 +40,17 @@ EXTRACT_MAX_CONCURRENCY = 4
 _PDF_EXTRACT_MIN_TIMEOUT = 10.0
 _EXTRACT_EXECUTOR_LOCK = threading.Lock()
 _EXTRACT_EXECUTOR: ThreadPoolExecutor | None = None
+_WORKER_STOP_STATE = threading.local()
+
+
+def _worker_stopped() -> bool:
+    stop_check = getattr(_WORKER_STOP_STATE, "stop_check", None)
+    if stop_check is not None and stop_check():
+        return True
+    deadline = getattr(_WORKER_STOP_STATE, "deadline", None)
+    if deadline is not None and time.monotonic() >= deadline:
+        return True
+    return False
 
 
 def _get_extract_executor() -> ThreadPoolExecutor:
@@ -51,9 +64,26 @@ def _get_extract_executor() -> ThreadPoolExecutor:
         return _EXTRACT_EXECUTOR
 
 
-async def _run_in_extract_executor(func, *args):
+async def _run_in_extract_executor(
+    func,
+    *args,
+    stop_check: Callable[[], bool] | None = None,
+    deadline: float | None = None,
+):
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_get_extract_executor(), func, *args)
+
+    def _invoke():
+        _WORKER_STOP_STATE.stop_check = stop_check
+        _WORKER_STOP_STATE.deadline = deadline
+        try:
+            if _worker_stopped():
+                return "", None, ExtractedDate(date=None, provenance="unknown")
+            return func(*args)
+        finally:
+            _WORKER_STOP_STATE.stop_check = None
+            _WORKER_STOP_STATE.deadline = None
+
+    return await loop.run_in_executor(_get_extract_executor(), _invoke)
 
 
 # Documented historical date acceptance range for source metadata normalization:
@@ -495,19 +525,30 @@ def extract_page_title(html: str) -> str | None:
 def _extract_html_bundle(
     raw_text: str,
     max_chars: int = MAX_PAGE_CHARS,
+    *,
+    stop_check: Callable[[], bool] | None = None,
 ) -> tuple[str, str | None, ExtractedDate]:
     """Parse HTML metadata and readable text in one worker-thread pass without redundant parses."""
+    def _should_stop() -> bool:
+        return _worker_stopped() or (stop_check is not None and stop_check())
+
+    if _should_stop():
+        return "", None, ExtractedDate(date=None, provenance="unknown")
     title: str | None = None
     extracted_date = ExtractedDate(date=None, provenance="unknown")
     try:
         soup = BeautifulSoup(raw_text, "html.parser")
     except Exception:
         soup = None
+    if _should_stop():
+        return "", None, ExtractedDate(date=None, provenance="unknown")
     if soup is not None:
         title = _extract_page_title_from_soup(soup)
         extracted_date = _extract_date_metadata_from_soup(soup)
 
     extracted: str | None = None
+    if _should_stop():
+        return "", None, ExtractedDate(date=None, provenance="unknown")
     try:
         import trafilatura  # type: ignore
 
@@ -517,6 +558,8 @@ def _extract_html_bundle(
     except Exception:
         extracted = None
 
+    if _should_stop():
+        return "", None, ExtractedDate(date=None, provenance="unknown")
     if extracted is None:
         extracted = _extract_clean_text_from_soup(
             soup if soup is not None else BeautifulSoup(raw_text, "html.parser"),
@@ -527,8 +570,25 @@ def _extract_html_bundle(
     return clean_text, title, extracted_date
 
 
-def _extract_pdf_bundle(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple[str, str | None, ExtractedDate]:
+def _extract_pdf_bundle(
+    data: bytes,
+    *,
+    max_pages: int = MAX_PDF_PAGES,
+    stop_check: Callable[[], bool] | None = None,
+    deadline: float | None = None,
+) -> tuple[str, str | None, ExtractedDate]:
     """Extract plain text, PDF `/Title` metadata, and date metadata (`created`/`modified`/`unknown`)."""
+    def _should_stop() -> bool:
+        if _worker_stopped():
+            return True
+        if stop_check is not None and stop_check():
+            return True
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
+        return False
+
+    if _should_stop():
+        return "", None, ExtractedDate(date=None, provenance="unknown")
     try:
         from pypdf import PdfReader  # type: ignore
     except ImportError:
@@ -536,14 +596,18 @@ def _extract_pdf_bundle(data: bytes, *, max_pages: int = MAX_PDF_PAGES) -> tuple
 
     try:
         reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
+        if reader.is_encrypted or _should_stop():
             return "", None, ExtractedDate(date=None, provenance="unknown")
         pages: list[str] = []
         for page in reader.pages[:max_pages]:
+            if _should_stop():
+                return "", None, ExtractedDate(date=None, provenance="unknown")
             try:
                 pages.append(page.extract_text() or "")
             except Exception:
                 continue
+        if _should_stop():
+            return "", None, ExtractedDate(date=None, provenance="unknown")
         extracted_date = ExtractedDate(date=None, provenance="unknown")
         pdf_title: str | None = None
         try:
@@ -592,11 +656,17 @@ def _looks_like_pdf(url: str, content_type: str) -> bool:
     return "octet-stream" in content_type and url.lower().split("?", 1)[0].endswith(".pdf")
 
 
-async def _read_capped(resp: httpx.Response, limit: int) -> bytes:
+async def _read_capped(
+    resp: httpx.Response,
+    limit: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
     """Stream a response body with a strict byte cap to prevent memory exhaustion."""
     chunks: list[bytes] = []
     total = 0
     async for chunk in resp.aiter_bytes():
+        raise_if_cancelled(cancel_event)
         total += len(chunk)
         if total > limit:
             chunks.append(chunk[: max(0, limit - (total - len(chunk)))])
@@ -637,8 +707,15 @@ async def _pinned_get(
             raise httpx.ConnectError("No validated public address")
 
 
-async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage:
+async def fetch_and_extract_page(
+    url: str,
+    timeout: float = 12.0,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> FetchedPage:
     """Fetch public HTML, plain text or PDF with pinned DNS, bounded redirects and body size."""
+    effective_cancel = cancel_event or current_cancel_event()
+    raise_if_cancelled(effective_cancel)
     current_url = url
     headers = {
         "User-Agent": USER_AGENT,
@@ -647,6 +724,7 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
     }
     try:
         for _ in range(MAX_REDIRECT_HOPS + 1):
+            raise_if_cancelled(effective_cancel)
             # Canonicalize using the same HTTP parser used for the eventual request.
             checked = validate_public_url_syntax(current_url)
             if checked is None:
@@ -656,6 +734,7 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
             if resolved is None:
                 return FetchedPage()
             async with _pinned_get(logical_url, resolved[1], timeout, headers) as resp:
+                raise_if_cancelled(effective_cancel)
                 if resp.status_code in {301, 302, 303, 307, 308}:
                     location = resp.headers.get("location")
                     if not location:
@@ -671,11 +750,31 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                     return FetchedPage()
                 content_type = (resp.headers.get("content-type") or "").lower()
                 if _looks_like_pdf(current_url, content_type):
-                    data = await _read_capped(resp, MAX_PDF_FETCH_BYTES)
-                    text, pdf_title, extracted_date = await asyncio.wait_for(
-                        _run_in_extract_executor(_extract_pdf_bundle, data),
-                        timeout=max(_PDF_EXTRACT_MIN_TIMEOUT, timeout * 2),
+                    data = await _read_capped(
+                        resp, MAX_PDF_FETCH_BYTES, cancel_event=effective_cancel
                     )
+                    raise_if_cancelled(effective_cancel)
+                    local_stop = threading.Event()
+                    pdf_timeout = max(_PDF_EXTRACT_MIN_TIMEOUT, timeout * 2)
+                    deadline = time.monotonic() + pdf_timeout
+
+                    def _pdf_stopped() -> bool:
+                        return local_stop.is_set() or is_cancelled(effective_cancel)
+
+                    try:
+                        text, pdf_title, extracted_date = await asyncio.wait_for(
+                            _run_in_extract_executor(
+                                _extract_pdf_bundle,
+                                data,
+                                stop_check=_pdf_stopped,
+                                deadline=deadline,
+                            ),
+                            timeout=pdf_timeout,
+                        )
+                    except (asyncio.CancelledError, asyncio.TimeoutError):
+                        local_stop.set()
+                        raise
+                    raise_if_cancelled(effective_cancel)
                     return FetchedPage(
                         text=sanitize_untrusted_text(text, max_chars=MAX_PAGE_CHARS),
                         title=pdf_title,
@@ -691,16 +790,30 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                 ):
                     return FetchedPage()
 
-                raw = await _read_capped(resp, MAX_FETCH_BYTES)
+                raw = await _read_capped(resp, MAX_FETCH_BYTES, cancel_event=effective_cancel)
+                raise_if_cancelled(effective_cancel)
                 raw_text = raw.decode(resp.encoding or "utf-8", errors="replace")
                 if "text/plain" in content_type:
                     return FetchedPage(
                         text=sanitize_untrusted_text(raw_text.strip(), max_chars=MAX_PAGE_CHARS),
                         content_kind="text",
                     )
-                clean_text, page_title, extracted_date = await _run_in_extract_executor(
-                    _extract_html_bundle, raw_text, MAX_PAGE_CHARS
-                )
+                local_html_stop = threading.Event()
+
+                def _html_stopped() -> bool:
+                    return local_html_stop.is_set() or is_cancelled(effective_cancel)
+
+                try:
+                    clean_text, page_title, extracted_date = await _run_in_extract_executor(
+                        _extract_html_bundle,
+                        raw_text,
+                        MAX_PAGE_CHARS,
+                        stop_check=_html_stopped,
+                    )
+                except asyncio.CancelledError:
+                    local_html_stop.set()
+                    raise
+                raise_if_cancelled(effective_cancel)
                 return FetchedPage(
                     text=clean_text,
                     title=page_title,
@@ -709,6 +822,8 @@ async def fetch_and_extract_page(url: str, timeout: float = 12.0) -> FetchedPage
                     content_kind="html",
                 )
         return FetchedPage()
+    except asyncio.CancelledError:
+        raise
     except Exception:
         return FetchedPage()
 
