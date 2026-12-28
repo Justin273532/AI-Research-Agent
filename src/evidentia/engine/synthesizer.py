@@ -40,37 +40,192 @@ _SYNTH_CONFLICT_SIDE_MAX_CHARS = 200
 _SYNTH_CONFLICT_VERDICT_MAX_CHARS = 180
 _SYNTH_CONFLICT_MAX_IDS_PER_SIDE = 6
 
-_INLINE_CITATION_RE = re.compile(r"\[(S\d+)\]")
-# Matches bracket groups that contain only source IDs, e.g. "[S1]", "[S1, S3]", "[S2; S9]"
-_CITATION_GROUP_RE = re.compile(r"[ \t]?\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+# Matches citation bracket groups containing only S# and/or C# tokens separated by ',' or ';'.
+# Uses horizontal spaces only (never crosses newlines) and skips Markdown inline links `[S1](url)`.
+_CITATION_GROUP_RE = re.compile(
+    r"(?:[ \t](?=\[)|(?<!\\))\[[ \t]*([SC]\d+(?:[ \t]*[,;][ \t]*[SC]\d+)*)[ \t]*\](?![ \t]*\()"
+)
+_SOURCE_ID_TOKEN_RE = re.compile(r"\bS\d+\b")
+
+
+def _split_inline_code_spans(text: str) -> list[tuple[str, str]]:
+    """Split non-fenced text into ('prose' | 'code', chunk) preserving CommonMark backtick spans."""
+    segments: list[tuple[str, str]] = []
+    n = len(text)
+    pos = 0
+    prose_start = 0
+
+    while pos < n:
+        if text[pos] != "`":
+            pos += 1
+            continue
+        tick_end = pos
+        while tick_end < n and text[tick_end] == "`":
+            tick_end += 1
+        tick_len = tick_end - pos
+        ticks = text[pos:tick_end]
+
+        # CommonMark: closing delimiter must be an exact run of `tick_len` backticks.
+        search_from = tick_end
+        close_idx = -1
+        while search_from < n:
+            idx = text.find(ticks, search_from)
+            if idx == -1:
+                break
+            after = idx + tick_len
+            if (idx == 0 or text[idx - 1] != "`") and (after == n or text[after] != "`"):
+                close_idx = idx
+                break
+            # Skip over longer backtick run
+            run_end = idx
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            search_from = run_end
+
+        if close_idx != -1:
+            if pos > prose_start:
+                segments.append(("prose", text[prose_start:pos]))
+            code_end = close_idx + tick_len
+            segments.append(("code", text[pos:code_end]))
+            pos = code_end
+            prose_start = pos
+        else:
+            pos = tick_end
+
+    if prose_start < n:
+        segments.append(("prose", text[prose_start:]))
+    return segments
+
+
+def split_markdown_code_segments(text: str) -> list[tuple[str, str]]:
+    """Split Markdown into ('prose' | 'code', chunk) skipping fenced code blocks and inline code spans."""
+    if not text:
+        return []
+
+    raw_segments: list[tuple[str, str]] = []
+    prose_buf: list[str] = []
+    code_buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        if fence_len == 0:
+            match = _FENCE_OPEN_RE.match(line.rstrip("\r\n"))
+            if match:
+                marker = match.group(1)
+                info = match.group(2)
+                if marker[0] == "`" and "`" in info:
+                    prose_buf.append(line)
+                    continue
+                if prose_buf:
+                    raw_segments.append(("prose", "".join(prose_buf)))
+                    prose_buf = []
+                fence_char = marker[0]
+                fence_len = len(marker)
+                code_buf = [line]
+                continue
+            prose_buf.append(line)
+        else:
+            code_buf.append(line)
+            stripped = line.strip()
+            if stripped and set(stripped) == {fence_char} and len(stripped) >= fence_len:
+                raw_segments.append(("code", "".join(code_buf)))
+                code_buf = []
+                fence_char = ""
+                fence_len = 0
+
+    if fence_len > 0:
+        raw_segments.append(("code", "".join(code_buf)))
+    elif prose_buf:
+        raw_segments.append(("prose", "".join(prose_buf)))
+
+    segments: list[tuple[str, str]] = []
+    for kind, chunk in raw_segments:
+        if kind == "code":
+            segments.append(("code", chunk))
+        else:
+            segments.extend(_split_inline_code_spans(chunk))
+    return segments
+
+
+def extract_inline_citations(text: str) -> list[str]:
+    """Extract inline source IDs (`S#`) from prose citation groups, ignoring code and claim-only groups.
+
+    Deduplicates repeated source IDs within the same bracket group (e.g. `[S1, S1, C2]` -> `['S1']`)
+    while preserving order across distinct citation groups.
+    """
+    if not text:
+        return []
+    found: list[str] = []
+    for kind, chunk in split_markdown_code_segments(text):
+        if kind != "prose":
+            continue
+        for match in _CITATION_GROUP_RE.finditer(chunk):
+            group_ids = list(dict.fromkeys(_SOURCE_ID_TOKEN_RE.findall(match.group(1))))
+            found.extend(group_ids)
+    return found
 
 
 def sanitize_inline_citations(text: str, valid_source_ids: set[str]) -> tuple[str, list[str]]:
-    """Normalize inline citation groups to `[S1][S3]` and drop IDs that do not exist.
+    """Normalize inline citation groups to `[S1][S3]`, drop invalid source/claim refs, and preserve code.
 
-    Returns the cleaned text and the list of removed (hallucinated) source IDs. A citation group
-    whose IDs are all invalid is removed entirely, so readers never see a chip pointing nowhere.
+    Handles single (`[S1]`), multi-source (`[S1, S3]`, `[S2; S9]`), mixed (`[S1, C5]`, `[S99, C2]`),
+    and claim-only (`[C5]`, `[C1; C2]`) groups while leaving ordinary brackets, inline code, fenced
+    code blocks, Markdown links, and paragraph newlines intact.
     """
+    if not text:
+        return "", []
+
     removed: list[str] = []
+    out_parts: list[str] = []
 
-    def _replace(match: re.Match[str]) -> str:
-        ids = re.findall(r"S\d+", match.group(1))
-        kept: list[str] = []
-        for sid in ids:
-            if sid in valid_source_ids:
-                if sid not in kept:
+    for kind, chunk in split_markdown_code_segments(text):
+        if kind == "code":
+            out_parts.append(chunk)
+            continue
+
+        pieces: list[str] = []
+        cursor = 0
+        dropped_any = False
+        chunk_at_line_start = not out_parts or out_parts[-1].endswith("\n")
+
+        for match in _CITATION_GROUP_RE.finditer(chunk):
+            start, end = match.span()
+            pieces.append(chunk[cursor:start])
+            source_ids = list(dict.fromkeys(_SOURCE_ID_TOKEN_RE.findall(match.group(1))))
+            kept: list[str] = []
+            for sid in source_ids:
+                if sid in valid_source_ids:
                     kept.append(sid)
-            else:
-                removed.append(sid)
-        if not kept:
-            return ""
-        lead = " " if match.group(0).startswith((" ", "\t", "\n")) else ""
-        return lead + "".join(f"[{sid}]" for sid in kept)
+                else:
+                    removed.append(sid)
 
-    cleaned = _CITATION_GROUP_RE.sub(_replace, text)
-    # Tidy spaces left before punctuation when a whole group was dropped
-    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
-    return cleaned, removed
+            if kept:
+                lead = " " if match.group(0).startswith((" ", "\t")) else ""
+                pieces.append(lead + "".join(f"[{sid}]" for sid in kept))
+                cursor = end
+            else:
+                dropped_any = True
+                at_line_start = (start == 0 and chunk_at_line_start) or (start > 0 and chunk[start - 1] == "\n")
+                # If a dropped group started at line start without leading space, trim one trailing space.
+                if (
+                    not match.group(0).startswith((" ", "\t"))
+                    and at_line_start
+                    and end < len(chunk)
+                    and chunk[end] in (" ", "\t")
+                ):
+                    cursor = end + 1
+                else:
+                    cursor = end
+
+        pieces.append(chunk[cursor:])
+        cleaned_chunk = "".join(pieces)
+        if dropped_any:
+            cleaned_chunk = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned_chunk)
+        out_parts.append(cleaned_chunk)
+
+    return "".join(out_parts), removed
 
 
 def _source_sort_key(sid: str) -> tuple[int, str]:
@@ -369,7 +524,7 @@ async def synthesize_report_sections(
         sec_claim_ids = list(dict.fromkeys(cid for cid in sec.claim_ids if cid in sent_claim_ids))
         sec_source_ids = [sid for sid in sec.source_ids if sid in sent_source_ids]
         # Reconcile every valid inline [S#] citation in prose with sec.source_ids
-        for cited_sid in _INLINE_CITATION_RE.findall(content):
+        for cited_sid in extract_inline_citations(content):
             if cited_sid in sent_source_ids and cited_sid not in sec_source_ids:
                 sec_source_ids.append(cited_sid)
         # Ensure every source referenced by a section's claims is included
