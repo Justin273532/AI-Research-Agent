@@ -610,8 +610,14 @@ class ResearchPipeline:
         except asyncio.CancelledError:
             if await controller.request_cancel_async():
                 raise
-            # Commit won atomically before cancellation reached the gate; wait for return and preserve completion.
-            saved = await save_future
+            # Commit won atomically before cancellation reached the gate; absorb repeated cancels
+            # until the already-committed save_future returns its definitive result.
+            while not save_future.done():
+                try:
+                    await asyncio.shield(save_future)
+                except asyncio.CancelledError:
+                    continue
+            saved = save_future.result()
 
         if not saved:
             raise asyncio.CancelledError("Research run cancelled before saving report.")
