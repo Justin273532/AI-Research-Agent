@@ -13,6 +13,8 @@ Stages:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 import inspect
 import threading
 import time
@@ -45,6 +47,19 @@ from evidentia.retrieval.manager import RetrievalManager, SearchExecutionResult,
 from evidentia.storage.cache import ResearchCache, canonicalize_url
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
+
+# Hard ceiling on concurrent search executions per pipeline stage (prevents uncontrolled fan-out).
+SEARCH_MAX_CONCURRENCY = 4
+
+
+@dataclass(frozen=True)
+class _ScheduledSearch:
+    """One planned search task preserving its deterministic plan index and display label."""
+
+    provider: str
+    query: str
+    max_results: int
+    label: str = ""
 
 
 class ResearchPipeline:
@@ -83,6 +98,73 @@ class ResearchPipeline:
         res = callback(event)
         if inspect.isawaitable(res):
             await res
+
+    async def _execute_streaming_searches(
+        self,
+        specs: list[_ScheduledSearch],
+        *,
+        use_cache: bool,
+        cancel_event: RunCancelController,
+        on_result: Callable[[int, _ScheduledSearch, SearchExecutionResult], Awaitable[None]],
+        max_concurrency: int = SEARCH_MAX_CONCURRENCY,
+    ) -> list[SearchExecutionResult]:
+        """Run planned searches with bounded concurrency, streaming completions live in arrival order.
+
+        Returns results strictly in original planned order so downstream ranking, source IDs,
+        and evidence graphs stay deterministic regardless of network timing. Cancels and drains
+        all pending tasks on error or cancellation so no orphaned tasks or unretrieved exceptions
+        remain.
+        """
+        if not specs:
+            return []
+        raise_if_cancelled(cancel_event)
+
+        sem = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _run_one(
+            idx: int, spec: _ScheduledSearch
+        ) -> tuple[int, _ScheduledSearch, SearchExecutionResult]:
+            raise_if_cancelled(cancel_event)
+            async with sem:
+                raise_if_cancelled(cancel_event)
+                ex = await self.retrieval.search_one(
+                    spec.provider,
+                    spec.query,
+                    max_results=spec.max_results,
+                    use_cache=use_cache,
+                )
+                raise_if_cancelled(cancel_event)
+                return idx, spec, ex
+
+        tasks: list[asyncio.Task[tuple[int, _ScheduledSearch, SearchExecutionResult]]] = []
+        results_by_idx: dict[int, SearchExecutionResult] = {}
+        try:
+            for idx, spec in enumerate(specs):
+                tasks.append(asyncio.create_task(_run_one(idx, spec)))
+            for completed in asyncio.as_completed(tasks):
+                idx, spec, ex = await completed
+                raise_if_cancelled(cancel_event)
+                results_by_idx[idx] = ex
+                await on_result(idx, spec, ex)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                drain_future = asyncio.ensure_future(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+                drain_future.add_done_callback(
+                    lambda fut: fut.exception() if not fut.cancelled() else None
+                )
+                while not drain_future.done():
+                    try:
+                        await asyncio.shield(drain_future)
+                    except asyncio.CancelledError:
+                        continue
+            raise
+
+        return [results_by_idx[i] for i in range(len(specs))]
 
     async def run(
         self,
@@ -205,47 +287,40 @@ class ResearchPipeline:
         )
         primary_web = self.retrieval.primary_web_provider()
 
-        async def _indexed_search(idx: int, provider: str, query: str) -> tuple[int, SearchExecutionResult]:
-            raise_if_cancelled(cancel_event)
-            return idx, await self.retrieval.search_one(provider, query, max_results=3, use_cache=use_cache)
-
-        search_tasks: list[asyncio.Task[tuple[int, SearchExecutionResult]]] = []
+        stage2_specs: list[_ScheduledSearch] = []
         for pq in plan.queries:
             for conn in pq.connectors:
                 provider = primary_web if conn == "web" else conn
-                search_tasks.append(
-                    asyncio.create_task(_indexed_search(len(search_tasks), provider, pq.query))
+                stage2_specs.append(
+                    _ScheduledSearch(provider=provider, query=pq.query, max_results=3)
                 )
 
-        # Log searches live as they finish, but rank hits by plan order (not by network latency).
-        # Explicitly cancel remaining child tasks if the run is cancelled mid-search.
-        results_by_task: dict[int, list[SearchResult]] = {}
-        try:
-            for task in asyncio.as_completed(search_tasks):
-                task_idx, ex = await task
-                raise_if_cancelled(cancel_event)
-                search_queries_total += 1
-                if ex.cache_hit:
-                    search_cache_hits += 1
-                results_by_task[task_idx] = ex.results
-                await record_step(
-                    stage="search",
-                    action=f"Search [{ex.provider}]",
-                    input_summary=ex.query,
-                    output_summary=f"{len(ex.results)} hits" + (f" (err: {ex.error})" if ex.error else ""),
-                    provider=ex.provider,
-                    cache_hit=ex.cache_hit,
-                    duration_ms=ex.duration_ms,
-                )
-        except BaseException:
-            for t in search_tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*search_tasks, return_exceptions=True)
-            raise
+        async def _on_stage2_result(
+            _idx: int, _spec: _ScheduledSearch, ex: SearchExecutionResult
+        ) -> None:
+            nonlocal search_queries_total, search_cache_hits
+            search_queries_total += 1
+            if ex.cache_hit:
+                search_cache_hits += 1
+            await record_step(
+                stage="search",
+                action=f"Search [{ex.provider}]",
+                input_summary=ex.query,
+                output_summary=f"{len(ex.results)} hits" + (f" (err: {ex.error})" if ex.error else ""),
+                provider=ex.provider,
+                cache_hit=ex.cache_hit,
+                duration_ms=ex.duration_ms,
+            )
+
+        stage2_execs = await self._execute_streaming_searches(
+            stage2_specs,
+            use_cache=use_cache,
+            cancel_event=controller,
+            on_result=_on_stage2_result,
+        )
 
         raise_if_cancelled(cancel_event)
-        all_hits = rank_search_hits([results_by_task.get(i, []) for i in range(len(search_tasks))])
+        all_hits = rank_search_hits([ex.results for ex in stage2_execs])
 
         # Hydrate & clean top unique sources
         h_start = time.perf_counter()
@@ -319,21 +394,21 @@ class ResearchPipeline:
             )
 
             if skeptic_plan.counter_queries:
-                sk_tasks = []
+                sk_specs: list[_ScheduledSearch] = []
                 for sq in skeptic_plan.counter_queries:
                     for conn in sq.connectors:
                         provider = primary_web if conn == "web" else conn
-                        sk_tasks.append(
-                            self.retrieval.search_one(provider, sq.query, max_results=2, use_cache=use_cache)
+                        sk_specs.append(
+                            _ScheduledSearch(provider=provider, query=sq.query, max_results=2)
                         )
-                sk_execs = await asyncio.gather(*sk_tasks)
-                raise_if_cancelled(cancel_event)
-                sk_groups: list[list[SearchResult]] = []
-                for ex in sk_execs:
+
+                async def _on_skeptic_result(
+                    _idx: int, _spec: _ScheduledSearch, ex: SearchExecutionResult
+                ) -> None:
+                    nonlocal search_queries_total, search_cache_hits
                     search_queries_total += 1
                     if ex.cache_hit:
                         search_cache_hits += 1
-                    sk_groups.append(ex.results)
                     await record_step(
                         stage="skeptic",
                         action=f"Counter-search [{ex.provider}]",
@@ -343,6 +418,15 @@ class ResearchPipeline:
                         cache_hit=ex.cache_hit,
                         duration_ms=ex.duration_ms,
                     )
+
+                sk_execs = await self._execute_streaming_searches(
+                    sk_specs,
+                    use_cache=use_cache,
+                    cancel_event=controller,
+                    on_result=_on_skeptic_result,
+                )
+                raise_if_cancelled(cancel_event)
+                sk_groups: list[list[SearchResult]] = [ex.results for ex in sk_execs]
 
                 existing_urls = {canonicalize_url(s.url) for s in sources}
                 # Respect the depth's source budget (slots were reserved for the skeptic above)
@@ -430,7 +514,7 @@ class ResearchPipeline:
         max_tie_breakers = 1 if depth == "quick" else 2
         remaining_slots = max(0, max_sources - len(sources))
         if unresolved_with_query and remaining_slots > 0:
-            tb_groups: list[list[SearchResult]] = []
+            tb_specs: list[_ScheduledSearch] = []
             for target_conflict in unresolved_with_query[:max_tie_breakers]:
                 raise_if_cancelled(cancel_event)
                 tb_query = target_conflict.tie_breaker_query or target_conflict.topic
@@ -443,29 +527,43 @@ class ResearchPipeline:
                 elif "wikipedia" in self.retrieval.connectors:
                     tb_providers.append("wikipedia")
 
-                tb_execs = await asyncio.gather(
-                    *[
-                        self.retrieval.search_one(prov, tb_query, max_results=2, use_cache=use_cache)
-                        for prov in tb_providers
-                    ]
-                )
-                for tb_ex in tb_execs:
-                    search_queries_total += 1
-                    if tb_ex.cache_hit:
-                        search_cache_hits += 1
-                    tb_groups.append(tb_ex.results)
-                    await record_step(
-                        stage="graph",
-                        action=f"Tie-breaker search [{tb_ex.provider}]",
-                        input_summary=tb_query,
-                        output_summary=(
-                            f"{len(tb_ex.results)} tie-breaker hits for {target_conflict.conflict_id}"
-                            + (f" (err: {tb_ex.error})" if tb_ex.error else "")
-                        ),
-                        provider=tb_ex.provider,
-                        cache_hit=tb_ex.cache_hit,
-                        duration_ms=tb_ex.duration_ms,
+                for prov in tb_providers:
+                    tb_specs.append(
+                        _ScheduledSearch(
+                            provider=prov,
+                            query=tb_query,
+                            max_results=2,
+                            label=target_conflict.conflict_id,
+                        )
                     )
+
+            async def _on_tie_breaker_result(
+                _idx: int, spec: _ScheduledSearch, tb_ex: SearchExecutionResult
+            ) -> None:
+                nonlocal search_queries_total, search_cache_hits
+                search_queries_total += 1
+                if tb_ex.cache_hit:
+                    search_cache_hits += 1
+                await record_step(
+                    stage="graph",
+                    action=f"Tie-breaker search [{tb_ex.provider}]",
+                    input_summary=spec.query,
+                    output_summary=(
+                        f"{len(tb_ex.results)} tie-breaker hits for {spec.label}"
+                        + (f" (err: {tb_ex.error})" if tb_ex.error else "")
+                    ),
+                    provider=tb_ex.provider,
+                    cache_hit=tb_ex.cache_hit,
+                    duration_ms=tb_ex.duration_ms,
+                )
+
+            tb_execs = await self._execute_streaming_searches(
+                tb_specs,
+                use_cache=use_cache,
+                cancel_event=controller,
+                on_result=_on_tie_breaker_result,
+            )
+            tb_groups: list[list[SearchResult]] = [tb_ex.results for tb_ex in tb_execs]
 
             raise_if_cancelled(cancel_event)
             existing_urls = {canonicalize_url(s.url) for s in sources}
