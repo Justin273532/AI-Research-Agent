@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS research_steps (
 
 CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_page_cache_expires ON page_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_search_cache_expires_key ON search_cache(expires_at, cache_key);
+CREATE INDEX IF NOT EXISTS idx_page_cache_expires_key ON page_cache(expires_at, canonical_url);
 CREATE INDEX IF NOT EXISTS idx_steps_run_id ON research_steps(run_id, step_index);
 
 CREATE TABLE IF NOT EXISTS eval_runs (
@@ -142,18 +144,31 @@ class Database:
         self._record_warnings(self._restrict_database_files())
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         self._ensure_private_storage()
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        if immediate:
+            conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
             self._record_warnings(self._restrict_database_files())
             conn.execute("PRAGMA foreign_keys=ON;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE;")
             yield conn
-            conn.commit()
+            if immediate:
+                if conn.in_transaction:
+                    conn.execute("COMMIT;")
+            else:
+                conn.commit()
         except BaseException:
-            conn.rollback()
+            if immediate:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            else:
+                conn.rollback()
             raise
         finally:
             conn.close()
