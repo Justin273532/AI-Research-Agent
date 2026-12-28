@@ -177,6 +177,15 @@ def doctor() -> None:
         "[bold green]READY[/bold green]",
         escape(str(settings.db_path.resolve())),
     )
+    budgets = settings.effective_depth_budgets()
+    table.add_row(
+        "Source Budget Cap",
+        f"[cyan]max {settings.evidentia_max_sources}[/cyan]",
+        (
+            f"quick <= {budgets['quick']}, standard <= {budgets['standard']}, "
+            f"deep <= {budgets['deep']} (EVIDENTIA_MAX_SOURCES)"
+        ),
+    )
     console.print(table)
 
     if not settings.configured_llm_providers():
@@ -195,7 +204,11 @@ def doctor() -> None:
 @app.command()
 def research(
     topic: str = typer.Argument(..., help="Research topic or question to investigate."),
-    depth: str = typer.Option("standard", callback=_validate_research_depth, help="Research depth: quick | standard | deep"),
+    depth: str = typer.Option(
+        "standard",
+        callback=_validate_research_depth,
+        help="Research depth: quick (<=5) | standard (<=10) | deep (<=EVIDENTIA_MAX_SOURCES, default 14)",
+    ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass SQLite cache and force fresh fetches."),
     no_skeptic: bool = typer.Option(False, "--no-skeptic", help="Disable the Adversarial Red-Team Skeptic."),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Save full Markdown dossier to a file."),
@@ -205,6 +218,12 @@ def research(
     if not settings.configured_llm_providers():
         console.print("[bold red]No free LLM API key configured.[/bold red] Run `evidentia doctor` for 1-minute $0 setup.")
         raise typer.Exit(code=1)
+
+    if hasattr(settings, "effective_max_sources"):
+        effective_budget = settings.effective_max_sources(depth)
+        console.print(
+            f"[dim]Depth: {escape(depth)} (up to {effective_budget} sources; cap {settings.evidentia_max_sources})[/dim]"
+        )
 
     pipeline = ResearchPipeline.from_settings(settings)
 
