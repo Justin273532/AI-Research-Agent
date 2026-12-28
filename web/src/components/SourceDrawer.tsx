@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, TriangleAlert } from "lucide-react";
-import { locateQuotes } from "../lib/evidence";
+import { locateQuotes, resolveReceiptProvenance, tokenizeWithSpans } from "../lib/evidence";
 import {
   TIER_LABELS,
   TIER_ORDER,
@@ -151,7 +151,46 @@ function SourceReader({
   const idx = report.sources.findIndex((s) => s.source_id === source.source_id);
   const prev = idx > 0 ? report.sources[idx - 1] : null;
   const next = idx < report.sources.length - 1 ? report.sources[idx + 1] : null;
-  const fullText = source.full_text || source.excerpt || "";
+  const fullText = source.full_text || "";
+  const excerpt = source.excerpt || "";
+
+  const fullTextSpans = useMemo(() => (fullText ? tokenizeWithSpans(fullText) : []), [fullText]);
+  const excerptSpans = useMemo(() => (excerpt ? tokenizeWithSpans(excerpt) : []), [excerpt]);
+
+  const resolvedByClaimId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof resolveReceiptProvenance>>();
+    for (const claim of claims) {
+      map.set(claim.claim_id, resolveReceiptProvenance(claim, source, fullTextSpans, excerptSpans));
+    }
+    return map;
+  }, [claims, source, fullTextSpans, excerptSpans]);
+
+  const fullTextClaims = useMemo(
+    () =>
+      claims.filter((claim) => {
+        const res = resolvedByClaimId.get(claim.claim_id);
+        if (claim.quote_verified) return res?.provenance === "full_text";
+        return Boolean(fullText);
+      }),
+    [claims, resolvedByClaimId, fullText]
+  );
+
+  const excerptClaims = useMemo(
+    () =>
+      claims.filter((claim) => {
+        const res = resolvedByClaimId.get(claim.claim_id);
+        if (claim.quote_verified) return res?.provenance === "excerpt";
+        return !fullText && Boolean(excerpt);
+      }),
+    [claims, resolvedByClaimId, fullText, excerpt]
+  );
+
+  const hasVerifiedExcerptClaims = useMemo(
+    () => claims.some((c) => resolvedByClaimId.get(c.claim_id)?.provenance === "excerpt"),
+    [claims, resolvedByClaimId]
+  );
+  const showFullTextSection = Boolean(fullText);
+  const showExcerptSection = Boolean(excerpt) && (!fullText || hasVerifiedExcerptClaims);
 
   // Bring the selected quote into view; otherwise start at the top of the source
   useEffect(() => {
@@ -162,7 +201,14 @@ function SourceReader({
     else topRef.current?.scrollIntoView({ block: "nearest" });
   }, [source.source_id, selectedClaimId]);
 
-  const located = useMemo(() => new Set(locateQuotes(fullText, claims).map((h) => h.claimId)), [fullText, claims]);
+  const fullLocated = useMemo(
+    () => new Set(showFullTextSection ? locateQuotes(fullText, fullTextClaims).map((h) => h.claimId) : []),
+    [showFullTextSection, fullText, fullTextClaims]
+  );
+  const excerptLocated = useMemo(
+    () => new Set(showExcerptSection ? locateQuotes(excerpt, excerptClaims).map((h) => h.claimId) : []),
+    [showExcerptSection, excerpt, excerptClaims]
+  );
 
   return (
     <div className="space-y-4 anim-panel" ref={topRef}>
@@ -229,6 +275,9 @@ function SourceReader({
           <ul className="space-y-2">
             {claims.map((claim) => {
               const active = claim.claim_id === selectedClaimId;
+              const resolved = resolvedByClaimId.get(claim.claim_id);
+              const inFullText = fullLocated.has(claim.claim_id);
+              const inExcerpt = excerptLocated.has(claim.claim_id);
               return (
                 <li key={claim.claim_id}>
                   <button
@@ -243,18 +292,27 @@ function SourceReader({
                     }
                   >
                     <span className="flex flex-wrap items-center gap-1.5">
-                      {claim.quote_verified ? (
+                      {claim.quote_verified && resolved?.provenance === "full_text" ? (
                         <Badge tone="ok" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
-                          Quote confirmed
+                          Quote confirmed (full text)
+                        </Badge>
+                      ) : claim.quote_verified && resolved?.provenance === "excerpt" ? (
+                        <Badge tone="neutral" icon={<CheckCircle2 size={12} aria-hidden="true" />}>
+                          Quote confirmed (excerpt only)
                         </Badge>
                       ) : (
                         <Badge tone="caution" icon={<TriangleAlert size={12} aria-hidden="true" />}>
                           Needs checking
                         </Badge>
                       )}
-                      {located.has(claim.claim_id) && (
+                      {inFullText && (
                         <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
-                          Highlighted below
+                          Highlighted in full text below
+                        </span>
+                      )}
+                      {!inFullText && inExcerpt && (
+                        <span className="text-xs" style={{ color: "var(--text-subtle)" }}>
+                          Highlighted in search excerpt below
                         </span>
                       )}
                     </span>
@@ -266,6 +324,11 @@ function SourceReader({
                         {claim.verification_note}
                       </span>
                     )}
+                    {claim.quote_verified && resolved?.provenance === "none" && (
+                      <span className="block text-xs" style={{ color: "var(--caution-text)" }}>
+                        Quote text could not be located in the saved source copy.
+                      </span>
+                    )}
                   </button>
                 </li>
               );
@@ -274,27 +337,60 @@ function SourceReader({
         </div>
       )}
 
-      <div className="space-y-1.5">
-        <h3 className="text-sm font-semibold">Text retrieved from the page</h3>
-        <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
-          Highlighted passages are the exact quotes used. Select one to focus its point above.
-        </p>
-        <div
-          ref={textRef}
-          className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
-          style={{ background: "var(--bg)", borderColor: "var(--border)" }}
-        >
-          {fullText ? (
-            <HighlightedText
-              text={fullText}
-              claims={claims}
-              activeClaimId={selectedClaimId}
-              onSelectClaim={(cid) => onSelect(source.source_id, cid)}
-            />
-          ) : (
-            <span style={{ color: "var(--text-muted)" }}>No text was saved for this source.</span>
-          )}
-        </div>
+      <div ref={textRef} className="space-y-4">
+        {showExcerptSection && (
+          <div className="space-y-1.5" data-receipt-section="excerpt">
+            <h3 className="text-sm font-semibold">Search excerpt (partial snippet)</h3>
+            <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
+              {showFullTextSection
+                ? "Highlighted passages below were verified only in the search excerpt, not in the full page text."
+                : "Only a search excerpt was saved for this source; the full page text was not retrieved."}
+            </p>
+            <div
+              className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            >
+              <HighlightedText
+                text={excerpt}
+                claims={excerptClaims}
+                activeClaimId={selectedClaimId}
+                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+              />
+            </div>
+          </div>
+        )}
+
+        {showFullTextSection && (
+          <div className="space-y-1.5" data-receipt-section="full_text">
+            <h3 className="text-sm font-semibold">Full page text</h3>
+            <p className="text-xs" style={{ color: "var(--text-subtle)" }}>
+              Highlighted passages match exact quotes verified in the retrieved page text. Select one to focus its point above.
+            </p>
+            <div
+              className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            >
+              <HighlightedText
+                text={fullText}
+                claims={fullTextClaims}
+                activeClaimId={selectedClaimId}
+                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+              />
+            </div>
+          </div>
+        )}
+
+        {!showFullTextSection && !showExcerptSection && (
+          <div className="space-y-1.5">
+            <h3 className="text-sm font-semibold">Saved source text</h3>
+            <div
+              className="rounded-xl border p-3.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            >
+              <span style={{ color: "var(--text-muted)" }}>No text was saved for this source.</span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
