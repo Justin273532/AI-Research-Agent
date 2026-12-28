@@ -239,17 +239,21 @@ class RetrievalManager:
                 domain = extract_domain(hit.url)
                 tier = classify_authority_tier(hit.url, hit.provider)
                 # Community discovery channels (e.g. Hacker News) linking to an external article
-                # must NEVER supply HN discussion text/snippets as the linked article's evidence
-                # or cache payload; article authority applies only to actually retrieved article text.
+                # must NEVER supply HN submission titles, posting dates, or discussion text as the
+                # linked article's metadata/evidence; article metadata comes only from the article.
                 is_community_linked_external = (
                     (hit.provider or "").strip().lower() == "hackernews"
                     and extract_site_key(hit.url) != "ycombinator.com"
                 )
+                neutral_title = f"Linked article ({domain})"
+                resolved_title = neutral_title if is_community_linked_external else hit.title
                 from_cache = False
                 full_text = ""
-                date_candidates: list[tuple[str | None, DateProvenance | None]] = [
-                    (hit.published_date, hit.date_provenance)
-                ]
+                date_candidates: list[tuple[str | None, DateProvenance | None]] = (
+                    []
+                    if is_community_linked_external
+                    else [(hit.published_date, hit.date_provenance)]
+                )
 
                 if use_cache:
                     try:
@@ -260,6 +264,10 @@ class RetrievalManager:
                         cached_text = (cached_page.get("cleaned_text") or "").strip()
                         if len(cached_text) >= MIN_USABLE_TEXT_CHARS:
                             full_text = cached_text
+                            if is_community_linked_external:
+                                cached_title = (cached_page.get("title") or "").strip()
+                                if cached_title and "://" not in cached_title:
+                                    resolved_title = cached_title
                             date_candidates.append(
                                 (cached_page.get("published_date"), cached_page.get("date_provenance"))
                             )
@@ -289,6 +297,12 @@ class RetrievalManager:
                         except Exception:
                             page = None
                         if page is not None:
+                            if page.title and (
+                                is_community_linked_external
+                                or not (resolved_title or "").strip()
+                                or (resolved_title or "").strip() == hit.url.strip()
+                            ):
+                                resolved_title = page.title
                             date_candidates.append((page.published_date, page.date_provenance))
                             page_text = (page.text or "").strip()
                             if len(page_text) >= MIN_USABLE_TEXT_CHARS and len(page_text) > len(snippet_text):
@@ -301,7 +315,7 @@ class RetrievalManager:
                             await asyncio.to_thread(
                                 self.cache.set_page,
                                 url=hit.url,
-                                title=hit.title,
+                                title=resolved_title,
                                 domain=domain,
                                 authority_tier=tier,
                                 cleaned_text=full_text,
@@ -338,7 +352,7 @@ class RetrievalManager:
                 doc = SourceDocument(
                     source_id=f"S{start_index + rank_idx}",
                     url=hit.url,
-                    title=hit.title,
+                    title=resolved_title,
                     domain=domain,
                     provider=hit.provider,
                     authority_tier=tier,
