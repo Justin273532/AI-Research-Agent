@@ -3,14 +3,15 @@
 Reduces repeated API calls dramatically, keeping EVIDENTIA comfortably inside $0 free tiers.
 
 Cache key contract & legacy policy:
-- Search keys use `SEARCH_CACHE_KEY_VERSION` (`v3::...` SHA-256), isolating lookups from
-  older `v2` rows that could hold pre-provenance Wikipedia extracts in `raw_content`.
-- Page keys use `PAGE_CACHE_KEY_VERSION` (`v3::<canonical_url>`), where `<canonical_url>`
+- Search keys use `SEARCH_CACHE_KEY_VERSION` (`v4::...` SHA-256), isolating lookups from
+  older `v2`/`v3` rows that could hold pre-provenance Wikipedia extracts or Hacker News
+  discussion text attached to linked external URLs.
+- Page keys use `PAGE_CACHE_KEY_VERSION` (`v4::<canonical_url>`), where `<canonical_url>`
   applies conservative resource normalization (scheme/host case, empty root path -> `/`,
   fragment stripping, and removal of explicitly supported ad/campaign tracking parameters)
   while preserving distinct origins (scheme, host, explicit port), path slashes/casing,
   and ordered/repeated/blank query parameters.
-- Legacy unversioned and `v2` cache rows are never read by `v3` lookups and are never
+- Legacy unversioned, `v2`, and `v3` cache rows are never read by `v4` lookups and are never
   destructively migrated or deleted on startup; they expire naturally via TTL
   (`clear(expired_only=True)`) or explicit `clear()`.
 """
@@ -30,8 +31,8 @@ from evidentia.models.schemas import AuthorityTier, DateProvenance, SearchResult
 from evidentia.retrieval.extractor import coerce_date_provenance, normalize_date
 from evidentia.storage.database import Database
 
-SEARCH_CACHE_KEY_VERSION = "v3"
-PAGE_CACHE_KEY_VERSION = "v3"
+SEARCH_CACHE_KEY_VERSION = "v4"
+PAGE_CACHE_KEY_VERSION = "v4"
 
 # Bounded proactive cache expiry housekeeping defaults (no background polling thread).
 DEFAULT_PRUNE_BATCH_SIZE = 100
