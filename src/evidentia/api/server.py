@@ -291,6 +291,7 @@ class LiveRun:
         previous.set()
 
     def summary(self) -> dict[str, Any]:
+        """Return run status summary (`started_at` is Unix epoch seconds)."""
         return {
             "run_id": self.run_id,
             "topic": self.topic,
@@ -625,7 +626,7 @@ def seed_demo_run() -> dict[str, Any]:
 
 
 @app.post("/api/research")
-async def start_research(req: ResearchRequest) -> dict[str, str]:
+async def start_research(req: ResearchRequest) -> dict[str, Any]:
     settings = get_settings()
     if not settings.configured_llm_providers():
         raise HTTPException(
@@ -723,7 +724,7 @@ async def start_research(req: ResearchRequest) -> dict[str, str]:
             _record_cancelled()
 
     live.task.add_done_callback(_on_done)
-    return {"run_id": run_id}
+    return {"run_id": run_id, "started_at": live.started_at}
 
 
 @app.get("/api/research/{run_id}/status")
@@ -784,17 +785,35 @@ async def cancel_research(run_id: str) -> dict[str, str]:
     return {"run_id": run_id, "status": "cancelling"}
 
 
+_MAX_SSE_CURSOR_DIGITS = 20
+_MAX_SSE_FROM_INDEX = 1_000_000_000
+
+
+def _parse_sse_last_event_id(raw_header: str | None) -> int | None:
+    """Parse a strictly non-negative ASCII integer SSE `Last-Event-ID`, ignoring malformed values."""
+    if not raw_header:
+        return None
+    raw = raw_header.strip()
+    if not raw or len(raw) > _MAX_SSE_CURSOR_DIGITS or not raw.isascii() or not raw.isdigit():
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 @app.get("/api/research/{run_id}/stream")
 async def stream_research(
     run_id: str,
     request: Request,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-    from_index: int = Query(default=0, ge=0, alias="from"),
+    from_index: int = Query(default=0, ge=0, le=_MAX_SSE_FROM_INDEX, alias="from"),
 ) -> StreamingResponse:
     """Server-Sent Events stream of live ResearchSteps and conflict alerts.
 
-    Every event carries an `id:` so browsers resume automatically after a dropped connection,
-    and a reload can replay the whole run from the start.
+    Every event carries a 0-based monotonic `id:` so browsers and manual reconnects can
+    resume strictly after the last confirmed cursor via `Last-Event-ID` or `?from=<next_idx>`.
     """
     if not is_valid_identifier(run_id):
         raise HTTPException(status_code=400, detail="Invalid run_id format")
@@ -804,14 +823,9 @@ async def stream_research(
         raise HTTPException(status_code=404, detail="No active stream for this run_id")
 
     start = from_index
-    if last_event_id:
-        raw = last_event_id.strip()
-        if len(raw) <= 20 and raw.isascii() and raw.isdigit():
-            # Invalid or oversized reconnect cursors are ignored, like nonnumeric cursors.
-            try:
-                start = max(start, int(raw) + 1)
-            except ValueError:
-                pass
+    parsed_last_id = _parse_sse_last_event_id(last_event_id)
+    if parsed_last_id is not None:
+        start = max(start, parsed_last_id + 1)
 
     async def event_generator() -> AsyncIterator[str]:
         idx = start

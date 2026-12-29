@@ -209,6 +209,8 @@ export interface RunStatusInfo {
   status: RunStatus;
   error: string | null;
   event_count: number;
+  /** Authoritative run start timestamp in Unix epoch seconds (as returned by the backend). */
+  started_at?: number | null;
 }
 
 export interface HealthStatus {

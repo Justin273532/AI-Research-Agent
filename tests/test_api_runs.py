@@ -465,3 +465,50 @@ async def test_concurrent_health_observation_does_not_mutate_or_fail_under_regis
         for r in health_responses
     )
     server._cancel_housekeeping_timer()
+
+
+def test_sse_cursor_resume_validation_and_started_at_epoch_seconds_contract(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _client(tmp_path, monkeypatch)
+    run = _finished_run("run_cursor2", n_events=4)
+    server._live_runs["run_cursor2"] = run
+    try:
+        # Status reports authoritative started_at in Unix epoch seconds (not milliseconds)
+        status_body = client.get("/api/research/run_cursor2/status").json()
+        assert isinstance(status_body["started_at"], (int, float))
+        assert 1_500_000_000 < status_body["started_at"] < 4_000_000_000
+
+        # `?from=2` skips 0 and 1, emitting only id: 2 and id: 3 + end
+        from2 = client.get("/api/research/run_cursor2/stream?from=2").text
+        assert "id: 0" not in from2 and "id: 1" not in from2
+        assert "id: 2" in from2 and "id: 3" in from2 and "event: end" in from2
+
+        # `Last-Event-ID: 0` skips id: 0 and resumes at id: 1
+        last0 = client.get("/api/research/run_cursor2/stream", headers={"Last-Event-ID": "0"}).text
+        assert "id: 0" not in last0 and "id: 1" in last0 and "id: 3" in last0
+
+        # Combined `?from=1` + `Last-Event-ID: 1` takes max(1, 2) = 2
+        combined_a = client.get("/api/research/run_cursor2/stream?from=1", headers={"Last-Event-ID": "1"}).text
+        assert "id: 0" not in combined_a and "id: 1" not in combined_a and "id: 2" in combined_a
+
+        # Combined `?from=4` + `Last-Event-ID: 0` takes max(4, 1) = 4 -> emits end only, zero duplicates
+        combined_b = client.get("/api/research/run_cursor2/stream?from=4", headers={"Last-Event-ID": "0"}).text
+        assert "id: 0" not in combined_b and "id: 3" not in combined_b and "event: end" in combined_b
+
+        # Non-ASCII digits and oversized/malformed values are rejected by parser directly and over HTTP
+        assert server._parse_sse_last_event_id("١٢٣") is None
+        assert server._parse_sse_last_event_id("9" * 21) is None
+        for bad_header in ("-1", "+2", "abc", "1.5", "9" * 500):
+            resp = client.get(
+                "/api/research/run_cursor2/stream?from=2",
+                headers={"Last-Event-ID": bad_header},
+            )
+            assert resp.status_code == 200
+            assert "id: 1" not in resp.text and "id: 2" in resp.text
+
+        # Invalid `?from` query parameters are rejected with 422
+        for bad_from in ("-1", "abc", str(server._MAX_SSE_FROM_INDEX + 1)):
+            assert client.get(f"/api/research/run_cursor2/stream?from={bad_from}").status_code == 422
+    finally:
+        server._live_runs.pop("run_cursor2", None)

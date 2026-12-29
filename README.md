@@ -229,3 +229,13 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   stages without parsing display strings or double-counting), and authoritative
   `conflicts_updated` snapshots that replace the live conflict list atomically (pruning
   stale IDs, including resetting to zero conflicts after tie-breaker re-arbitration).
+- SSE live streaming (`/api/research/{run_id}/stream`) tags every event with a 0-based
+  monotonic `id:` and accepts both `Last-Event-ID` headers and `?from=<index>` query
+  cursors (taking `max(from, last_event_id + 1)` while safely ignoring malformed/oversized
+  `Last-Event-ID` values and bounding `from`). Manual reconnects resume strictly after the
+  last confirmed event cursor, duplicate or reordered stale events are ignored monotonically,
+  terminal states (`completed`/`failed`/`cancelled`) stay immutable, active runs remain
+  connected while viewing example reports, and page reloads restore the elapsed timer from
+  the authoritative server `started_at` timestamp (documented in Unix epoch seconds and
+  converted to milliseconds on the client). Note that in-memory live runs are not persisted
+  across server process restarts.

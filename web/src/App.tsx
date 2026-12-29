@@ -13,7 +13,15 @@ import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
 import { ACCENT_OPTIONS, resolveDepthBudgetStatus, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
-import { applyProgressEvent, createInitialLiveProgress, type LiveProgressState } from "./lib/live-progress";
+import {
+  applyProgressEvent,
+  connectResumableRunStream,
+  createInitialLiveProgress,
+  getRetryActionForPhase,
+  isTerminalLivePhase,
+  parseEpochSecondsToMs,
+  type LiveProgressState,
+} from "./lib/live-progress";
 import { linkProps, parseRoute, runPath, useRoute } from "./lib/router";
 import { loadCurrentReport, StreamGeneration } from "./lib/run-state";
 import type {
@@ -156,6 +164,8 @@ export default function App() {
   // ---------- Report + live run ----------
   const [report, setReport] = useState<ResearchReport | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
+  const [reloadingReport, setReloadingReport] = useState(false);
+  const reloadingReportRef = useRef(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [live, setLive] = useState<LiveRun | null>(null);
   const streamCleanup = useRef<(() => void) | null>(null);
@@ -208,71 +218,70 @@ export default function App() {
       });
       setSideTab("steps");
 
-      let retriedAfterLoss = false;
-      const subscribe = () =>
-        subscribeResearchStream(runId, {
-          onEvent: (ev) => {
+      streamCleanup.current = connectResumableRunStream({
+        runId,
+        isCurrent,
+        subscribe: subscribeResearchStream,
+        fetchStatus: api.researchStatus,
+        onEvent: (ev, eventId) => {
+          updateLive(runId, (prev) => applyProgressEvent(prev, ev, eventId));
+        },
+        onStartedAt: (startedAtMs) => {
+          updateLive(runId, (prev) =>
+            prev.startedAt === null && !isTerminalLivePhase(prev.phase)
+              ? { ...prev, startedAt: startedAtMs }
+              : prev
+          );
+        },
+        onComplete: async () => {
+          if (!isCurrent()) return;
+          try {
+            if (isRunOnRoute(runId)) await loadReport(runId, isCurrent);
             if (!isCurrent()) return;
-            updateLive(runId, (prev) => applyProgressEvent(prev, ev));
-          },
-          onComplete: async () => {
+            setLive((prev) => (prev?.runId === runId ? null : prev));
+            showToast("Report ready");
+          } catch (err) {
             if (!isCurrent()) return;
-            try {
-              if (isRunOnRoute(runId)) await loadReport(runId, isCurrent);
-              if (!isCurrent()) return;
-              setLive((prev) => (prev?.runId === runId ? null : prev));
-              showToast("Report ready");
-            } catch (err) {
-              if (!isCurrent()) return;
-              updateLive(runId, (prev) => ({
-                ...prev,
-                phase: "failed",
-                error: err instanceof Error ? err.message : "Could not load the finished report.",
-              }));
-            }
-            refreshMetadata();
-          },
-          onError: (msg) => {
-            if (!isCurrent()) return;
-            updateLive(runId, (prev) => ({ ...prev, phase: "failed", error: msg, reconnecting: false }));
-            refreshMetadata();
-          },
-          onCancelled: () => {
-            if (!isCurrent()) return;
-            updateLive(runId, (prev) => ({ ...prev, phase: "cancelled", reconnecting: false }));
-            refreshMetadata();
-          },
-          onLost: async () => {
-            if (!isCurrent()) return;
-            try {
-              const status = await api.researchStatus(runId);
-              if (!isCurrent()) return;
-              if (status.status === "running" && !retriedAfterLoss) {
-                retriedAfterLoss = true;
-                streamCleanup.current = subscribe();
-                return;
-              }
-              if (status.status === "completed") {
-                if (isRunOnRoute(runId)) await loadReport(runId, isCurrent);
-                if (!isCurrent()) return;
-                setLive((prev) => (prev?.runId === runId ? null : prev));
-                refreshMetadata();
-                return;
-              }
-              updateLive(runId, (prev) => ({
-                ...prev,
-                phase: status.status === "cancelled" ? "cancelled" : status.status === "failed" ? "failed" : "lost",
-                error: status.error,
-                reconnecting: false,
-              }));
-            } catch {
-              if (!isCurrent()) return;
-              updateLive(runId, (prev) => ({ ...prev, phase: "lost", reconnecting: false }));
-            }
-          },
-          onConnectionChange: (reconnecting) => { if (isCurrent()) updateLive(runId, (prev) => ({ ...prev, reconnecting })); },
-        });
-      streamCleanup.current = subscribe();
+            updateLive(runId, (prev) =>
+              isTerminalLivePhase(prev.phase)
+                ? prev
+                : {
+                    ...prev,
+                    phase: "completed",
+                    error: err instanceof Error ? err.message : "Could not load the finished report.",
+                    reconnecting: false,
+                  }
+            );
+          }
+          refreshMetadata();
+        },
+        onError: (msg) => {
+          updateLive(runId, (prev) =>
+            isTerminalLivePhase(prev.phase)
+              ? prev
+              : { ...prev, phase: "failed", error: msg, reconnecting: false }
+          );
+          refreshMetadata();
+        },
+        onCancelled: () => {
+          updateLive(runId, (prev) =>
+            isTerminalLivePhase(prev.phase)
+              ? prev
+              : { ...prev, phase: "cancelled", reconnecting: false }
+          );
+          refreshMetadata();
+        },
+        onLost: () => {
+          updateLive(runId, (prev) =>
+            isTerminalLivePhase(prev.phase) ? prev : { ...prev, phase: "lost", reconnecting: false }
+          );
+        },
+        onConnectionChange: (reconnecting) => {
+          updateLive(runId, (prev) =>
+            isTerminalLivePhase(prev.phase) ? prev : { ...prev, reconnecting }
+          );
+        },
+      });
     },
     [loadReport, refreshMetadata, showToast, updateLive]
   );
@@ -299,7 +308,7 @@ export default function App() {
       startingRef.current = true;
       setStarting(true);
       try {
-        const { run_id } = await api.startResearch({
+        const { run_id, started_at } = await api.startResearch({
           topic: clean,
           depth: runOptions.depth,
           use_cache: runOptions.useCache,
@@ -310,7 +319,7 @@ export default function App() {
         setTopic(clean);
         setShowMobileBar(false);
         setMobilePane("report");
-        attachStream(run_id, clean, runOptions, Date.now());
+        attachStream(run_id, clean, runOptions, parseEpochSecondsToMs(started_at) ?? Date.now());
         nav(runPath(run_id));
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : "Could not start research.");
@@ -349,9 +358,37 @@ export default function App() {
                 return;
               }
               setReport(null);
-              attachStream(routeRunId, status.topic || "", options, null);
+              attachStream(
+                routeRunId,
+                status.topic || "",
+                options,
+                parseEpochSecondsToMs(status.started_at)
+              );
             } else if (status.status === "completed") {
-              await loadReport(routeRunId, () => !cancelled);
+              try {
+                await loadReport(routeRunId, () => !cancelled);
+              } catch (loadErr) {
+                if (cancelled) return;
+                const activeOther =
+                  liveRef.current &&
+                  (liveRef.current.phase === "running" || liveRef.current.phase === "cancelling");
+                if (activeOther) {
+                  setReportError(
+                    loadErr instanceof Error ? loadErr.message : "Could not load the finished report."
+                  );
+                } else {
+                  setLive({
+                    runId: routeRunId,
+                    topic: status.topic || "",
+                    ...createInitialLiveProgress(parseEpochSecondsToMs(status.started_at)),
+                    phase: "completed",
+                    error:
+                      loadErr instanceof Error ? loadErr.message : "Could not load the finished report.",
+                    reconnecting: false,
+                    options,
+                  });
+                }
+              }
             } else {
               setReportError(
                 status.status === "cancelled"
@@ -431,13 +468,51 @@ export default function App() {
     }
   }, []);
 
+  const handleRetryReportLoad = useCallback(
+    async (targetRunId: string) => {
+      if (reloadingReportRef.current) return;
+      reloadingReportRef.current = true;
+      setReloadingReport(true);
+      updateLive(targetRunId, (prev) =>
+        prev.phase === "completed" ? { ...prev, error: null } : prev
+      );
+      try {
+        await loadReport(targetRunId, () => isRunOnRoute(targetRunId));
+        setLive((prev) => (prev?.runId === targetRunId ? null : prev));
+        showToast("Report ready");
+        refreshMetadata();
+      } catch (err) {
+        updateLive(targetRunId, (prev) =>
+          prev.phase === "completed"
+            ? {
+                ...prev,
+                error: err instanceof Error ? err.message : "Could not load the finished report.",
+              }
+            : prev
+        );
+      } finally {
+        reloadingReportRef.current = false;
+        setReloadingReport(false);
+      }
+    },
+    [loadReport, refreshMetadata, showToast, updateLive]
+  );
+
   const handleCancel = async () => {
-    if (!live) return;
-    updateLive(live.runId, (prev) => ({ ...prev, phase: "cancelling" }));
+    if (!live || isTerminalLivePhase(live.phase)) return;
+    const targetRunId = live.runId;
+    updateLive(targetRunId, (prev) => (isTerminalLivePhase(prev.phase) ? prev : { ...prev, phase: "cancelling" }));
     try {
-      await api.cancelResearch(live.runId);
+      const res = await api.cancelResearch(targetRunId);
+      if (res.status === "cancelled") {
+        updateLive(targetRunId, (prev) =>
+          isTerminalLivePhase(prev.phase) ? prev : { ...prev, phase: "cancelled", reconnecting: false }
+        );
+      }
     } catch (err) {
-      updateLive(live.runId, (prev) => ({ ...prev, phase: "running" }));
+      updateLive(targetRunId, (prev) =>
+        prev.phase === "cancelling" ? { ...prev, phase: "running" } : prev
+      );
       setErrorMsg(err instanceof Error ? err.message : "Could not stop the research.");
     }
   };
@@ -587,8 +662,15 @@ export default function App() {
           phase={liveForRoute.phase}
           error={liveForRoute.error}
           reconnecting={liveForRoute.reconnecting}
+          retryingReport={reloadingReport}
           onCancel={handleCancel}
-          onRetry={() => startResearch(liveForRoute.topic, liveForRoute.options)}
+          onRetry={() => {
+            if (getRetryActionForPhase(liveForRoute.phase) === "reload_report") {
+              void handleRetryReportLoad(liveForRoute.runId);
+            } else {
+              void startResearch(liveForRoute.topic, liveForRoute.options);
+            }
+          }}
           onEdit={() => {
             setTopic(liveForRoute.topic);
             setLive(null);

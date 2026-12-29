@@ -5,7 +5,7 @@ import { EMPTY_PROGRESS_COUNTERS, type LiveConflict } from "../lib/live-progress
 import type { ProgressCounters, ResearchStep } from "../types";
 import { Badge, Button, Card } from "./ui";
 
-export type LivePhase = "running" | "cancelling" | "failed" | "cancelled" | "lost";
+export type LivePhase = "running" | "cancelling" | "completed" | "failed" | "cancelled" | "lost";
 export type { LiveConflict };
 
 interface RunProgressProps {
@@ -20,6 +20,7 @@ interface RunProgressProps {
   phase: LivePhase;
   error: string | null;
   reconnecting: boolean;
+  retryingReport?: boolean;
   onCancel: () => void;
   onRetry: () => void;
   onEdit: () => void;
@@ -37,6 +38,7 @@ export function RunProgress({
   phase,
   error,
   reconnecting,
+  retryingReport = false,
   onCancel,
   onRetry,
   onEdit,
@@ -62,7 +64,7 @@ export function RunProgress({
     { label: "Disagreements", value: counters.conflicts },
   ];
 
-  const finished = phase === "failed" || phase === "cancelled" || phase === "lost";
+  const finished = phase === "completed" || phase === "failed" || phase === "cancelled" || phase === "lost";
 
   return (
     <article aria-labelledby="live-title" className="anim-view max-w-[72ch] space-y-5">
@@ -76,12 +78,13 @@ export function RunProgress({
         <div className="flex flex-wrap items-center justify-between gap-2">
           {phase === "running" && <Badge tone="accent">Researching</Badge>}
           {phase === "cancelling" && <Badge tone="neutral">Stopping…</Badge>}
+          {phase === "completed" && <Badge tone="ok">Finished</Badge>}
           {phase === "cancelled" && <Badge tone="neutral">Cancelled</Badge>}
           {phase === "failed" && <Badge tone="danger">Research failed</Badge>}
           {phase === "lost" && <Badge tone="caution">Connection lost</Badge>}
-          {startedAt && (
+          {startedAt !== null && (
             <span className="text-sm tabular-nums" style={{ color: "var(--text-muted)" }}>
-              {formatDuration(now - startedAt)}
+              {formatDuration(Math.max(0, now - startedAt))}
             </span>
           )}
         </div>
@@ -110,6 +113,20 @@ export function RunProgress({
           </p>
         )}
 
+        {phase === "completed" && (
+          <div
+            className="rounded-lg border p-3 text-sm space-y-1"
+            style={{
+              background: "var(--caution-bg)",
+              borderColor: "var(--caution-border)",
+              color: "var(--caution-text)",
+            }}
+          >
+            <p className="font-semibold">Research finished and your report was saved, but it couldn't be loaded yet.</p>
+            {error && <p className="break-words whitespace-pre-line">{error}</p>}
+            <p>Reloading fetches the saved report only and will not run new searches or AI calls.</p>
+          </div>
+        )}
         {phase === "failed" && (
           <div className="rounded-lg border p-3 text-sm space-y-1" style={{ background: "var(--danger-bg)", borderColor: "var(--danger-border)", color: "var(--danger-text)" }}>
             <p className="font-semibold">The research couldn't be completed.</p>
@@ -143,7 +160,10 @@ export function RunProgress({
 
         <ol className="space-y-1.5" aria-label="Progress">
           {STAGE_ORDER.map((s, idx) => {
-            const done = idx < currentIdx || (finished && seen.has(s) && idx !== currentIdx);
+            const done =
+              phase === "completed"
+                ? seen.has(s) || idx <= currentIdx
+                : idx < currentIdx || (finished && seen.has(s) && idx !== currentIdx);
             const skipped = idx < currentIdx && !seen.has(s);
             const current = idx === currentIdx && active;
             const failedHere = idx === currentIdx && phase === "failed";
@@ -194,9 +214,20 @@ export function RunProgress({
             </Button>
           ) : (
             <>
-              <Button variant="primary" icon={<RotateCcw size={15} aria-hidden="true" />} onClick={onRetry}>
-                Try again
-              </Button>
+              {phase === "completed" ? (
+                <Button
+                  variant="primary"
+                  icon={<RotateCcw size={15} aria-hidden="true" />}
+                  onClick={onRetry}
+                  disabled={retryingReport}
+                >
+                  {retryingReport ? "Loading report…" : "Load saved report"}
+                </Button>
+              ) : (
+                <Button variant="primary" icon={<RotateCcw size={15} aria-hidden="true" />} onClick={onRetry}>
+                  Try again
+                </Button>
+              )}
               <Button icon={<PencilLine size={15} aria-hidden="true" />} onClick={onEdit}>
                 Edit question
               </Button>
