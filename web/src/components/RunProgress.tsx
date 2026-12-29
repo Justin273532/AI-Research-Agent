@@ -79,9 +79,9 @@ export function RunProgress({
           {phase === "cancelled" && <Badge tone="neutral">Cancelled</Badge>}
           {phase === "failed" && <Badge tone="danger">Research failed</Badge>}
           {phase === "lost" && <Badge tone="caution">Connection lost</Badge>}
-          {startedAt && (
+          {startedAt !== null && (
             <span className="text-sm tabular-nums" style={{ color: "var(--text-muted)" }}>
-              {formatDuration(now - startedAt)}
+              {formatDuration(Math.max(0, now - startedAt))}
             </span>
           )}
         </div>
