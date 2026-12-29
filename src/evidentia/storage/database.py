@@ -243,9 +243,17 @@ class Database:
         self._record_warnings(self._restrict_database_files())
 
     @contextmanager
-    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    def connect(
+        self,
+        *,
+        immediate: bool = False,
+        read_transaction: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
+        if immediate and read_transaction:
+            raise ValueError("immediate and read_transaction cannot both be True")
         self._ensure_private_storage()
-        if immediate:
+        explicit_tx = immediate or read_transaction
+        if explicit_tx:
             conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
         else:
             conn = sqlite3.connect(self.db_path, timeout=15.0)
@@ -256,14 +264,16 @@ class Database:
             conn.execute("PRAGMA foreign_keys=ON;")
             if immediate:
                 conn.execute("BEGIN IMMEDIATE;")
+            elif read_transaction:
+                conn.execute("BEGIN DEFERRED;")
             yield conn
-            if immediate:
+            if explicit_tx:
                 if conn.in_transaction:
                     conn.execute("COMMIT;")
             else:
                 conn.commit()
         except BaseException:
-            if immediate:
+            if explicit_tx:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
             else:
