@@ -102,6 +102,7 @@ const STREAM_EVENT_TYPES = [
   "run_error",
   "run_cancelled",
 ];
+const STREAM_EVENT_TYPE_SET = new Set(STREAM_EVENT_TYPES);
 const MAX_RECONNECT_ATTEMPTS = 8;
 const SSE_EVENT_ID_RE = /^\d{1,20}$/;
 
@@ -112,6 +113,67 @@ export function parseSseEventId(raw: unknown): number | null {
   if (!SSE_EVENT_ID_RE.test(trimmed)) return null;
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Validate a parsed SSE JSON payload before accepting it or advancing the monotonic cursor.
+ *
+ * - Rejects non-object payloads (`null`, primitives, arrays) and missing/unknown `event_type`.
+ * - Rejects mismatched `run_id`; when a frame carries a cursor (`hasCursor`), a matching `run_id`
+ *   plus string `stage` and `message` are required so malformed or cross-run frames never advance
+ *   the cursor and cause valid events to be skipped.
+ */
+export function parseValidProgressEvent(
+  raw: unknown,
+  expectedRunId: string,
+  options?: { hasCursor?: boolean; expectedEventType?: string }
+): ProgressEvent | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.event_type !== "string" || !STREAM_EVENT_TYPE_SET.has(obj.event_type)) {
+    return null;
+  }
+  if (options?.expectedEventType && obj.event_type !== options.expectedEventType) {
+    return null;
+  }
+  const hasCursor = Boolean(options?.hasCursor);
+  if (obj.run_id !== undefined) {
+    if (typeof obj.run_id !== "string" || obj.run_id !== expectedRunId) {
+      return null;
+    }
+  } else if (hasCursor) {
+    return null;
+  }
+  if (obj.stage !== undefined) {
+    if (typeof obj.stage !== "string") return null;
+  } else if (hasCursor) {
+    return null;
+  }
+  if (obj.message !== undefined) {
+    if (typeof obj.message !== "string") return null;
+  } else if (hasCursor) {
+    return null;
+  }
+  if (obj.timestamp !== undefined && typeof obj.timestamp !== "string") {
+    return null;
+  }
+  if (
+    obj.payload !== undefined &&
+    obj.payload !== null &&
+    (typeof obj.payload !== "object" || Array.isArray(obj.payload))
+  ) {
+    return null;
+  }
+  if (
+    obj.step !== undefined &&
+    obj.step !== null &&
+    (typeof obj.step !== "object" || Array.isArray(obj.step))
+  ) {
+    return null;
+  }
+  return obj as unknown as ProgressEvent;
 }
 
 /**
@@ -142,30 +204,37 @@ export function subscribeResearchStream(
     fn();
   };
 
-  const forward = (e: MessageEvent) => {
+  const forward = (expectedEventType: string) => (e: MessageEvent) => {
     if (settled) return;
-    failures = 0;
-    handlers.onConnectionChange?.(false);
     const eventId = parseSseEventId(e.lastEventId);
     if (eventId !== null && eventId <= lastConfirmedId) {
       return;
     }
-    let parsed: ProgressEvent;
+    let rawParsed: unknown;
     try {
-      parsed = JSON.parse(e.data) as ProgressEvent;
+      rawParsed = JSON.parse(e.data);
     } catch {
       return;
     }
+    const parsed = parseValidProgressEvent(rawParsed, runId, {
+      hasCursor: eventId !== null,
+      expectedEventType,
+    });
+    if (!parsed) {
+      return;
+    }
+    failures = 0;
+    handlers.onConnectionChange?.(false);
     if (eventId !== null) {
       lastConfirmedId = eventId;
     }
     handlers.onEvent(parsed, eventId);
     if (parsed.event_type === "run_complete") settle(handlers.onComplete);
-    else if (parsed.event_type === "run_error") settle(() => handlers.onError(parsed.message));
+    else if (parsed.event_type === "run_error") settle(() => handlers.onError(parsed.message || "Research failed."));
     else if (parsed.event_type === "run_cancelled") settle(handlers.onCancelled);
   };
 
-  for (const type of STREAM_EVENT_TYPES) es.addEventListener(type, forward as EventListener);
+  for (const type of STREAM_EVENT_TYPES) es.addEventListener(type, forward(type) as EventListener);
 
   es.addEventListener("end", (e) => {
     if (settled) return;
@@ -173,8 +242,13 @@ export function subscribeResearchStream(
     let error: string | null = null;
     try {
       const data = JSON.parse((e as MessageEvent).data || "{}");
-      status = data.status || status;
-      error = data.error || null;
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        if (typeof data.run_id === "string" && data.run_id !== runId) {
+          return;
+        }
+        if (typeof data.status === "string" && data.status) status = data.status;
+        if (typeof data.error === "string" && data.error) error = data.error;
+      }
     } catch {
       // default to completed
     }
