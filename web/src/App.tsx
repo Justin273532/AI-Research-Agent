@@ -17,6 +17,7 @@ import {
   applyProgressEvent,
   connectResumableRunStream,
   createInitialLiveProgress,
+  getRetryActionForPhase,
   isTerminalLivePhase,
   parseEpochSecondsToMs,
   type LiveProgressState,
@@ -163,6 +164,8 @@ export default function App() {
   // ---------- Report + live run ----------
   const [report, setReport] = useState<ResearchReport | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
+  const [reloadingReport, setReloadingReport] = useState(false);
+  const reloadingReportRef = useRef(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [live, setLive] = useState<LiveRun | null>(null);
   const streamCleanup = useRef<(() => void) | null>(null);
@@ -244,7 +247,7 @@ export default function App() {
                 ? prev
                 : {
                     ...prev,
-                    phase: "failed",
+                    phase: "completed",
                     error: err instanceof Error ? err.message : "Could not load the finished report.",
                     reconnecting: false,
                   }
@@ -362,7 +365,30 @@ export default function App() {
                 parseEpochSecondsToMs(status.started_at)
               );
             } else if (status.status === "completed") {
-              await loadReport(routeRunId, () => !cancelled);
+              try {
+                await loadReport(routeRunId, () => !cancelled);
+              } catch (loadErr) {
+                if (cancelled) return;
+                const activeOther =
+                  liveRef.current &&
+                  (liveRef.current.phase === "running" || liveRef.current.phase === "cancelling");
+                if (activeOther) {
+                  setReportError(
+                    loadErr instanceof Error ? loadErr.message : "Could not load the finished report."
+                  );
+                } else {
+                  setLive({
+                    runId: routeRunId,
+                    topic: status.topic || "",
+                    ...createInitialLiveProgress(parseEpochSecondsToMs(status.started_at)),
+                    phase: "completed",
+                    error:
+                      loadErr instanceof Error ? loadErr.message : "Could not load the finished report.",
+                    reconnecting: false,
+                    options,
+                  });
+                }
+              }
             } else {
               setReportError(
                 status.status === "cancelled"
@@ -441,6 +467,36 @@ export default function App() {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   }, []);
+
+  const handleRetryReportLoad = useCallback(
+    async (targetRunId: string) => {
+      if (reloadingReportRef.current) return;
+      reloadingReportRef.current = true;
+      setReloadingReport(true);
+      updateLive(targetRunId, (prev) =>
+        prev.phase === "completed" ? { ...prev, error: null } : prev
+      );
+      try {
+        await loadReport(targetRunId, () => isRunOnRoute(targetRunId));
+        setLive((prev) => (prev?.runId === targetRunId ? null : prev));
+        showToast("Report ready");
+        refreshMetadata();
+      } catch (err) {
+        updateLive(targetRunId, (prev) =>
+          prev.phase === "completed"
+            ? {
+                ...prev,
+                error: err instanceof Error ? err.message : "Could not load the finished report.",
+              }
+            : prev
+        );
+      } finally {
+        reloadingReportRef.current = false;
+        setReloadingReport(false);
+      }
+    },
+    [loadReport, refreshMetadata, showToast, updateLive]
+  );
 
   const handleCancel = async () => {
     if (!live || isTerminalLivePhase(live.phase)) return;
@@ -606,8 +662,15 @@ export default function App() {
           phase={liveForRoute.phase}
           error={liveForRoute.error}
           reconnecting={liveForRoute.reconnecting}
+          retryingReport={reloadingReport}
           onCancel={handleCancel}
-          onRetry={() => startResearch(liveForRoute.topic, liveForRoute.options)}
+          onRetry={() => {
+            if (getRetryActionForPhase(liveForRoute.phase) === "reload_report") {
+              void handleRetryReportLoad(liveForRoute.runId);
+            } else {
+              void startResearch(liveForRoute.topic, liveForRoute.options);
+            }
+          }}
           onEdit={() => {
             setTopic(liveForRoute.topic);
             setLive(null);
