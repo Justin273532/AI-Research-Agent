@@ -17,6 +17,7 @@ import {
   resolveEvidenceMapColors,
   resolveInitialMapSelection,
   resolvePerReportMapState,
+  syncSavedMapSelection,
 } from "../src/lib/evidence-map.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -550,6 +551,86 @@ test("EvidenceGraphView wires controlled onNodesChange, persists deselection acr
       captured[1].nodes.some((n) => n.selected === true),
       false
     );
+  } finally {
+    delete globalThis.__EVIDENCE_MAP_CAPTURED__;
+  }
+});
+
+test("syncSavedMapSelection keeps Map and Source Drawer claim selection in sync without clearing on tab switch", async () => {
+  const captured = [];
+  const { EvidenceGraphView } = await loadBundledEvidenceGraphViewWithStub(captured);
+  const reportA = makeSyntheticReport("run_alpha", "Alpha");
+  const viewportA = { x: -120, y: 24, zoom: 1.15 };
+
+  try {
+    // 1. User selects C1 in Map (saving viewport + selectedNodeId: "C1") -> Sources opens
+    let savedMapState = {
+      runId: "run_alpha",
+      filter: "disagreements",
+      viewport: viewportA,
+      selectedNodeId: "C1",
+    };
+
+    // 2. User selects C2 explicitly in Source Drawer -> saved map state updates to C2 while keeping viewport & filter
+    savedMapState = syncSavedMapSelection(savedMapState, "run_alpha", "C2");
+    assert.deepEqual(savedMapState, {
+      runId: "run_alpha",
+      filter: "disagreements",
+      viewport: viewportA,
+      selectedNodeId: "C2",
+    });
+
+    // Returning to Map renders C2 selected (not stale C1) and keeps the saved viewport
+    const resolvedAfterSelect = resolvePerReportMapState(savedMapState, "run_alpha");
+    renderToStaticMarkup(
+      React.createElement(EvidenceGraphView, {
+        report: reportA,
+        theme: "dark",
+        accent: "blue",
+        selectedClaimId: "C2",
+        initialFilter: resolvedAfterSelect.filter,
+        initialViewport: resolvedAfterSelect.viewport,
+        initialSelectedNodeId: resolvedAfterSelect.selectedNodeId,
+        onSelectSource: () => {},
+      })
+    );
+    assert.equal(captured[0].nodes.find((n) => n.id === "C2").selected, true);
+    assert.equal(captured[0].nodes.find((n) => n.id === "C1").selected, false);
+    assert.deepEqual(captured[0].defaultViewport, viewportA);
+
+    // 3. User toggles off C2 in Source Drawer (explicit null) -> saved map state updates to null
+    savedMapState = syncSavedMapSelection(savedMapState, "run_alpha", null);
+    assert.equal(savedMapState.selectedNodeId, null);
+    const resolvedAfterDeselect = resolvePerReportMapState(savedMapState, "run_alpha");
+    renderToStaticMarkup(
+      React.createElement(EvidenceGraphView, {
+        report: reportA,
+        theme: "dark",
+        accent: "blue",
+        selectedClaimId: null,
+        initialFilter: resolvedAfterDeselect.filter,
+        initialViewport: resolvedAfterDeselect.viewport,
+        initialSelectedNodeId: resolvedAfterDeselect.selectedNodeId,
+        onSelectSource: () => {},
+      })
+    );
+    assert.equal(
+      captured[1].nodes.some((n) => n.selected === true),
+      false
+    );
+
+    // 4. Plain source list browse / tab switch (claimId === undefined) preserves existing Map selection
+    savedMapState = { ...savedMapState, selectedNodeId: "C2" };
+    assert.deepEqual(syncSavedMapSelection(savedMapState, "run_alpha", undefined), savedMapState);
+
+    // 5. Explicit claim selection on a different run_id never carries over the prior run's viewport/filter
+    const syncedForBeta = syncSavedMapSelection(savedMapState, "run_beta", "C1");
+    assert.deepEqual(syncedForBeta, {
+      runId: "run_beta",
+      filter: "all",
+      viewport: null,
+      selectedNodeId: "C1",
+    });
   } finally {
     delete globalThis.__EVIDENCE_MAP_CAPTURED__;
   }
