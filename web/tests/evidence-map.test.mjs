@@ -7,6 +7,7 @@ import esbuild from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  applySelectionNodeChanges,
   areEvidenceMapColorsEqual,
   buildEvidenceMapElements,
   buildEvidenceMapInstanceKey,
@@ -14,6 +15,7 @@ import {
   EVIDENCE_MAP_ACCENT_TOKENS,
   EVIDENCE_MAP_THEME_TOKENS,
   resolveEvidenceMapColors,
+  resolveInitialMapSelection,
   resolvePerReportMapState,
 } from "../src/lib/evidence-map.ts";
 
@@ -328,24 +330,42 @@ test("per-report instance key and view state reset across reports while retainin
   assert.notEqual(keyA, buildEvidenceMapInstanceKey("run_alpha", false, "disagreements"));
   assert.notEqual(keyA, buildEvidenceMapInstanceKey("run_alpha", true, "all"));
 
-  // 2. Saved map viewport/filter is retained for the same run_id and cleared on another run_id
+  // 2. Saved map viewport/filter/selection is retained for the same run_id and cleared on another run_id
   const savedForAlpha = {
     runId: "run_alpha",
     filter: "disagreements",
     viewport: { x: -210, y: -45, zoom: 1.3 },
+    selectedNodeId: "C2",
   };
   assert.deepEqual(resolvePerReportMapState(savedForAlpha, "run_alpha"), {
     filter: "disagreements",
     viewport: { x: -210, y: -45, zoom: 1.3 },
+    selectedNodeId: "C2",
   });
   assert.deepEqual(resolvePerReportMapState(savedForAlpha, "run_beta"), {
     filter: "all",
     viewport: null,
+    selectedNodeId: undefined,
   });
   assert.deepEqual(resolvePerReportMapState(savedForAlpha, null), {
     filter: "all",
     viewport: null,
+    selectedNodeId: undefined,
   });
+
+  // Explicit deselection (null) is preserved across Map -> Sources -> Map and does not revert to old selectedClaimId
+  const validClaims = new Set(["C1", "C2"]);
+  const deselectedForAlpha = {
+    runId: "run_alpha",
+    filter: "all",
+    viewport: { x: -40, y: 12, zoom: 1.1 },
+    selectedNodeId: null,
+  };
+  const resolvedDeselected = resolvePerReportMapState(deselectedForAlpha, "run_alpha");
+  assert.equal(resolvedDeselected.selectedNodeId, null);
+  assert.equal(resolveInitialMapSelection(resolvedDeselected.selectedNodeId, "C1", validClaims), null);
+  assert.equal(resolveInitialMapSelection("C2", "C1", validClaims), "C2");
+  assert.equal(resolveInitialMapSelection(undefined, "C1", validClaims), "C1");
 
   // 3. Report B does not inherit Report A's selected claim even when both reports use claim_id "C1"
   const reportB = makeSyntheticReport("run_beta", "Beta");
@@ -416,6 +436,125 @@ test("EvidenceGraphView renders synchronized theme/accent props and retains vs r
   }
 });
 
+test("applySelectionNodeChanges handles keyboard selection, switching, pane deselection, and ignores layout changes", () => {
+  const validClaims = new Set(["C1", "C2"]);
+
+  // Select via keyboard/pointer
+  assert.equal(
+    applySelectionNodeChanges(null, [{ type: "select", id: "C2", selected: true }], validClaims),
+    "C2"
+  );
+  // Switch selection in either order inside the same change batch
+  assert.equal(
+    applySelectionNodeChanges(
+      "C1",
+      [
+        { type: "select", id: "C1", selected: false },
+        { type: "select", id: "C2", selected: true },
+      ],
+      validClaims
+    ),
+    "C2"
+  );
+  assert.equal(
+    applySelectionNodeChanges(
+      "C1",
+      [
+        { type: "select", id: "C2", selected: true },
+        { type: "select", id: "C1", selected: false },
+      ],
+      validClaims
+    ),
+    "C2"
+  );
+  // Deselect on empty canvas click / keyboard deselect
+  assert.equal(
+    applySelectionNodeChanges("C2", [{ type: "select", id: "C2", selected: false }], validClaims),
+    null
+  );
+  // Non-selection changes and non-claim nodes leave selection untouched
+  assert.equal(
+    applySelectionNodeChanges(
+      "C1",
+      [
+        { type: "dimensions", id: "C1" },
+        { type: "position", id: "C1" },
+        { type: "remove", id: "C1" },
+        { type: "select", id: "cluster-0", selected: true },
+      ],
+      validClaims
+    ),
+    "C1"
+  );
+});
+
+test("EvidenceGraphView wires controlled onNodesChange, persists deselection across tab switches, and opens Source Drawer on click", async () => {
+  const captured = [];
+  const { EvidenceGraphView } = await loadBundledEvidenceGraphViewWithStub(captured);
+  const reportA = makeSyntheticReport("run_alpha", "Alpha");
+  const savedStates = [];
+  const openedSources = [];
+
+  try {
+    renderToStaticMarkup(
+      React.createElement(EvidenceGraphView, {
+        report: reportA,
+        theme: "dark",
+        accent: "blue",
+        selectedClaimId: "C1",
+        initialFilter: "all",
+        initialViewport: { x: -50, y: 10, zoom: 1.05 },
+        onViewStateChange: (next) => savedStates.push(next),
+        onSelectSource: (sid, cid) => openedSources.push([sid, cid]),
+      })
+    );
+
+    const flowProps = captured[0];
+    assert.equal(typeof flowProps.onNodesChange, "function");
+    assert.equal(typeof flowProps.onPaneClick, "function");
+    assert.equal(typeof flowProps.onNodeClick, "function");
+    assert.equal(flowProps.nodes.find((n) => n.id === "C1").selected, true);
+
+    // Keyboard select C2 via controlled onNodesChange persists selectedNodeId: "C2"
+    flowProps.onNodesChange([
+      { type: "select", id: "C1", selected: false },
+      { type: "select", id: "C2", selected: true },
+    ]);
+    assert.equal(savedStates.at(-1).runId, "run_alpha");
+    assert.equal(savedStates.at(-1).selectedNodeId, "C2");
+
+    // Canvas deselection via onNodesChange persists explicit selectedNodeId: null
+    flowProps.onNodesChange([{ type: "select", id: "C1", selected: false }]);
+    assert.equal(savedStates.at(-1).runId, "run_alpha");
+    assert.equal(savedStates.at(-1).selectedNodeId, null);
+
+    // Clicking a claim node still opens Source Drawer and persists that claim selection
+    flowProps.onNodeClick({}, { id: "C2" });
+    assert.deepEqual(openedSources, [["S2", "C2"]]);
+    assert.equal(savedStates.at(-1).selectedNodeId, "C2");
+
+    // Re-mounting after Map -> Sources -> Map with explicit initialSelectedNodeId: null does NOT revive stale selectedClaimId "C1"
+    renderToStaticMarkup(
+      React.createElement(EvidenceGraphView, {
+        report: reportA,
+        theme: "dark",
+        accent: "blue",
+        selectedClaimId: "C1",
+        initialFilter: "all",
+        initialViewport: { x: -50, y: 10, zoom: 1.05 },
+        initialSelectedNodeId: null,
+        onSelectSource: () => {},
+      })
+    );
+    assert.equal(
+      captured[1].nodes.some((n) => n.selected === true),
+      false
+    );
+  } finally {
+    delete globalThis.__EVIDENCE_MAP_CAPTURED__;
+  }
+});
+
 test("packaged static bundle includes synchronized Evidence Map theme/accent tokens and per-report keying", () => {
   const assetsDir = path.join(repoDir, "src", "evidentia", "api", "static", "assets");
   const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
@@ -425,4 +564,5 @@ test("packaged static bundle includes synchronized Evidence Map theme/accent tok
   assert.match(combined, /#1A1C21/);
   assert.match(combined, /colorMode/);
   assert.match(combined, /onMoveEnd/);
+  assert.match(combined, /onNodesChange/);
 });
