@@ -478,6 +478,9 @@ export default function App() {
 
   const handleOpenSource = useCallback((sourceId: string, claimId?: string) => {
     setSelection({ sourceId, claimId: claimId || null });
+    if (claimId && savedMapStateRef.current) {
+      savedMapStateRef.current = { ...savedMapStateRef.current, selectedNodeId: claimId };
+    }
     setSideTab("sources");
     if (!isDesktop()) {
       setMobilePane("sources");
@@ -667,6 +670,7 @@ export default function App() {
           selectedClaimId={selection.claimId}
           initialFilter={savedMapState.filter}
           initialViewport={savedMapState.viewport}
+          initialSelectedNodeId={savedMapState.selectedNodeId}
           onViewStateChange={(next) => {
             savedMapStateRef.current = next;
           }}

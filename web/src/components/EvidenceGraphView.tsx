@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { Background, Controls, ReactFlow } from "@xyflow/react";
 import { Maximize2, Minimize2 } from "lucide-react";
 import {
+  applySelectionNodeChanges,
   areEvidenceMapColorsEqual,
   buildEvidenceMapElements,
   buildEvidenceMapInstanceKey,
   DEFAULT_EVIDENCE_MAP_VIEWPORT,
   resolveEvidenceMapColors,
+  resolveInitialMapSelection,
   type EvidenceMapColors,
   type EvidenceMapFilter,
   type EvidenceMapViewport,
@@ -23,6 +25,7 @@ interface EvidenceGraphViewProps {
   selectedClaimId?: string | null;
   initialFilter?: EvidenceMapFilter;
   initialViewport?: EvidenceMapViewport | null;
+  initialSelectedNodeId?: string | null;
   onViewStateChange?: (state: PerReportMapViewState) => void;
   onSelectSource: (sourceId: string, highlightClaimId?: string) => void;
 }
@@ -48,6 +51,7 @@ export function EvidenceGraphView({
   selectedClaimId = null,
   initialFilter = "all",
   initialViewport = null,
+  initialSelectedNodeId,
   onViewStateChange,
   onSelectSource,
 }: EvidenceGraphViewProps) {
@@ -62,8 +66,8 @@ export function EvidenceGraphView({
   const [filter, setFilter] = useState<EvidenceMapFilter>(initialFilter);
   const [fullscreen, setFullscreen] = useState(false);
   const [panelViewport, setPanelViewport] = useState<EvidenceMapViewport | null>(initialViewport);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
-    selectedClaimId && claimIdSet.has(selectedClaimId) ? selectedClaimId : null
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() =>
+    resolveInitialMapSelection(initialSelectedNodeId, selectedClaimId, claimIdSet)
   );
 
   // Reset graph filter, fullscreen, viewport, and node selection synchronously on report switch
@@ -149,11 +153,38 @@ export function EvidenceGraphView({
   const fitAll = fullscreen || (!hasSavedPanelViewport && columnCount <= 1);
   const flowKey = buildEvidenceMapInstanceKey(report.run_id, fullscreen, filter);
 
+  const persistViewState = (
+    nextFilter: EvidenceMapFilter,
+    nextViewport: EvidenceMapViewport | null,
+    nextSelectedNodeId: string | null
+  ) => {
+    onViewStateChange?.({
+      runId: report.run_id,
+      filter: nextFilter,
+      viewport: nextViewport,
+      selectedNodeId: nextSelectedNodeId,
+    });
+  };
+
+  const commitSelection = (nextSelectedNodeId: string | null) => {
+    setSelectedNodeId(nextSelectedNodeId);
+    persistViewState(filter, panelViewport, nextSelectedNodeId);
+  };
+
   const handleFilterChange = (nextFilter: EvidenceMapFilter) => {
     if (nextFilter === filter) return;
+    const filteredElements = buildEvidenceMapElements({
+      report,
+      filter: nextFilter,
+      colors,
+      selectedNodeId,
+    });
+    const nextSelected =
+      selectedNodeId && filteredElements.nodes.some((n) => n.id === selectedNodeId) ? selectedNodeId : null;
     setFilter(nextFilter);
     setPanelViewport(null);
-    onViewStateChange?.({ runId: report.run_id, filter: nextFilter, viewport: null });
+    setSelectedNodeId(nextSelected);
+    persistViewState(nextFilter, null, nextSelected);
   };
 
   const canvas = (
@@ -177,19 +208,26 @@ export function EvidenceGraphView({
         minZoom={0.2}
         nodesConnectable={false}
         proOptions={{ hideAttribution: false }}
+        onNodesChange={(changes) => {
+          const nextSelected = applySelectionNodeChanges(selectedNodeId, changes, claimIdSet);
+          if (nextSelected !== selectedNodeId) {
+            commitSelection(nextSelected);
+          }
+        }}
+        onPaneClick={() => {
+          if (selectedNodeId !== null) {
+            commitSelection(null);
+          }
+        }}
         onMoveEnd={(_, nextViewport) => {
           if (fullscreen) return;
           setPanelViewport(nextViewport);
-          onViewStateChange?.({ runId: report.run_id, filter, viewport: nextViewport });
-        }}
-        onSelectionChange={({ nodes: selectedNodes }) => {
-          const nextId = selectedNodes.find((n) => claimIdSet.has(n.id))?.id ?? null;
-          setSelectedNodeId((prev) => (prev === nextId ? prev : nextId));
+          persistViewState(filter, nextViewport, selectedNodeId);
         }}
         onNodeClick={(_, node) => {
           const claim = report.evidence_graph.claims.find((cl) => cl.claim_id === node.id);
           if (claim) {
-            setSelectedNodeId(claim.claim_id);
+            commitSelection(claim.claim_id);
             setFullscreen(false);
             onSelectSource(claim.source_id, claim.claim_id);
           }
