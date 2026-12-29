@@ -141,6 +141,26 @@ export interface RunSummary {
   conflicts_count: number;
 }
 
+export interface RunHistoryPage {
+  items: RunSummary[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_count: number;
+  matching_count: number;
+  limit: number;
+  query: string;
+}
+
+export interface RunHistoryPage {
+  items: RunSummary[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_count: number;
+  matching_count: number;
+  limit: number;
+  query: string;
+}
+
 export interface ProgressCounters {
   searches: number;
   sources: number;

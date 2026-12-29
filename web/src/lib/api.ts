@@ -4,6 +4,7 @@ import type {
   HealthStatus,
   ProgressEvent,
   ResearchReport,
+  RunHistoryPage,
   RunStatusInfo,
   RunSummary,
 } from "../types";
@@ -26,7 +27,15 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...init,
       headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     });
-  } catch {
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "name" in err &&
+      (err as { name?: unknown }).name === "AbortError"
+    ) {
+      throw err;
+    }
     throw new ApiError(NETWORK_ERROR, 0);
   }
   if (!res.ok) {
@@ -49,6 +58,18 @@ export const api = {
   health: () => apiFetch<HealthStatus>("/api/health"),
   seedDemo: () => apiFetch<{ run_id: string; report: ResearchReport }>("/api/demo/seed", { method: "POST" }),
   listRuns: (limit = 200) => apiFetch<RunSummary[]>(`/api/runs?limit=${limit}`),
+  listHistory: (
+    params?: { limit?: number; q?: string; cursor?: string | null },
+    signal?: AbortSignal
+  ) => {
+    const qs = new URLSearchParams();
+    if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
+    const trimmed = params?.q?.trim();
+    if (trimmed) qs.set("q", trimmed);
+    if (params?.cursor) qs.set("cursor", params.cursor);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<RunHistoryPage>(`/api/history${suffix}`, signal ? { signal } : undefined);
+  },
   getRun: (runId: string) => apiFetch<ResearchReport>(`/api/runs/${encodeURIComponent(runId)}`),
   deleteRun: (runId: string) =>
     apiFetch<{ run_id: string; deleted: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" }),

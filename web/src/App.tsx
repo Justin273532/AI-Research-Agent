@@ -132,12 +132,12 @@ export default function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthError, setHealthError] = useState(false);
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [runsLoading, setRunsLoading] = useState(true);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [benchmarks, setBenchmarks] = useState<BenchmarkCase[]>([]);
   const [evalRuns, setEvalRuns] = useState<EvalSuiteReport[]>([]);
 
   const refreshMetadata = useCallback(async () => {
-    const [h, r, b, e] = await Promise.allSettled([api.health(), api.listRuns(), api.getBenchmarks(), api.listEvals()]);
+    const [h, r, b, e] = await Promise.allSettled([api.health(), api.listRuns(5), api.getBenchmarks(), api.listEvals()]);
     if (h.status === "fulfilled") {
       setHealth(h.value);
       setHealthError(false);
@@ -147,7 +147,6 @@ export default function App() {
     if (r.status === "fulfilled") setRuns(r.value);
     if (b.status === "fulfilled") setBenchmarks(b.value);
     if (e.status === "fulfilled") setEvalRuns(e.value);
-    setRunsLoading(false);
   }, []);
 
   useEffect(() => {
@@ -273,6 +272,7 @@ export default function App() {
                   }
             );
           }
+          setHistoryRevision((v) => v + 1);
           refreshMetadata();
         },
         onError: (msg) => {
@@ -478,6 +478,7 @@ export default function App() {
       setSideTab("sources");
       setMobilePane("report");
       nav(runPath(res.run_id));
+      setHistoryRevision((v) => v + 1);
       refreshMetadata();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not open the example report.");
@@ -556,6 +557,7 @@ export default function App() {
       refreshMetadata();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not delete the report.");
+      throw err;
     }
   };
 
@@ -932,7 +934,12 @@ export default function App() {
         )}
         {route.name === "run" && renderWorkspace()}
         {route.name === "history" && (
-          <HistoryView runs={runs} loading={runsLoading} onDelete={handleDeleteRun} onLoadDemo={handleLoadDemo} />
+          <HistoryView
+            fetchHistory={api.listHistory}
+            onDelete={handleDeleteRun}
+            onLoadDemo={handleLoadDemo}
+            refreshToken={historyRevision}
+          />
         )}
         {route.name === "quality" && (
           <EvalDashboard
