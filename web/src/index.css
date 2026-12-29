@@ -267,6 +267,15 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 .no-scrollbar::-webkit-scrollbar { display: none; }
 
 /* ---------- React Flow theming ---------- */
+.react-flow {
+  --xy-background-color: var(--bg);
+  --xy-controls-button-background-color: var(--surface);
+  --xy-controls-button-background-color-hover: var(--surface-2);
+  --xy-controls-button-color: var(--text);
+  --xy-controls-button-color-hover: var(--text);
+  --xy-controls-button-border-color: var(--border-strong);
+  --xy-attribution-background-color: transparent;
+}
 .react-flow__node { font-size: 12px; transition: border-color 220ms var(--ease-std), background-color 240ms var(--ease-std); }
 .react-flow__node.selected { box-shadow: 0 0 0 2px var(--accent); }
 .react-flow__controls { box-shadow: var(--shadow-hover); }
