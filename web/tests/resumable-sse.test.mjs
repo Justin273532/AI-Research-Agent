@@ -6,11 +6,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import esbuild from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { parseSseEventId, subscribeResearchStream } from "../src/lib/api.ts";
+import { parseSseEventId, parseValidProgressEvent, subscribeResearchStream } from "../src/lib/api.ts";
 import {
   applyProgressEvent,
+  computeReconnectDelayMs,
   connectResumableRunStream,
   createInitialLiveProgress,
+  getRetryActionForPhase,
+  isTerminalLivePhase,
+  MAX_RECONNECT_DELAY_MS,
   nextResumeCursor,
   parseEpochSecondsToMs,
 } from "../src/lib/live-progress.ts";
@@ -474,4 +478,376 @@ test("packaged static bundle contains resumable ?from= cursor and started_at con
   const combined = jsFiles.map((f) => fs.readFileSync(path.join(assetsDir, f), "utf8")).join("\n");
   assert.match(combined, /\?from=/);
   assert.match(combined, /lastEventId/);
+  assert.match(combined, /Load saved report/);
+});
+
+test("transient fetchStatus failure retries the same run with bounded backoff instead of entering lost immediately", async () => {
+  assert.equal(computeReconnectDelayMs(1, 750), 750);
+  assert.equal(computeReconnectDelayMs(2, 750), 1500);
+  assert.equal(computeReconnectDelayMs(3, 750), 3000);
+  assert.equal(computeReconnectDelayMs(4, 750), MAX_RECONNECT_DELAY_MS);
+  assert.equal(computeReconnectDelayMs(10, 750), MAX_RECONNECT_DELAY_MS);
+
+  const previous = globalThis.EventSource;
+  const { FakeEventSource, instances } = makeFakeEventSourceClass();
+  globalThis.EventSource = FakeEventSource;
+  try {
+    // 1. Single transient fetchStatus failure -> backs off, retries, and resumes the SAME run at ?from=2
+    const sleeps = [];
+    let statusAttempts = 0;
+    let lostCount = 0;
+    let reconnectingSignals = [];
+    const received = [];
+    const streams = new StreamGeneration();
+
+    const cleanup = connectResumableRunStream({
+      runId: "run_backoff1",
+      isCurrent: streams.begin(),
+      subscribe: subscribeResearchStream,
+      maxManualReconnects: 3,
+      reconnectBaseDelayMs: 750,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      fetchStatus: async () => {
+        statusAttempts += 1;
+        if (statusAttempts === 1) {
+          throw new Error("Temporary 503 upstream glitch");
+        }
+        return {
+          run_id: "run_backoff1",
+          topic: "Topic",
+          status: "running",
+          error: null,
+          event_count: 2,
+          started_at: 1798427400,
+        };
+      },
+      onEvent: (ev, id) => received.push([id, ev.stage]),
+      onComplete: () => {},
+      onError: () => {},
+      onCancelled: () => {},
+      onLost: () => {
+        lostCount += 1;
+      },
+      onConnectionChange: (flag) => reconnectingSignals.push(flag),
+    });
+
+    instances[0].emit(
+      "stage_start",
+      { run_id: "run_backoff1", event_type: "stage_start", stage: "planner", message: "Plan", timestamp: "2026-12-29T00:00:00Z" },
+      "0"
+    );
+    instances[0].emit(
+      "stage_start",
+      { run_id: "run_backoff1", event_type: "stage_start", stage: "search", message: "Search", timestamp: "2026-12-29T00:00:01Z" },
+      "1"
+    );
+
+    instances[0].triggerClosedError();
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(statusAttempts, 2);
+    assert.deepEqual(sleeps, [750]);
+    assert.equal(lostCount, 0);
+    assert.equal(instances.length, 2);
+    assert.equal(instances[1].url, "/api/research/run_backoff1/stream?from=2");
+    assert.ok(reconnectingSignals.includes(true));
+
+    // Receiving a new event on the recovered stream advances cursor and resets retry budget
+    instances[1].emit(
+      "stage_start",
+      { run_id: "run_backoff1", event_type: "stage_start", stage: "extract", message: "Read", timestamp: "2026-12-29T00:00:02Z" },
+      "2"
+    );
+    assert.deepEqual(received, [
+      [0, "planner"],
+      [1, "search"],
+      [2, "extract"],
+    ]);
+    cleanup();
+
+    // 2. Persistent fetchStatus outage exhausts bounded manual retries with exponential backoff, then enters lost
+    const outageSleeps = [];
+    let outageAttempts = 0;
+    let outageLost = 0;
+    const outageStart = instances.length;
+    const cleanup2 = connectResumableRunStream({
+      runId: "run_outage1",
+      isCurrent: streams.begin(),
+      subscribe: subscribeResearchStream,
+      maxManualReconnects: 3,
+      reconnectBaseDelayMs: 750,
+      sleep: async (ms) => {
+        outageSleeps.push(ms);
+      },
+      fetchStatus: async () => {
+        outageAttempts += 1;
+        throw new Error("Server temporarily unreachable");
+      },
+      onEvent: () => {},
+      onComplete: () => {},
+      onError: () => {},
+      onCancelled: () => {},
+      onLost: () => {
+        outageLost += 1;
+      },
+      onConnectionChange: () => {},
+    });
+
+    instances[outageStart].triggerClosedError();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(outageAttempts, 4); // initial check + 3 manual retries
+    assert.deepEqual(outageSleeps, [750, 1500, 3000]);
+    assert.equal(outageLost, 1);
+    cleanup2();
+
+    // 3. Terminal HTTP 404 transitions to lost immediately without wasting retry sleeps
+    const notFoundSleeps = [];
+    let notFoundAttempts = 0;
+    let notFoundLost = 0;
+    const nfStart = instances.length;
+    const cleanup3 = connectResumableRunStream({
+      runId: "run_404",
+      isCurrent: streams.begin(),
+      subscribe: subscribeResearchStream,
+      maxManualReconnects: 3,
+      sleep: async (ms) => {
+        notFoundSleeps.push(ms);
+      },
+      fetchStatus: async () => {
+        notFoundAttempts += 1;
+        const err = new Error("Not found");
+        err.status = 404;
+        throw err;
+      },
+      onEvent: () => {},
+      onComplete: () => {},
+      onError: () => {},
+      onCancelled: () => {},
+      onLost: () => {
+        notFoundLost += 1;
+      },
+      onConnectionChange: () => {},
+    });
+
+    instances[nfStart].triggerClosedError();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(notFoundAttempts, 1);
+    assert.deepEqual(notFoundSleeps, []);
+    assert.equal(notFoundLost, 1);
+    cleanup3();
+  } finally {
+    globalThis.EventSource = previous;
+  }
+});
+
+test("completed research stays completed on transient report fetch error and retries report load only", async () => {
+  assert.equal(isTerminalLivePhase("completed"), true);
+  assert.equal(getRetryActionForPhase("completed"), "reload_report");
+  assert.equal(getRetryActionForPhase("failed"), "restart_research");
+  assert.equal(getRetryActionForPhase("lost"), "restart_research");
+
+  // Late progress events must never mutate a completed run
+  const completedState = {
+    ...createInitialLiveProgress(1000),
+    stage: "synthesize",
+    visitedStages: ["planner", "search", "extract", "claims", "graph", "synthesize"],
+    phase: "completed",
+    lastEventId: 8,
+  };
+  const afterLate = applyProgressEvent(
+    completedState,
+    { run_id: "run_done1", event_type: "stage_start", stage: "search", message: "Late", timestamp: "2026-12-29T00:00:10Z" },
+    9
+  );
+  assert.equal(afterLate, completedState);
+
+  // Simulate onComplete -> transient getRun failure -> completed phase -> retry reloads report ONLY (0 new research runs)
+  const previous = globalThis.EventSource;
+  const { FakeEventSource, instances } = makeFakeEventSourceClass();
+  globalThis.EventSource = FakeEventSource;
+  try {
+    let live = {
+      runId: "run_done1",
+      ...createInitialLiveProgress(Date.now()),
+      phase: "running",
+      error: null,
+      reconnecting: false,
+    };
+    let loadedReport = null;
+    let getRunCalls = 0;
+    let startResearchCalls = 0;
+    const streams = new StreamGeneration();
+    const isCurrent = streams.begin();
+
+    const fetchSavedReport = async (id) => {
+      getRunCalls += 1;
+      if (getRunCalls === 1) {
+        throw new Error("Temporary 503 while loading saved report");
+      }
+      return { run_id: id, topic: "Saved topic" };
+    };
+
+    const cleanup = connectResumableRunStream({
+      runId: "run_done1",
+      isCurrent,
+      subscribe: subscribeResearchStream,
+      fetchStatus: async () => ({ run_id: "run_done1", status: "completed", error: null, event_count: 1 }),
+      onEvent: (ev, id) => {
+        if (live) live = applyProgressEvent(live, ev, id);
+      },
+      onComplete: async () => {
+        try {
+          await loadCurrentReport("run_done1", fetchSavedReport, isCurrent, (full) => {
+            loadedReport = full;
+          });
+          live = null;
+        } catch (err) {
+          live = {
+            ...live,
+            phase: "completed",
+            error: err instanceof Error ? err.message : "Could not load the finished report.",
+            reconnecting: false,
+          };
+        }
+      },
+      onError: () => {},
+      onCancelled: () => {},
+      onLost: () => {},
+      onConnectionChange: () => {},
+    });
+
+    instances[0].emit(
+      "run_complete",
+      { run_id: "run_done1", event_type: "run_complete", stage: "complete", message: "Done", timestamp: "2026-12-29T00:00:05Z" },
+      "1"
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(getRunCalls, 1);
+    assert.equal(loadedReport, null);
+    assert.equal(live.phase, "completed");
+    assert.match(live.error, /503/);
+
+    // User clicks primary retry button -> dispatches reload_report, NEVER startResearch
+    if (getRetryActionForPhase(live.phase) === "reload_report") {
+      await loadCurrentReport("run_done1", fetchSavedReport, () => true, (full) => {
+        loadedReport = full;
+      });
+      live = null;
+    } else {
+      startResearchCalls += 1;
+    }
+    assert.equal(startResearchCalls, 0);
+    assert.equal(getRunCalls, 2);
+    assert.equal(live, null);
+    assert.deepEqual(loadedReport, { run_id: "run_done1", topic: "Saved topic" });
+    cleanup();
+  } finally {
+    globalThis.EventSource = previous;
+  }
+
+  // UI renders Finished badge and Load saved report button (never Research failed or Try again)
+  const { RunProgress } = await loadBundledComponent("src/components/RunProgress.tsx");
+  const html = renderToStaticMarkup(
+    React.createElement(RunProgress, {
+      topic: "Completed report reload check",
+      stage: "synthesize",
+      visitedStages: ["planner", "search", "extract", "claims", "graph", "synthesize"],
+      message: "Done",
+      steps: [],
+      conflicts: [],
+      counters: { searches: 3, sources: 5, claims: 9, conflicts: 1 },
+      startedAt: Date.now() - 45_000,
+      phase: "completed",
+      error: "Request failed (HTTP 503)",
+      reconnecting: false,
+      onCancel: () => {},
+      onRetry: () => {},
+      onEdit: () => {},
+    })
+  );
+  assert.match(html, />Finished</);
+  assert.match(html, /Load saved report/);
+  assert.match(html, /will not run new searches or AI calls/);
+  assert.doesNotMatch(html, /Research failed/);
+});
+
+test("SSE parser validates payload structure and run_id before accepting events or advancing cursor", () => {
+  assert.equal(parseValidProgressEvent(null, "run_val1", { hasCursor: true }), null);
+  assert.equal(parseValidProgressEvent({}, "run_val1", { hasCursor: true }), null);
+  assert.equal(parseValidProgressEvent([], "run_val1", { hasCursor: true }), null);
+  assert.equal(
+    parseValidProgressEvent({ event_type: "stage_start", stage: "search", message: "missing run_id" }, "run_val1", {
+      hasCursor: true,
+    }),
+    null
+  );
+  assert.equal(
+    parseValidProgressEvent(
+      { run_id: "other_run", event_type: "stage_start", stage: "search", message: "wrong run" },
+      "run_val1",
+      { hasCursor: true }
+    ),
+    null
+  );
+
+  const previous = globalThis.EventSource;
+  const { FakeEventSource, instances } = makeFakeEventSourceClass();
+  globalThis.EventSource = FakeEventSource;
+  try {
+    const received = [];
+    let completed = 0;
+    const cleanup = subscribeResearchStream("run_val1", {
+      onEvent: (ev, id) => received.push([id, ev.stage, ev.message]),
+      onComplete: () => {
+        completed += 1;
+      },
+      onError: () => {},
+      onCancelled: () => {},
+      onLost: () => {},
+    });
+
+    // Malformed payloads at id=3 must NOT throw, must NOT fire onEvent, and must NOT advance cursor
+    assert.doesNotThrow(() => {
+      instances[0].emit("stage_start", null, "3");
+      instances[0].emit("stage_start", {}, "3");
+      instances[0].emit("stage_start", [], "3");
+      instances[0].emit("stage_start", { event_type: "stage_start", stage: "search", message: "no run id" }, "3");
+      instances[0].emit(
+        "stage_start",
+        { run_id: "other_run", event_type: "stage_start", stage: "search", message: "wrong run" },
+        "3"
+      );
+      instances[0].emit(
+        "stage_start",
+        { run_id: "run_val1", event_type: "step_logged", stage: "search", message: "event_type mismatch" },
+        "3"
+      );
+    });
+    assert.deepEqual(received, []);
+
+    // Valid event at the SAME cursor id=3 must STILL be accepted (cursor was not poisoned!)
+    instances[0].emit(
+      "stage_start",
+      { run_id: "run_val1", event_type: "stage_start", stage: "extract", message: "Valid frame", timestamp: "2026-12-29T00:00:02Z" },
+      "3"
+    );
+    assert.deepEqual(received, [[3, "extract", "Valid frame"]]);
+
+    // End event with mismatched run_id is ignored; end event with null data does not throw
+    assert.doesNotThrow(() => {
+      instances[0].emit("end", { run_id: "other_run", status: "completed" });
+    });
+    assert.equal(completed, 0);
+    assert.doesNotThrow(() => {
+      instances[0].emit("end", null);
+    });
+    assert.equal(completed, 1);
+
+    cleanup();
+  } finally {
+    globalThis.EventSource = previous;
+  }
 });
