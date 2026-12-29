@@ -445,10 +445,11 @@ export default function App() {
     document.title = title;
   }, [route, live?.runId, live?.topic, live?.phase, report?.run_id, report?.topic]);
 
-  // "/" focuses the research box from anywhere
+  // "/" focuses the research box from anywhere (except when a modal dialog is open)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const el = e.target as HTMLElement;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
       e.preventDefault();

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Background, Controls, ReactFlow } from "@xyflow/react";
 import { Maximize2, Minimize2 } from "lucide-react";
 import {
@@ -15,6 +16,11 @@ import {
   type PerReportMapViewState,
 } from "../lib/evidence-map";
 import { sourceNumber, type AccentColor, type ThemeMode } from "../lib/labels";
+import {
+  handleModalTabKey,
+  lockBackgroundForModal,
+  restoreFocusIfConnected,
+} from "../lib/modal-a11y";
 import type { AtomicClaim, ResearchReport } from "../types";
 import { Button } from "./ui";
 
@@ -70,12 +76,19 @@ export function EvidenceGraphView({
     resolveInitialMapSelection(initialSelectedNodeId, selectedClaimId, claimIdSet)
   );
 
+  const dialogTitleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fullscreenTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const shouldRestoreFocusRef = useRef(false);
+
   // Reset graph filter, fullscreen, viewport, and node selection synchronously on report switch
   // so no visual state ever leaks between reports, while preserving same-report interactions.
   if (reportId !== prevReportId) {
     setPrevReportId(reportId);
     setPrevSelectedClaimId(selectedClaimId);
     setFilter("all");
+    shouldRestoreFocusRef.current = false;
     setFullscreen(false);
     setPanelViewport(null);
     setSelectedNodeId(null);
@@ -109,16 +122,41 @@ export function EvidenceGraphView({
       : baseColors;
 
   useEffect(() => {
-    if (!fullscreen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setFullscreen(false);
+    if (!fullscreen) {
+      if (shouldRestoreFocusRef.current) {
+        shouldRestoreFocusRef.current = false;
+        restoreFocusIfConnected(fullscreenTriggerRef.current);
+      }
+      return;
+    }
+    if (typeof document === "undefined") return;
+    const dialogEl = dialogRef.current;
+    const unlockBackground = dialogEl ? lockBackgroundForModal(dialogEl, document) : () => {};
+
+    // Move keyboard focus into the fullscreen dialog immediately on open.
+    if (closeBtnRef.current) {
+      closeBtnRef.current.focus();
+    } else {
+      dialogEl?.focus();
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setFullscreen(false);
+        return;
+      }
+      if (e.key === "Tab" && dialogEl) {
+        handleModalTabKey(e, dialogEl, document.activeElement);
+      }
     };
-    document.addEventListener("keydown", onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+
+    // Capture phase ensures Escape closes the dialog before React Flow consumes it on a focused node.
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
+      document.removeEventListener("keydown", onKeyDown, true);
+      unlockBackground();
     };
   }, [fullscreen]);
 
@@ -187,9 +225,18 @@ export function EvidenceGraphView({
     persistViewState(nextFilter, null, nextSelected);
   };
 
+  const openFullscreen = () => {
+    shouldRestoreFocusRef.current = true;
+    setFullscreen(true);
+  };
+
+  const closeFullscreen = () => {
+    setFullscreen(false);
+  };
+
   const canvas = (
     <div
-      className={`rounded-xl border overflow-hidden ${fullscreen ? "flex-1" : "h-[480px]"}`}
+      className={`rounded-xl border overflow-hidden ${fullscreen ? "flex-1 min-h-0" : "h-[480px]"}`}
       style={{ background: colors.bg, borderColor: "var(--border)" }}
     >
       <ReactFlow
@@ -228,6 +275,7 @@ export function EvidenceGraphView({
           const claim = report.evidence_graph.claims.find((cl) => cl.claim_id === node.id);
           if (claim) {
             commitSelection(claim.claim_id);
+            shouldRestoreFocusRef.current = false;
             setFullscreen(false);
             onSelectSource(claim.source_id, claim.claim_id);
           }
@@ -239,38 +287,43 @@ export function EvidenceGraphView({
     </div>
   );
 
-  const toolbar = (
+  const filterControls = (
+    <div className="flex gap-1 p-1 rounded-lg border w-fit max-w-full" role="group" aria-label="Filter links" style={{ background: "var(--surface-2)", borderColor: "var(--border)" }}>
+      {(
+        [
+          ["all", "All links"],
+          ["disagreements", "Disagreements"],
+        ] as const
+      ).map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={filter === id}
+          onClick={() => handleFilterChange(id)}
+          className="min-h-[32px] px-2.5 rounded-md text-xs font-semibold"
+          style={
+            filter === id
+              ? { background: "var(--surface)", color: "var(--text)", boxShadow: "var(--shadow-hover)" }
+              : { color: "var(--text-muted)" }
+          }
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
+  const inlineToolbar = (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex gap-1 p-1 rounded-lg border" role="group" aria-label="Filter links" style={{ background: "var(--surface-2)", borderColor: "var(--border)" }}>
-        {(
-          [
-            ["all", "All links"],
-            ["disagreements", "Disagreements"],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={filter === id}
-            onClick={() => handleFilterChange(id)}
-            className="min-h-[32px] px-2.5 rounded-md text-xs font-semibold"
-            style={
-              filter === id
-                ? { background: "var(--surface)", color: "var(--text)", boxShadow: "var(--shadow-hover)" }
-                : { color: "var(--text-muted)" }
-            }
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      {filterControls}
       <Button
+        ref={fullscreenTriggerRef}
         size="sm"
         variant="ghost"
-        icon={fullscreen ? <Minimize2 size={15} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />}
-        onClick={() => setFullscreen((f) => !f)}
+        icon={<Maximize2 size={15} aria-hidden="true" />}
+        onClick={openFullscreen}
       >
-        {fullscreen ? "Close" : "Full screen"}
+        Full screen
       </Button>
     </div>
   );
@@ -295,25 +348,55 @@ export function EvidenceGraphView({
   );
 
   if (fullscreen) {
-    return (
+    const fullscreenDialog = (
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Evidence map"
-        className="fixed inset-0 z-50 p-4 sm:p-6 flex flex-col gap-3 anim-panel"
-        style={{ background: "var(--bg)" }}
+        aria-labelledby={dialogTitleId}
+        tabIndex={-1}
+        className="evidence-map-fullscreen p-3 sm:p-6 flex flex-col gap-2.5 sm:gap-3"
       >
-        <h2 className="text-lg font-bold">Evidence map</h2>
-        {toolbar}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
+            <h2 id={dialogTitleId} className="text-base sm:text-lg font-bold truncate">
+              Evidence map
+            </h2>
+            {filterControls}
+          </div>
+          <Button
+            ref={closeBtnRef}
+            size="sm"
+            variant="secondary"
+            icon={<Minimize2 size={15} aria-hidden="true" />}
+            onClick={closeFullscreen}
+            aria-label="Close full screen evidence map"
+          >
+            Close
+          </Button>
+        </div>
         {canvas}
-        {footer}
+        <div className="shrink-0 max-h-[24dvh] overflow-y-auto">{footer}</div>
       </div>
+    );
+
+    const portalTarget = typeof document !== "undefined" ? document.body : null;
+    return (
+      <>
+        <div
+          className="rounded-xl border p-6 text-center text-sm"
+          style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}
+        >
+          Evidence map is open in full screen.
+        </div>
+        {portalTarget ? createPortal(fullscreenDialog, portalTarget) : fullscreenDialog}
+      </>
     );
   }
 
   return (
     <div className="space-y-3">
-      {toolbar}
+      {inlineToolbar}
       {canvas}
       {footer}
     </div>

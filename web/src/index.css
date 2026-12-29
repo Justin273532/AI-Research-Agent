@@ -192,9 +192,10 @@ mark.quote-mark.is-unverified { background: transparent; color: inherit; border-
 mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1px; animation: receiptFlash 750ms var(--ease-out) 1; }
 
 /* ---------- Motion ---------- */
-@keyframes viewEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-@keyframes itemEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
-@keyframes panelFade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes viewEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes itemEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes panelFade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes overlayFade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes popIn { from { opacity: 0; transform: translateY(4px) scale(0.98); } to { opacity: 1; transform: none; } }
 @keyframes sheetIn { from { transform: translateY(100%); } to { transform: none; } }
 @keyframes progressSweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
@@ -287,10 +288,24 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 .react-flow__attribution { background: transparent; }
 .react-flow__attribution a { color: var(--text-subtle); }
 
+/* ---------- Fullscreen Evidence Map overlay ---------- */
+.evidence-map-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  animation: overlayFade 160ms var(--ease-out) both;
+}
+
 /* ---------- Reduced motion ---------- */
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .anim-view, .anim-panel, .anim-item, .cite-popover, .toast, mark.quote-mark.is-active { animation: none !important; }
+  .anim-view, .anim-panel, .anim-item, .cite-popover, .toast, .evidence-map-fullscreen, mark.quote-mark.is-active { animation: none !important; }
   .anim-spin { animation-duration: 2.4s; }
   .progress-sweep { animation: none !important; width: 100%; opacity: 0.45; }
   .skel-shimmer { animation: none !important; background: var(--surface-2); }
