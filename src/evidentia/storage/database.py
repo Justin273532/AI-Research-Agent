@@ -84,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_page_cache_expires ON page_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_search_cache_expires_key ON search_cache(expires_at, cache_key);
 CREATE INDEX IF NOT EXISTS idx_page_cache_expires_key ON page_cache(expires_at, canonical_url);
+CREATE INDEX IF NOT EXISTS idx_research_runs_created_id ON research_runs(created_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS idx_steps_run_id ON research_steps(run_id, step_index);
 
 CREATE TABLE IF NOT EXISTS eval_runs (

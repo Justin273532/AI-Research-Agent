@@ -2,12 +2,51 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 import json
 from typing import Any
 
 from evidentia.models.schemas import EvalSuiteReport, ResearchReport, ResearchStep
 from evidentia.storage.database import Database
+
+_MAX_HISTORY_CURSOR_LEN = 512
+
+
+def _escape_like_pattern(term: str) -> str:
+    """Escape SQLite LIKE wildcards (`%`, `_`, `\\`) for literal substring matching."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def encode_runs_cursor(created_at: str, run_id: str) -> str:
+    """Encode a deterministic `(created_at, run_id)` keyset cursor as URL-safe base64."""
+    raw = json.dumps({"c": created_at, "id": run_id}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_runs_cursor(cursor: str) -> tuple[str, str]:
+    """Decode and strictly validate an opaque keyset pagination cursor."""
+    if not isinstance(cursor, str) or not cursor or len(cursor) > _MAX_HISTORY_CURSOR_LEN:
+        raise ValueError("Invalid pagination cursor")
+    if not all(ch.isalnum() or ch in "-_" for ch in cursor):
+        raise ValueError("Invalid pagination cursor")
+    padded = cursor + "=" * ((4 - len(cursor) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        payload = json.loads(decoded)
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload.keys()) != {"c", "id"}
+        or not isinstance(payload["c"], str)
+        or not isinstance(payload["id"], str)
+        or not payload["c"].strip()
+        or not payload["id"].strip()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in payload["c"] + payload["id"])
+    ):
+        raise ValueError("Invalid pagination cursor")
+    return payload["c"], payload["id"]
 
 
 class TraceStore:
@@ -110,12 +149,90 @@ class TraceStore:
                 SELECT run_id, topic, depth, created_at, overall_consensus,
                        sources_count, conflicts_count
                 FROM research_runs
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, run_id DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_runs_page(
+        self,
+        *,
+        limit: int = 25,
+        query: str = "",
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a stable, keyset-paginated and optionally filtered slice of saved runs.
+
+        Orders strictly by `(created_at DESC, run_id DESC)` so equal timestamps never reorder,
+        duplicate, or skip rows across pages.
+        """
+        if limit < 1 or limit > 200:
+            raise ValueError("limit must be between 1 and 200")
+        normalized_query = query.strip()
+        cursor_pair = decode_runs_cursor(cursor) if cursor is not None and cursor != "" else None
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if normalized_query:
+            like_arg = f"%{_escape_like_pattern(normalized_query.lower())}%"
+            where_clauses.append("LOWER(topic) LIKE ? ESCAPE '\\'")
+            params.append(like_arg)
+
+        count_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        count_params = list(params)
+
+        if cursor_pair is not None:
+            c_created_at, c_run_id = cursor_pair
+            where_clauses.append("(created_at < ? OR (created_at = ? AND run_id < ?))")
+            params.extend([c_created_at, c_created_at, c_run_id])
+
+        page_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        page_params = [*params, limit + 1]
+
+        with self.db.connect() as conn:
+            total_count = int(
+                conn.execute("SELECT COUNT(*) AS n FROM research_runs").fetchone()["n"]
+            )
+            if normalized_query:
+                matching_count = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS n FROM research_runs {count_where}",
+                        count_params,
+                    ).fetchone()["n"]
+                )
+            else:
+                matching_count = total_count
+
+            rows = conn.execute(
+                f"""
+                SELECT run_id, topic, depth, created_at, overall_consensus,
+                       sources_count, conflicts_count
+                FROM research_runs
+                {page_where}
+                ORDER BY created_at DESC, run_id DESC
+                LIMIT ?
+                """,
+                page_params,
+            ).fetchall()
+
+        has_more = len(rows) > limit
+        items = [dict(r) for r in rows[:limit]]
+        next_cursor = (
+            encode_runs_cursor(items[-1]["created_at"], items[-1]["run_id"])
+            if has_more and items
+            else None
+        )
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "total_count": total_count,
+            "matching_count": matching_count,
+            "limit": limit,
+            "query": normalized_query,
+        }
 
     def count_runs(self) -> int:
         with self.db.connect() as conn:
