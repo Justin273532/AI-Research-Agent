@@ -975,10 +975,30 @@ async def stream_research(
     )
 
 
+@app.get("/api/history")
+async def list_history(
+    limit: int = Query(default=25, ge=1, le=100),
+    q: str = Query(default="", max_length=200),
+    cursor: str | None = Query(default=None, max_length=512),
+) -> dict[str, Any]:
+    """Return a bounded, cursor-paginated, optionally filtered page of saved research runs."""
+    def _fetch() -> dict[str, Any]:
+        _, store = _get_storage()
+        return store.list_runs_page(limit=limit, query=q, cursor=cursor)
+
+    try:
+        return await asyncio.to_thread(_fetch)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/runs")
-def list_runs(limit: int = Query(default=100, ge=1, le=200)) -> list[dict[str, Any]]:
-    _, store = _get_storage()
-    return store.list_runs(limit=limit)
+async def list_runs(limit: int = Query(default=100, ge=1, le=200)) -> list[dict[str, Any]]:
+    def _fetch() -> list[dict[str, Any]]:
+        _, store = _get_storage()
+        return store.list_runs(limit=limit)
+
+    return await asyncio.to_thread(_fetch)
 
 
 @app.get("/api/runs/{run_id}")
