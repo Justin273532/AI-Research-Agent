@@ -6,6 +6,7 @@ import base64
 from collections.abc import Callable
 import json
 from typing import Any
+import unicodedata
 
 from evidentia.models.schemas import EvalSuiteReport, ResearchReport, ResearchStep
 from evidentia.storage.database import Database
@@ -13,9 +14,16 @@ from evidentia.storage.database import Database
 _MAX_HISTORY_CURSOR_LEN = 512
 
 
-def _escape_like_pattern(term: str) -> str:
-    """Escape SQLite LIKE wildcards (`%`, `_`, `\\`) for literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _normalize_search_text(text: str) -> str:
+    """Normalize text with Unicode NFC + casefold for consistent case-insensitive matching."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _unicode_contains(haystack: str | None, normalized_needle: str | None) -> int:
+    """SQLite scalar predicate for literal Unicode case-insensitive substring matching."""
+    if not haystack or not normalized_needle:
+        return 0
+    return 1 if normalized_needle in _normalize_search_text(haystack) else 0
 
 
 def encode_runs_cursor(created_at: str, run_id: str) -> str:
@@ -176,9 +184,8 @@ class TraceStore:
         where_clauses: list[str] = []
         params: list[Any] = []
         if normalized_query:
-            like_arg = f"%{_escape_like_pattern(normalized_query.lower())}%"
-            where_clauses.append("LOWER(topic) LIKE ? ESCAPE '\\'")
-            params.append(like_arg)
+            where_clauses.append("unicode_contains(topic, ?) = 1")
+            params.append(_normalize_search_text(normalized_query))
 
         count_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         count_params = list(params)
@@ -191,7 +198,9 @@ class TraceStore:
         page_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         page_params = [*params, limit + 1]
 
-        with self.db.connect() as conn:
+        with self.db.connect(read_transaction=True) as conn:
+            if normalized_query:
+                conn.create_function("unicode_contains", 2, _unicode_contains, deterministic=True)
             total_count = int(
                 conn.execute("SELECT COUNT(*) AS n FROM research_runs").fetchone()["n"]
             )
