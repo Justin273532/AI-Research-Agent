@@ -160,15 +160,18 @@ export function planReloadAfterDelete(prev: HistoryState, deletedRunId: string):
   return { state, query: prev.appliedQuery, cursor: currentCursor };
 }
 
-export function formatHistoryRange(
-  state: Pick<HistoryState, "pageIndex" | "items" | "matchingCount">,
-  pageSize = HISTORY_PAGE_SIZE
-): { start: number; end: number; totalPages: number } {
-  const totalPages = Math.max(1, Math.ceil(state.matchingCount / Math.max(1, pageSize)));
-  if (state.items.length === 0 || state.matchingCount === 0) {
-    return { start: 0, end: 0, totalPages };
+/**
+ * Format a keyset-accurate pagination summary without claiming absolute offsets or page totals
+ * that can become inconsistent when earlier pages change concurrently.
+ */
+export function formatHistorySummary(
+  state: Pick<HistoryState, "pageIndex" | "items" | "matchingCount" | "hasMore">
+): string {
+  const shown = state.items.length;
+  if (shown === 0 || state.matchingCount === 0) {
+    return "";
   }
-  const start = state.pageIndex * pageSize + 1;
-  const end = Math.min(state.matchingCount, start + state.items.length - 1);
-  return { start, end, totalPages };
+  const pageNum = state.pageIndex + 1;
+  const total = Math.max(shown, state.matchingCount);
+  return `Showing ${shown} of ${total} · Page ${pageNum}`;
 }

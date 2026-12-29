@@ -9,7 +9,7 @@ import {
   beginNextHistoryPage,
   beginPrevHistoryPage,
   createInitialHistoryState,
-  formatHistoryRange,
+  formatHistorySummary,
   HISTORY_PAGE_SIZE,
   planReloadAfterDelete,
   type HistoryState,
@@ -191,7 +191,7 @@ export function HistoryView({
   };
 
   const showSearchBox = state.totalCount > 0 || queryInput.length > 0 || state.appliedQuery.length > 0;
-  const { start, end, totalPages } = formatHistoryRange(state, pageSize);
+  const paginationSummary = formatHistorySummary(state);
   const showPagination = state.matchingCount > 0 && (state.pageIndex > 0 || state.hasMore);
 
   const subtitle = !state.initialized && state.loading
@@ -369,7 +369,7 @@ export function HistoryView({
               style={{ borderColor: "var(--border)" }}
             >
               <p className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-                Showing {start}–{end} of {state.matchingCount} · Page {state.pageIndex + 1} of {totalPages}
+                {paginationSummary}
               </p>
               <div className="flex items-center gap-2">
                 <Button
