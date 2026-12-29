@@ -13,7 +13,7 @@ import {
   beginNextHistoryPage,
   beginPrevHistoryPage,
   createInitialHistoryState,
-  formatHistoryRange,
+  formatHistorySummary,
   planReloadAfterDelete,
 } from "../src/lib/history.ts";
 
@@ -74,7 +74,7 @@ test("history pagination state machine navigates pages, resets cleanly on query 
     ["run_10", "run_09"]
   );
   assert.equal(state.hasMore, true);
-  assert.deepEqual(formatHistoryRange(state, 2), { start: 1, end: 2, totalPages: 125 });
+  assert.equal(formatHistorySummary(state), "Showing 2 of 250 · Page 1");
 
   // Advance to page 2
   const nextPlan = beginNextHistoryPage(state);
@@ -92,7 +92,19 @@ test("history pagination state machine navigates pages, resets cleanly on query 
     limit: 2,
     query: "",
   });
-  assert.deepEqual(formatHistoryRange(state, 2), { start: 3, end: 4, totalPages: 125 });
+  assert.equal(formatHistorySummary(state), "Showing 2 of 250 · Page 2");
+
+  // Deletion of earlier-page items (e.g. 52 reports -> 3 deleted on earlier pages -> page 3 with 2 of 49)
+  // must NEVER claim an inverted range ("Showing 51–49 of 49") or impossible "Page 3 of 2".
+  const page3AfterEarlierDeletes = {
+    pageIndex: 2,
+    items: [makeSummary("run_02"), makeSummary("run_01")],
+    matchingCount: 49,
+    hasMore: false,
+  };
+  const summary = formatHistorySummary(page3AfterEarlierDeletes);
+  assert.equal(summary, "Showing 2 of 49 · Page 3");
+  assert.doesNotMatch(summary, /51–49|Page 3 of 2/);
 
   // Navigate back to page 1 uses saved null cursor
   const prevPlan = beginPrevHistoryPage(state);

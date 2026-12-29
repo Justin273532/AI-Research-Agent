@@ -231,3 +231,119 @@ def test_history_pagination_remains_stable_after_deletes_and_rejects_bad_cursors
     legacy = client.get("/api/runs", params={"limit": 5})
     assert legacy.status_code == 200
     assert [r["run_id"] for r in legacy.json()] == ["run_10", "run_09", "run_08", "run_06", "run_05"]
+
+
+def test_history_search_supports_unicode_casefolding_and_nfc_normalization(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, store = _make_client_and_store(tmp_path, monkeypatch)
+    _seed_synthetic_runs(
+        store,
+        [
+            ("run_uni1", "ÉNERGIE Ångström Measurements", "2026-09-01T10:00:00+00:00"),
+            ("run_uni2", "Berliner Straße Café Guide", "2026-09-01T09:00:00+00:00"),
+            ("run_uni3", "Unrelated ASCII Topic", "2026-09-01T08:00:00+00:00"),
+        ],
+    )
+
+    for query in (
+        "ÉNERGIE",
+        "énergie",
+        "e\u0301nergie",  # NFD decomposed e + combining acute accent
+        "Ångström",
+        "ångström",
+        "ÅNGSTRÖM",
+    ):
+        res = client.get("/api/history", params={"q": query})
+        assert res.status_code == 200, query
+        body = res.json()
+        assert body["total_count"] == 3, query
+        assert body["matching_count"] == 1, query
+        assert [item["run_id"] for item in body["items"]] == ["run_uni1"], query
+
+    for query in ("straße", "STRASSE", "café", "CAFÉ"):
+        res = client.get("/api/history", params={"q": query})
+        assert res.status_code == 200, query
+        body = res.json()
+        assert body["matching_count"] == 1, query
+        assert [item["run_id"] for item in body["items"]] == ["run_uni2"], query
+
+
+def test_history_page_counts_and_items_share_single_deferred_read_snapshot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import contextmanager
+
+    _, store = _make_client_and_store(tmp_path, monkeypatch)
+    _seed_synthetic_runs(
+        store,
+        [("run_snap1", "Snapshot Battery Study 1", "2026-09-10T10:00:00+00:00")],
+    )
+
+    original_connect = store.db.connect
+    writer_ran = False
+    select_seen = 0
+
+    @contextmanager
+    def _traced_connect(*args, **kwargs):
+        with original_connect(*args, **kwargs) as conn:
+            def _trace(sql: str) -> None:
+                nonlocal writer_ran, select_seen
+                if sql.lstrip().upper().startswith("SELECT"):
+                    select_seen += 1
+                    # SQLite invokes trace BEFORE executing each statement, so select_seen == 2
+                    # fires strictly AFTER SELECT #1 has acquired the deferred WAL read snapshot
+                    # and BEFORE SELECT #2 executes.
+                    if select_seen == 2 and not writer_ran:
+                        writer_ran = True
+                        report = ResearchReport(
+                            run_id="run_snap2",
+                            topic="Snapshot Battery Study 2",
+                            depth="standard",
+                            created_at="2026-09-10T11:00:00+00:00",
+                            executive_summary="Summary 2",
+                            overall_consensus=0.85,
+                        )
+                        with original_connect(immediate=True) as writer_conn:
+                            writer_conn.execute(
+                                """
+                                INSERT INTO research_runs (
+                                    run_id, topic, depth, created_at, overall_consensus,
+                                    sources_count, conflicts_count, report_json
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    "run_snap2",
+                                    "Snapshot Battery Study 2",
+                                    "standard",
+                                    "2026-09-10T11:00:00+00:00",
+                                    0.85,
+                                    2,
+                                    0,
+                                    report.model_dump_json(),
+                                ),
+                            )
+
+            conn.set_trace_callback(_trace)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(store.db, "connect", _traced_connect)
+    page = store.list_runs_page(limit=25, query="Snapshot Battery")
+
+    assert writer_ran is True
+    assert select_seen >= 3
+    # All three SELECTs saw the exact same pre-insert snapshot (never total=1, matching=2, items=2)
+    assert page["total_count"] == 1
+    assert page["matching_count"] == 1
+    assert [item["run_id"] for item in page["items"]] == ["run_snap1"]
+
+    # After the read transaction ends, a fresh query sees both rows consistently
+    monkeypatch.setattr(store.db, "connect", original_connect)
+    after = store.list_runs_page(limit=25, query="Snapshot Battery")
+    assert after["total_count"] == 2
+    assert after["matching_count"] == 2
+    assert [item["run_id"] for item in after["items"]] == ["run_snap2", "run_snap1"]
