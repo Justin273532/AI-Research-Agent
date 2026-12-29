@@ -12,7 +12,11 @@ import { SourceDrawer } from "./components/SourceDrawer";
 import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
-import { resolvePerReportMapState, type PerReportMapViewState } from "./lib/evidence-map";
+import {
+  resolvePerReportMapState,
+  syncSavedMapSelection,
+  type PerReportMapViewState,
+} from "./lib/evidence-map";
 import { ACCENT_OPTIONS, resolveDepthBudgetStatus, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
 import {
   applyProgressEvent,
@@ -173,6 +177,8 @@ export default function App() {
 
   // ---------- Report + live run ----------
   const [report, setReport] = useState<ResearchReport | null>(null);
+  const reportRef = useRef<ResearchReport | null>(null);
+  reportRef.current = report;
   const [reportLoading, setReportLoading] = useState(false);
   const [reloadingReport, setReloadingReport] = useState(false);
   const reloadingReportRef = useRef(false);
@@ -478,9 +484,11 @@ export default function App() {
 
   const handleOpenSource = useCallback((sourceId: string, claimId?: string) => {
     setSelection({ sourceId, claimId: claimId || null });
-    if (claimId && savedMapStateRef.current) {
-      savedMapStateRef.current = { ...savedMapStateRef.current, selectedNodeId: claimId };
-    }
+    savedMapStateRef.current = syncSavedMapSelection(
+      savedMapStateRef.current,
+      reportRef.current?.run_id ?? null,
+      claimId
+    );
     setSideTab("sources");
     if (!isDesktop()) {
       setMobilePane("sources");
@@ -651,6 +659,11 @@ export default function App() {
           selectedClaimId={selection.claimId}
           onSelect={(sourceId, claimId) => {
             setSelection({ sourceId, claimId: claimId || null });
+            savedMapStateRef.current = syncSavedMapSelection(
+              savedMapStateRef.current,
+              reportForRoute?.run_id ?? null,
+              claimId
+            );
             if (!sourceId) asideBodyRef.current?.scrollTo({ top: 0 });
           }}
         />
