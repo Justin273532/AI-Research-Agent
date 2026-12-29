@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, Loader2, Plus, X } from "lucide-react";
 import { AppHeader } from "./components/AppHeader";
 import { EvalDashboard } from "./components/EvalDashboard";
@@ -12,6 +12,11 @@ import { SourceDrawer } from "./components/SourceDrawer";
 import { StepInspector } from "./components/StepInspector";
 import { Button, EmptyState, Tabs } from "./components/ui";
 import { ApiError, api, subscribeResearchStream, type Depth } from "./lib/api";
+import {
+  resolvePerReportMapState,
+  syncSavedMapSelection,
+  type PerReportMapViewState,
+} from "./lib/evidence-map";
 import { ACCENT_OPTIONS, resolveDepthBudgetStatus, type AccentColor, type ThemeMode, type ThemePreference } from "./lib/labels";
 import {
   applyProgressEvent,
@@ -96,23 +101,32 @@ export default function App() {
 
   // ---------- Appearance ----------
   const [themePref, setThemePref] = useState<ThemePreference>(initialThemePref);
-  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const [systemDark, setSystemDark] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false
+  );
   const [accent, setAccent] = useState<AccentColor>(initialAccent);
   const theme: ThemeMode = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => setSystemDark(mq.matches);
+    const onChange = (e?: MediaQueryListEvent) => setSystemDark(e ? e.matches : mq.matches);
+    setSystemDark(mq.matches);
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.setAttribute("data-accent", accent);
+  }, [theme, accent]);
+
+  useEffect(() => {
     writeStorage("evidentia_theme", themePref);
     writeStorage("evidentia_accent", accent);
-  }, [theme, themePref, accent]);
+  }, [themePref, accent]);
 
   // ---------- App data ----------
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -163,6 +177,8 @@ export default function App() {
 
   // ---------- Report + live run ----------
   const [report, setReport] = useState<ResearchReport | null>(null);
+  const reportRef = useRef<ResearchReport | null>(null);
+  reportRef.current = report;
   const [reportLoading, setReportLoading] = useState(false);
   const [reloadingReport, setReloadingReport] = useState(false);
   const reloadingReportRef = useRef(false);
@@ -181,6 +197,7 @@ export default function App() {
   });
   const [showMobileBar, setShowMobileBar] = useState(false);
   const asideBodyRef = useRef<HTMLDivElement | null>(null);
+  const savedMapStateRef = useRef<PerReportMapViewState | null>(null);
 
   const updateLive = useCallback((runId: string, patch: (prev: LiveRun) => LiveRun) => {
     setLive((prev) => (prev && prev.runId === runId ? patch(prev) : prev));
@@ -193,6 +210,9 @@ export default function App() {
   const loadReport = useCallback(
     (runId: string, isCurrent: () => boolean) =>
       loadCurrentReport(runId, api.getRun, () => isCurrent() && isRunOnRoute(runId), (full) => {
+        if (savedMapStateRef.current?.runId !== full.run_id) {
+          savedMapStateRef.current = null;
+        }
         setReport(full);
         setReportError(null);
         setTopic(full.topic);
@@ -446,6 +466,9 @@ export default function App() {
     try {
       const res = await api.seedDemo();
       // Leave the active research stream connected while viewing the example.
+      if (savedMapStateRef.current?.runId !== res.report.run_id) {
+        savedMapStateRef.current = null;
+      }
       setReport(res.report);
       setReportError(null);
       setTopic(res.report.topic);
@@ -461,6 +484,11 @@ export default function App() {
 
   const handleOpenSource = useCallback((sourceId: string, claimId?: string) => {
     setSelection({ sourceId, claimId: claimId || null });
+    savedMapStateRef.current = syncSavedMapSelection(
+      savedMapStateRef.current,
+      reportRef.current?.run_id ?? null,
+      claimId
+    );
     setSideTab("sources");
     if (!isDesktop()) {
       setMobilePane("sources");
@@ -620,6 +648,8 @@ export default function App() {
     { id: "map" as const, label: "Map" },
   ];
 
+  const savedMapState = resolvePerReportMapState(savedMapStateRef.current, reportForRoute?.run_id ?? null);
+
   const panel = (
     <>
       {sideTab === "sources" && (
@@ -629,6 +659,11 @@ export default function App() {
           selectedClaimId={selection.claimId}
           onSelect={(sourceId, claimId) => {
             setSelection({ sourceId, claimId: claimId || null });
+            savedMapStateRef.current = syncSavedMapSelection(
+              savedMapStateRef.current,
+              reportForRoute?.run_id ?? null,
+              claimId
+            );
             if (!sourceId) asideBodyRef.current?.scrollTo({ top: 0 });
           }}
         />
@@ -640,7 +675,20 @@ export default function App() {
         />
       )}
       {sideTab === "map" && (
-        <EvidenceGraphView report={reportForRoute} theme={theme} accent={accent} onSelectSource={handleOpenSource} />
+        <EvidenceGraphView
+          key={reportForRoute?.run_id ?? "empty"}
+          report={reportForRoute}
+          theme={theme}
+          accent={accent}
+          selectedClaimId={selection.claimId}
+          initialFilter={savedMapState.filter}
+          initialViewport={savedMapState.viewport}
+          initialSelectedNodeId={savedMapState.selectedNodeId}
+          onViewStateChange={(next) => {
+            savedMapStateRef.current = next;
+          }}
+          onSelectSource={handleOpenSource}
+        />
       )}
     </>
   );

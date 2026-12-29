@@ -1,49 +1,112 @@
 import { useEffect, useMemo, useState } from "react";
-import { Background, Controls, MarkerType, ReactFlow, type Edge, type Node } from "@xyflow/react";
+import { Background, Controls, ReactFlow } from "@xyflow/react";
 import { Maximize2, Minimize2 } from "lucide-react";
+import {
+  applySelectionNodeChanges,
+  areEvidenceMapColorsEqual,
+  buildEvidenceMapElements,
+  buildEvidenceMapInstanceKey,
+  DEFAULT_EVIDENCE_MAP_VIEWPORT,
+  resolveEvidenceMapColors,
+  resolveInitialMapSelection,
+  type EvidenceMapColors,
+  type EvidenceMapFilter,
+  type EvidenceMapViewport,
+  type PerReportMapViewState,
+} from "../lib/evidence-map";
 import { sourceNumber, type AccentColor, type ThemeMode } from "../lib/labels";
-import type { EdgeRelation, ResearchReport } from "../types";
+import type { AtomicClaim, ResearchReport } from "../types";
 import { Button } from "./ui";
 
 interface EvidenceGraphViewProps {
   report: ResearchReport | null;
   theme: ThemeMode;
   accent: AccentColor;
+  selectedClaimId?: string | null;
+  initialFilter?: EvidenceMapFilter;
+  initialViewport?: EvidenceMapViewport | null;
+  initialSelectedNodeId?: string | null;
+  onViewStateChange?: (state: PerReportMapViewState) => void;
   onSelectSource: (sourceId: string, highlightClaimId?: string) => void;
 }
 
-const EDGE_LABELS: Record<EdgeRelation, string> = {
-  supports: "Agrees",
-  contradicts: "Disagrees",
-  supersedes: "Updates",
-  nuances: "Adds detail",
-};
-
-const COLUMN_WIDTH = 270;
-const NODE_WIDTH = 236;
-const ROW_HEIGHT = 128;
-
-type Filter = "all" | "disagreements";
-
-function readColors() {
-  const styles = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
-  return {
-    surface: v("--surface", "#FFFFFF"),
-    surface2: v("--surface-2", "#F2F0EC"),
-    border: v("--border-strong", "#C9C4BB"),
-    text: v("--text", "#18181B"),
-    muted: v("--text-muted", "#52525B"),
-    accent: v("--accent", "#1D4ED8"),
-    ok: v("--ok-text", "#166534"),
-    caution: v("--caution-text", "#92400E"),
-    cautionBorder: v("--caution-border", "#FCD34D"),
-  };
+function renderClaimCard(claim: AtomicClaim, colors: EvidenceMapColors, statusColor: string) {
+  return (
+    <div className="text-left">
+      <div className="text-[11px] font-semibold flex items-center justify-between gap-2">
+        <span style={{ color: colors.accent }}>Source {sourceNumber(claim.source_id)}</span>
+        <span style={{ color: statusColor }}>{claim.quote_verified ? "Confirmed" : "Needs check"}</span>
+      </div>
+      <div className="text-xs line-clamp-3 mt-1 leading-snug" style={{ color: colors.text }}>
+        {claim.statement}
+      </div>
+    </div>
+  );
 }
 
-export function EvidenceGraphView({ report, theme, accent, onSelectSource }: EvidenceGraphViewProps) {
-  const [filter, setFilter] = useState<Filter>("all");
+export function EvidenceGraphView({
+  report,
+  theme,
+  accent,
+  selectedClaimId = null,
+  initialFilter = "all",
+  initialViewport = null,
+  initialSelectedNodeId,
+  onViewStateChange,
+  onSelectSource,
+}: EvidenceGraphViewProps) {
+  const reportId = report?.run_id ?? null;
+  const claimIdSet = useMemo(
+    () => new Set(report ? report.evidence_graph.claims.map((cl) => cl.claim_id) : []),
+    [report]
+  );
+
+  const [prevReportId, setPrevReportId] = useState<string | null>(reportId);
+  const [prevSelectedClaimId, setPrevSelectedClaimId] = useState<string | null>(selectedClaimId);
+  const [filter, setFilter] = useState<EvidenceMapFilter>(initialFilter);
   const [fullscreen, setFullscreen] = useState(false);
+  const [panelViewport, setPanelViewport] = useState<EvidenceMapViewport | null>(initialViewport);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() =>
+    resolveInitialMapSelection(initialSelectedNodeId, selectedClaimId, claimIdSet)
+  );
+
+  // Reset graph filter, fullscreen, viewport, and node selection synchronously on report switch
+  // so no visual state ever leaks between reports, while preserving same-report interactions.
+  if (reportId !== prevReportId) {
+    setPrevReportId(reportId);
+    setPrevSelectedClaimId(selectedClaimId);
+    setFilter("all");
+    setFullscreen(false);
+    setPanelViewport(null);
+    setSelectedNodeId(null);
+  } else if (selectedClaimId !== prevSelectedClaimId) {
+    setPrevSelectedClaimId(selectedClaimId);
+    setSelectedNodeId(selectedClaimId && claimIdSet.has(selectedClaimId) ? selectedClaimId : null);
+  }
+
+  // Always derive layout-safe colors for the current (theme, accent) without reading stale
+  // pre-effect CSS variables during render; reconcile with live CSS custom properties post-commit.
+  const baseColors = useMemo(() => resolveEvidenceMapColors(theme, accent), [theme, accent]);
+  const [computedOverride, setComputedOverride] = useState<{
+    theme: ThemeMode;
+    accent: AccentColor;
+    colors: EvidenceMapColors;
+  } | null>(null);
+
+  useEffect(() => {
+    const synced = resolveEvidenceMapColors(theme, accent);
+    setComputedOverride((prev) => {
+      if (prev && prev.theme === theme && prev.accent === accent && areEvidenceMapColorsEqual(prev.colors, synced)) {
+        return prev;
+      }
+      return areEvidenceMapColorsEqual(baseColors, synced) ? null : { theme, accent, colors: synced };
+    });
+  }, [theme, accent, baseColors]);
+
+  const colors =
+    computedOverride && computedOverride.theme === theme && computedOverride.accent === accent
+      ? computedOverride.colors
+      : baseColors;
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -59,117 +122,17 @@ export function EvidenceGraphView({ report, theme, accent, onSelectSource }: Evi
     };
   }, [fullscreen]);
 
-  const { nodes, edges, linkCount, columnCount } = useMemo(() => {
-    if (!report) return { nodes: [] as Node[], edges: [] as Edge[], linkCount: 0, columnCount: 0 };
-    const c = readColors();
-    const graph = report.evidence_graph;
-
-    const relevantEdges = graph.edges.filter((e) =>
-      filter === "all" ? true : e.relation === "contradicts" || e.relation === "supersedes"
-    );
-    const conflictClaimIds = new Set(graph.conflicts.flatMap((k) => [...k.claim_a_ids, ...k.claim_b_ids]));
-    const linkedIds = new Set(relevantEdges.flatMap((e) => [e.source_claim_id, e.target_claim_id]));
-    const claims =
-      filter === "all"
-        ? graph.claims
-        : graph.claims.filter((cl) => linkedIds.has(cl.claim_id) || conflictClaimIds.has(cl.claim_id));
-
-    // One column per topic, so related claims sit together and the map stays compact.
-    const clusters: string[] = [];
-    claims.forEach((cl) => {
-      if (!clusters.includes(cl.topic_cluster)) clusters.push(cl.topic_cluster);
-    });
-
-    const builtNodes: Node[] = [];
-    clusters.forEach((cluster, ci) => {
-      builtNodes.push({
-        id: `cluster-${ci}`,
-        position: { x: ci * COLUMN_WIDTH, y: 0 },
-        selectable: false,
-        draggable: false,
-        connectable: false,
-        data: { label: cluster },
-        style: {
-          width: NODE_WIDTH,
-          background: c.surface2,
-          color: c.text,
-          border: "none",
-          borderRadius: 8,
-          padding: "6px 10px",
-          fontWeight: 700,
-          fontSize: 12,
-          textAlign: "left",
-        },
-      });
-      claims
-        .filter((cl) => cl.topic_cluster === cluster)
-        .forEach((claim, ri) => {
-          const inConflict = conflictClaimIds.has(claim.claim_id);
-          const statusColor = claim.quote_verified ? c.ok : c.caution;
-          builtNodes.push({
-            id: claim.claim_id,
-            position: { x: ci * COLUMN_WIDTH, y: 52 + ri * ROW_HEIGHT },
-            connectable: false,
-            ariaLabel: `Source ${sourceNumber(claim.source_id)}: ${claim.statement}`,
-            data: {
-              label: (
-                <div className="text-left">
-                  <div className="text-[11px] font-semibold flex items-center justify-between gap-2">
-                    <span style={{ color: c.accent }}>Source {sourceNumber(claim.source_id)}</span>
-                    <span style={{ color: statusColor }}>{claim.quote_verified ? "Confirmed" : "Needs check"}</span>
-                  </div>
-                  <div className="text-xs line-clamp-3 mt-1 leading-snug" style={{ color: c.text }}>
-                    {claim.statement}
-                  </div>
-                </div>
-              ),
-            },
-            style: {
-              width: NODE_WIDTH,
-              background: c.surface,
-              color: c.text,
-              border: `1.5px solid ${inConflict ? c.cautionBorder : c.border}`,
-              borderLeft: `4px solid ${statusColor}`,
-              borderRadius: 10,
-              padding: 10,
-            },
-          });
-        });
-    });
-
-    const visibleIds = new Set(claims.map((cl) => cl.claim_id));
-    const builtEdges: Edge[] = relevantEdges
-      .filter((e) => visibleIds.has(e.source_claim_id) && visibleIds.has(e.target_claim_id))
-      .map((edge) => {
-        const stroke =
-          edge.relation === "supports"
-            ? c.ok
-            : edge.relation === "contradicts"
-            ? c.caution
-            : edge.relation === "supersedes"
-            ? c.accent
-            : c.muted;
-        return {
-          id: edge.edge_id,
-          source: edge.source_claim_id,
-          target: edge.target_claim_id,
-          label: EDGE_LABELS[edge.relation] || edge.relation,
-          labelStyle: { fill: stroke, fontSize: 10, fontWeight: 700 },
-          labelBgStyle: { fill: c.surface, fillOpacity: 0.95 },
-          labelBgPadding: [4, 2] as [number, number],
-          style: {
-            stroke,
-            strokeWidth: edge.relation === "contradicts" ? 2.4 : 1.6,
-            strokeDasharray: edge.relation === "contradicts" ? "6 4" : undefined,
-          },
-          markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
-        };
-      });
-
-    return { nodes: builtNodes, edges: builtEdges, linkCount: builtEdges.length, columnCount: clusters.length };
-    // theme/accent are dependencies because colours are read from CSS variables
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [report, theme, accent, filter]);
+  const { nodes, edges, linkCount, columnCount } = useMemo(
+    () =>
+      buildEvidenceMapElements({
+        report,
+        filter,
+        colors,
+        selectedNodeId,
+        renderClaimLabel: renderClaimCard,
+      }),
+    [report, filter, colors, selectedNodeId]
+  );
 
   if (!report) {
     return (
@@ -186,34 +149,91 @@ export function EvidenceGraphView({ report, theme, accent, onSelectSource }: Evi
     { label: "Adds detail", color: "var(--text-muted)", dashed: false },
   ];
 
-  const fitAll = fullscreen || columnCount <= 1;
+  const hasSavedPanelViewport = !fullscreen && panelViewport !== null;
+  const fitAll = fullscreen || (!hasSavedPanelViewport && columnCount <= 1);
+  const flowKey = buildEvidenceMapInstanceKey(report.run_id, fullscreen, filter);
+
+  const persistViewState = (
+    nextFilter: EvidenceMapFilter,
+    nextViewport: EvidenceMapViewport | null,
+    nextSelectedNodeId: string | null
+  ) => {
+    onViewStateChange?.({
+      runId: report.run_id,
+      filter: nextFilter,
+      viewport: nextViewport,
+      selectedNodeId: nextSelectedNodeId,
+    });
+  };
+
+  const commitSelection = (nextSelectedNodeId: string | null) => {
+    setSelectedNodeId(nextSelectedNodeId);
+    persistViewState(filter, panelViewport, nextSelectedNodeId);
+  };
+
+  const handleFilterChange = (nextFilter: EvidenceMapFilter) => {
+    if (nextFilter === filter) return;
+    const filteredElements = buildEvidenceMapElements({
+      report,
+      filter: nextFilter,
+      colors,
+      selectedNodeId,
+    });
+    const nextSelected =
+      selectedNodeId && filteredElements.nodes.some((n) => n.id === selectedNodeId) ? selectedNodeId : null;
+    setFilter(nextFilter);
+    setPanelViewport(null);
+    setSelectedNodeId(nextSelected);
+    persistViewState(nextFilter, null, nextSelected);
+  };
 
   const canvas = (
     <div
       className={`rounded-xl border overflow-hidden ${fullscreen ? "flex-1" : "h-[480px]"}`}
-      style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+      style={{ background: colors.bg, borderColor: "var(--border)" }}
     >
       <ReactFlow
-        key={`${fullscreen}-${filter}`}
+        key={flowKey}
+        colorMode={theme}
         nodes={nodes}
         edges={edges}
         // Fitting several topic columns into the narrow side panel makes the cards unreadable,
-        // so the panel opens at a legible zoom on the first column and lets people pan.
+        // so the panel opens at a legible zoom on the first column and preserves user pan/zoom
+        // for the same report without carrying it across reports.
         fitView={fitAll}
         fitViewOptions={{ padding: 0.15 }}
-        defaultViewport={{ x: 16, y: 16, zoom: 0.85 }}
+        defaultViewport={
+          fullscreen ? DEFAULT_EVIDENCE_MAP_VIEWPORT : panelViewport ?? DEFAULT_EVIDENCE_MAP_VIEWPORT
+        }
         minZoom={0.2}
         nodesConnectable={false}
         proOptions={{ hideAttribution: false }}
+        onNodesChange={(changes) => {
+          const nextSelected = applySelectionNodeChanges(selectedNodeId, changes, claimIdSet);
+          if (nextSelected !== selectedNodeId) {
+            commitSelection(nextSelected);
+          }
+        }}
+        onPaneClick={() => {
+          if (selectedNodeId !== null) {
+            commitSelection(null);
+          }
+        }}
+        onMoveEnd={(_, nextViewport) => {
+          if (fullscreen) return;
+          setPanelViewport(nextViewport);
+          persistViewState(filter, nextViewport, selectedNodeId);
+        }}
         onNodeClick={(_, node) => {
           const claim = report.evidence_graph.claims.find((cl) => cl.claim_id === node.id);
           if (claim) {
+            commitSelection(claim.claim_id);
             setFullscreen(false);
             onSelectSource(claim.source_id, claim.claim_id);
           }
         }}
       >
-        <Background gap={24} size={1} />
+        <Background bgColor={colors.bg} color={colors.gridDot} gap={24} size={1} />
         <Controls showInteractive={false} />
       </ReactFlow>
     </div>
@@ -232,7 +252,7 @@ export function EvidenceGraphView({ report, theme, accent, onSelectSource }: Evi
             key={id}
             type="button"
             aria-pressed={filter === id}
-            onClick={() => setFilter(id)}
+            onClick={() => handleFilterChange(id)}
             className="min-h-[32px] px-2.5 rounded-md text-xs font-semibold"
             style={
               filter === id
