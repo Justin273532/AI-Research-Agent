@@ -42,6 +42,10 @@ def test_known_spa_routes_still_return_200_html(tmp_path: Path, monkeypatch) -> 
         assert "Content-Security-Policy" in res.headers
 
 
+def _vary_tokens(response) -> set[str]:
+    return {tok.strip().lower() for tok in response.headers.get("vary", "").split(",") if tok.strip()}
+
+
 def test_unknown_eligible_html_get_routes_render_spa_not_found_with_404_status(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -52,7 +56,7 @@ def test_unknown_eligible_html_get_routes_render_spa_not_found_with_404_status(
         assert res.headers["content-type"].startswith("text/html"), path
         assert '<div id="root">' in res.text
         assert res.headers.get("cache-control") == "no-cache"
-        assert "Accept" in res.headers.get("vary", "")
+        assert {"accept", "sec-fetch-dest"}.issubset(_vary_tokens(res))
         assert "Content-Security-Policy" in res.headers
         assert res.headers.get("x-content-type-options") == "nosniff"
 
@@ -63,6 +67,8 @@ def test_non_html_clients_receive_json_404_on_unknown_pages(tmp_path: Path, monk
         {"Accept": "application/json"},
         {"Accept": "*/*"},
         {"Accept": "text/html;q=0, */*;q=0.8"},
+        {"Accept": "text/html;q=0,application/xhtml+xml"},
+        {"Accept": "application/xhtml+xml"},
         {"Accept": "application/json, text/html;q=0.2"},
         {"Accept": "text/html", "Sec-Fetch-Dest": "empty"},
         {"Accept": "text/html", "Sec-Fetch-Dest": "script"},
@@ -71,6 +77,33 @@ def test_non_html_clients_receive_json_404_on_unknown_pages(tmp_path: Path, monk
         assert res.status_code == 404, headers
         assert res.headers["content-type"].startswith("application/json"), headers
         assert res.json() == {"detail": "Not Found"}
+        assert res.headers.get("cache-control") == "no-cache"
+        assert {"accept", "sec-fetch-dest"}.issubset(_vary_tokens(res))
+
+
+def test_spa_not_found_vary_preserves_origin_for_cors_requests(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    cors_html = client.get(
+        "/does-not-exist",
+        headers={**BROWSER_HTML_HEADERS, "Origin": "http://localhost:5173"},
+    )
+    assert cors_html.status_code == 404
+    assert cors_html.headers["content-type"].startswith("text/html")
+    assert cors_html.headers.get("cache-control") == "no-cache"
+    assert {"accept", "sec-fetch-dest", "origin"}.issubset(_vary_tokens(cors_html))
+
+    cors_json = client.get(
+        "/does-not-exist",
+        headers={
+            "Accept": "text/html",
+            "Sec-Fetch-Dest": "empty",
+            "Origin": "http://localhost:5173",
+        },
+    )
+    assert cors_json.status_code == 404
+    assert cors_json.headers["content-type"].startswith("application/json")
+    assert cors_json.headers.get("cache-control") == "no-cache"
+    assert {"accept", "sec-fetch-dest", "origin"}.issubset(_vary_tokens(cors_json))
 
 
 def test_unknown_api_and_static_asset_requests_remain_true_404_even_with_html_accept(
