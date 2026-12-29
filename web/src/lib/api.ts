@@ -53,7 +53,7 @@ export const api = {
   deleteRun: (runId: string) =>
     apiFetch<{ run_id: string; deleted: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" }),
   startResearch: (payload: { topic: string; depth: Depth; use_cache: boolean; enable_skeptic: boolean }) =>
-    apiFetch<{ run_id: string }>("/api/research", { method: "POST", body: JSON.stringify(payload) }),
+    apiFetch<{ run_id: string; started_at?: number }>("/api/research", { method: "POST", body: JSON.stringify(payload) }),
   researchStatus: (runId: string) =>
     apiFetch<RunStatusInfo>(`/api/research/${encodeURIComponent(runId)}/status`),
   cancelResearch: (runId: string) =>
@@ -79,13 +79,18 @@ export const api = {
 };
 
 export interface StreamHandlers {
-  onEvent: (ev: ProgressEvent) => void;
+  onEvent: (ev: ProgressEvent, eventId?: number | null) => void;
   onComplete: () => void;
   onError: (msg: string) => void;
   onCancelled: () => void;
   /** The stream is gone (server restarted or run expired); caller should check run status. */
   onLost: () => void;
   onConnectionChange?: (reconnecting: boolean) => void;
+}
+
+export interface StreamSubscribeOptions {
+  /** Zero-based event index to resume from (`?from=<index>`). */
+  fromIndex?: number;
 }
 
 const STREAM_EVENT_TYPES = [
@@ -98,16 +103,37 @@ const STREAM_EVENT_TYPES = [
   "run_cancelled",
 ];
 const MAX_RECONNECT_ATTEMPTS = 8;
+const SSE_EVENT_ID_RE = /^\d{1,20}$/;
+
+/** Parse a strictly non-negative ASCII integer SSE `lastEventId`, returning `null` if invalid. */
+export function parseSseEventId(raw: unknown): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!SSE_EVENT_ID_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
 
 /**
- * Subscribe to a run's live events. The server replays the full event log on connect and
- * tags each event with an id, so the browser's built-in EventSource reconnection resumes
- * exactly where it left off after a network blip.
+ * Subscribe to a run's live events. The server tags every event with a 0-based monotonic `id:`,
+ * so automatic reconnects (`Last-Event-ID`) and manual reconnects (`?from=<next>`) resume strictly
+ * after the last confirmed cursor without replaying or rewinding state on duplicate/stale events.
  */
-export function subscribeResearchStream(runId: string, handlers: StreamHandlers): () => void {
-  const es = new EventSource(`/api/research/${encodeURIComponent(runId)}/stream`);
+export function subscribeResearchStream(
+  runId: string,
+  handlers: StreamHandlers,
+  options?: StreamSubscribeOptions
+): () => void {
+  const initialFrom =
+    typeof options?.fromIndex === "number" && Number.isSafeInteger(options.fromIndex) && options.fromIndex > 0
+      ? options.fromIndex
+      : 0;
+  const baseUrl = `/api/research/${encodeURIComponent(runId)}/stream`;
+  const url = initialFrom > 0 ? `${baseUrl}?from=${initialFrom}` : baseUrl;
+  const es = new EventSource(url);
   let settled = false;
   let failures = 0;
+  let lastConfirmedId = initialFrom > 0 ? initialFrom - 1 : -1;
 
   const settle = (fn: () => void) => {
     if (settled) return;
@@ -120,13 +146,20 @@ export function subscribeResearchStream(runId: string, handlers: StreamHandlers)
     if (settled) return;
     failures = 0;
     handlers.onConnectionChange?.(false);
+    const eventId = parseSseEventId(e.lastEventId);
+    if (eventId !== null && eventId <= lastConfirmedId) {
+      return;
+    }
     let parsed: ProgressEvent;
     try {
       parsed = JSON.parse(e.data) as ProgressEvent;
     } catch {
       return;
     }
-    handlers.onEvent(parsed);
+    if (eventId !== null) {
+      lastConfirmedId = eventId;
+    }
+    handlers.onEvent(parsed, eventId);
     if (parsed.event_type === "run_complete") settle(handlers.onComplete);
     else if (parsed.event_type === "run_error") settle(() => handlers.onError(parsed.message));
     else if (parsed.event_type === "run_cancelled") settle(handlers.onCancelled);
