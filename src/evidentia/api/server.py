@@ -15,10 +15,12 @@ import uuid
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from evidentia.api.demo_data import build_demo_report
 from evidentia.cancellation import RunCancelController, cancellation_scope
@@ -552,6 +554,125 @@ STATIC_DIR = Path(__file__).parent / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
 if (STATIC_DIR / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="web-assets")
+
+_NON_SPA_TOP_SEGMENTS = frozenset({"api", "assets", "docs", "redoc", "openapi.json", ".well-known"})
+_ALLOWED_HTML_FETCH_DESTS = frozenset({"", "document", "iframe", "nested-document"})
+
+
+def _parse_accept_quality(params: list[str]) -> float | None:
+    """Parse an RFC 9110 `q=` parameter from media-range params; returns None if malformed."""
+    q_value = 1.0
+    for param in params:
+        key, sep, val = param.partition("=")
+        if sep and key.strip().lower() == "q":
+            try:
+                parsed = float(val.strip())
+            except ValueError:
+                return None
+            if not (0.0 <= parsed <= 1.0):
+                return None
+            q_value = parsed
+    return q_value
+
+
+def _append_vary_headers(response: Response, *header_names: str) -> None:
+    """Append Vary header tokens without duplicating or overwriting existing values (e.g. Origin)."""
+    existing_raw = response.headers.get("Vary", "")
+    tokens = [tok.strip() for tok in existing_raw.split(",") if tok.strip()]
+    seen = {tok.lower() for tok in tokens}
+    for name in header_names:
+        if name.lower() not in seen:
+            tokens.append(name)
+            seen.add(name.lower())
+    if tokens:
+        response.headers["Vary"] = ", ".join(tokens)
+
+
+def _accepts_html(accept_header: str) -> bool:
+    """Return True only when the client explicitly accepts `text/html` (`q > 0`) without preferring JSON."""
+    if not accept_header:
+        return False
+    text_html_q: float | None = None
+    text_html_rejected = False
+    json_q: float | None = None
+    for raw_item in accept_header.split(","):
+        parts = [p.strip() for p in raw_item.split(";") if p.strip()]
+        if not parts:
+            continue
+        media = parts[0].lower()
+        q_val = _parse_accept_quality(parts[1:])
+        if q_val is None:
+            continue
+        if media == "text/html":
+            if q_val <= 0.0:
+                text_html_rejected = True
+            text_html_q = q_val if text_html_q is None else max(text_html_q, q_val)
+        elif media == "application/json" or (media.startswith("application/") and media.endswith("+json")):
+            json_q = q_val if json_q is None else max(json_q, q_val)
+    if text_html_rejected or text_html_q is None or text_html_q <= 0.0:
+        return False
+    if json_q is not None and json_q > text_html_q:
+        return False
+    return True
+
+
+def _is_eligible_spa_not_found_path(request: Request) -> bool:
+    """Return True if the request path is a safe user-facing SPA page route (not API or static asset)."""
+    raw_path_bytes = request.scope.get("raw_path")
+    if isinstance(raw_path_bytes, (bytes, bytearray)):
+        raw_path_str = raw_path_bytes.decode("latin-1", errors="ignore").lower()
+        if any(tok in raw_path_str for tok in ("%2e", "%2f", "%5c", "%00", "..", "\\")):
+            return False
+
+    path = request.url.path or ""
+    if not path.startswith("/") or "\\" in path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+
+    segments = [seg for seg in path.split("/") if seg]
+    if not segments:
+        return False
+    if any(seg in {".", ".."} for seg in segments):
+        return False
+    if segments[0].lower() in _NON_SPA_TOP_SEGMENTS:
+        return False
+    # Reject file/asset-like paths (e.g. /favicon.ico, /robots.txt, /foo/bar.js, /.env)
+    if "." in segments[-1]:
+        return False
+    return True
+
+
+def _is_eligible_spa_not_found_request(request: Request) -> bool:
+    """Return True only for browser HTML GET navigations to unknown non-API/non-asset paths."""
+    if request.method != "GET":
+        return False
+    if not STATIC_INDEX.is_file():
+        return False
+    if not _is_eligible_spa_not_found_path(request):
+        return False
+    sec_fetch_dest = (request.headers.get("sec-fetch-dest") or "").strip().lower()
+    if sec_fetch_dest not in _ALLOWED_HTML_FETCH_DESTS:
+        return False
+    return _accepts_html(request.headers.get("accept") or "")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def spa_aware_http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+) -> Response:
+    """Render the SPA not-found shell (with true HTTP 404) for eligible browser HTML GET routes."""
+    if exc.status_code == 404 and request.method == "GET" and _is_eligible_spa_not_found_path(request):
+        if _is_eligible_spa_not_found_request(request):
+            response: Response = FileResponse(
+                STATIC_INDEX,
+                status_code=404,
+                headers={"Cache-Control": "no-cache"},
+            )
+        else:
+            response = await http_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "no-cache"
+        _append_vary_headers(response, "Accept", "Sec-Fetch-Dest")
+        return response
+    return await http_exception_handler(request, exc)
 
 
 def _serve_spa() -> FileResponse:

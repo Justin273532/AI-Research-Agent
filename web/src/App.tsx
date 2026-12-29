@@ -438,6 +438,7 @@ export default function App() {
     let title = `${base} | Source-Checked Research`;
     if (route.name === "history") title = `History · ${base}`;
     else if (route.name === "quality") title = `Quality checks · ${base}`;
+    else if (route.name === "notfound") title = `Page not found · ${base}`;
     else if (route.name === "run") {
       const t = live?.runId === route.runId ? live.topic : report?.run_id === route.runId ? report.topic : "";
       if (t) title = `${live?.runId === route.runId && live.phase === "running" ? "Researching: " : ""}${t} · ${base}`;
@@ -947,9 +948,12 @@ export default function App() {
             <EmptyState
               title="Page not found"
               action={
-                <Button variant="primary" onClick={() => nav("/")}>
-                  Go to research
-                </Button>
+                <>
+                  <Button variant="primary" onClick={() => nav("/")}>
+                    Go to research
+                  </Button>
+                  <Button onClick={() => nav("/history")}>Open history</Button>
+                </>
               }
             >
               This address doesn't match any page in Evidentia.
