@@ -575,11 +575,25 @@ def _parse_accept_quality(params: list[str]) -> float | None:
     return q_value
 
 
+def _append_vary_headers(response: Response, *header_names: str) -> None:
+    """Append Vary header tokens without duplicating or overwriting existing values (e.g. Origin)."""
+    existing_raw = response.headers.get("Vary", "")
+    tokens = [tok.strip() for tok in existing_raw.split(",") if tok.strip()]
+    seen = {tok.lower() for tok in tokens}
+    for name in header_names:
+        if name.lower() not in seen:
+            tokens.append(name)
+            seen.add(name.lower())
+    if tokens:
+        response.headers["Vary"] = ", ".join(tokens)
+
+
 def _accepts_html(accept_header: str) -> bool:
-    """Return True only when the client explicitly accepts HTML (`q > 0`) without preferring JSON."""
+    """Return True only when the client explicitly accepts `text/html` (`q > 0`) without preferring JSON."""
     if not accept_header:
         return False
-    html_q: float | None = None
+    text_html_q: float | None = None
+    text_html_rejected = False
     json_q: float | None = None
     for raw_item in accept_header.split(","):
         parts = [p.strip() for p in raw_item.split(";") if p.strip()]
@@ -589,13 +603,15 @@ def _accepts_html(accept_header: str) -> bool:
         q_val = _parse_accept_quality(parts[1:])
         if q_val is None:
             continue
-        if media in {"text/html", "application/xhtml+xml"}:
-            html_q = q_val if html_q is None else max(html_q, q_val)
+        if media == "text/html":
+            if q_val <= 0.0:
+                text_html_rejected = True
+            text_html_q = q_val if text_html_q is None else max(text_html_q, q_val)
         elif media == "application/json" or (media.startswith("application/") and media.endswith("+json")):
             json_q = q_val if json_q is None else max(json_q, q_val)
-    if html_q is None or html_q <= 0.0:
+    if text_html_rejected or text_html_q is None or text_html_q <= 0.0:
         return False
-    if json_q is not None and json_q > html_q:
+    if json_q is not None and json_q > text_html_q:
         return False
     return True
 
@@ -646,13 +662,15 @@ async def spa_aware_http_exception_handler(
     """Render the SPA not-found shell (with true HTTP 404) for eligible browser HTML GET routes."""
     if exc.status_code == 404 and request.method == "GET" and _is_eligible_spa_not_found_path(request):
         if _is_eligible_spa_not_found_request(request):
-            return FileResponse(
+            response: Response = FileResponse(
                 STATIC_INDEX,
                 status_code=404,
-                headers={"Cache-Control": "no-cache", "Vary": "Accept"},
+                headers={"Cache-Control": "no-cache"},
             )
-        response = await http_exception_handler(request, exc)
-        response.headers.setdefault("Vary", "Accept")
+        else:
+            response = await http_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "no-cache"
+        _append_vary_headers(response, "Accept", "Sec-Fetch-Dest")
         return response
     return await http_exception_handler(request, exc)
 
