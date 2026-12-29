@@ -20,6 +20,19 @@ export interface PerReportMapViewState {
   runId: string;
   filter: EvidenceMapFilter;
   viewport: EvidenceMapViewport | null;
+  /**
+   * Persisted graph selection for this report:
+   * - `string`: selected claim node ID
+   * - `null`: explicitly deselected in the map (must not revert to an older source selection)
+   * - `undefined`: not yet set by map interaction
+   */
+  selectedNodeId?: string | null;
+}
+
+export interface NodeSelectionChangeLike {
+  type: string;
+  id?: string;
+  selected?: boolean;
 }
 
 export interface EvidenceMapColors {
@@ -184,11 +197,64 @@ export function buildEvidenceMapInstanceKey(
 export function resolvePerReportMapState(
   saved: PerReportMapViewState | null,
   runId: string | null
-): { filter: EvidenceMapFilter; viewport: EvidenceMapViewport | null } {
+): {
+  filter: EvidenceMapFilter;
+  viewport: EvidenceMapViewport | null;
+  selectedNodeId: string | null | undefined;
+} {
   if (!saved || !runId || saved.runId !== runId) {
-    return { filter: "all", viewport: null };
+    return { filter: "all", viewport: null, selectedNodeId: undefined };
   }
-  return { filter: saved.filter, viewport: saved.viewport };
+  return {
+    filter: saved.filter,
+    viewport: saved.viewport,
+    selectedNodeId: saved.selectedNodeId,
+  };
+}
+
+export function resolveInitialMapSelection(
+  initialSelectedNodeId: string | null | undefined,
+  selectedClaimId: string | null | undefined,
+  validClaimIds: ReadonlySet<string>
+): string | null {
+  if (initialSelectedNodeId !== undefined) {
+    return initialSelectedNodeId !== null && validClaimIds.has(initialSelectedNodeId)
+      ? initialSelectedNodeId
+      : null;
+  }
+  return selectedClaimId && validClaimIds.has(selectedClaimId) ? selectedClaimId : null;
+}
+
+/**
+ * Derive the next controlled single-node selection from React Flow `onNodesChange` events.
+ * Handles keyboard/pointer selection and canvas pane deselection without mutating node layout.
+ */
+export function applySelectionNodeChanges(
+  currentSelectedId: string | null,
+  changes: readonly NodeSelectionChangeLike[],
+  validClaimIds: ReadonlySet<string>
+): string | null {
+  let sawRelevantChange = false;
+  let explicitSelect: string | null = null;
+  let deselectedCurrent = false;
+
+  for (const change of changes) {
+    if (change.type !== "select" || typeof change.id !== "string") continue;
+    if (change.selected === true) {
+      if (validClaimIds.has(change.id)) {
+        explicitSelect = change.id;
+        sawRelevantChange = true;
+      }
+    } else if (change.selected === false && change.id === currentSelectedId) {
+      deselectedCurrent = true;
+      sawRelevantChange = true;
+    }
+  }
+
+  if (!sawRelevantChange) return currentSelectedId;
+  if (explicitSelect !== null) return explicitSelect;
+  if (deselectedCurrent) return null;
+  return currentSelectedId;
 }
 
 export interface BuildEvidenceMapOptions {
