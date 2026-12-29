@@ -212,6 +212,29 @@ export function resolvePerReportMapState(
   };
 }
 
+/**
+ * Synchronize an explicit claim selection or deselection (`string | null`) from the Source Drawer
+ * or Report Viewer into the per-report saved Evidence Map state.
+ *
+ * Ignores `undefined` so plain tab switches or browsing the source list preserve existing Map selection.
+ */
+export function syncSavedMapSelection(
+  saved: PerReportMapViewState | null,
+  runId: string | null,
+  claimId: string | null | undefined
+): PerReportMapViewState | null {
+  if (!runId || claimId === undefined) {
+    return saved;
+  }
+  const current = resolvePerReportMapState(saved, runId);
+  return {
+    runId,
+    filter: current.filter,
+    viewport: current.viewport,
+    selectedNodeId: claimId,
+  };
+}
+
 export function resolveInitialMapSelection(
   initialSelectedNodeId: string | null | undefined,
   selectedClaimId: string | null | undefined,
