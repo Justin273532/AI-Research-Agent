@@ -1,5 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ChevronRight, FlaskConical } from "lucide-react";
+import {
+  getEvalLimitOptions,
+  parseManualEvalLimit,
+  resolveEvalLimit,
+} from "../lib/eval-selection";
 import type { Tone } from "../lib/evidence";
 import { formatDateShort, pluralize } from "../lib/labels";
 import { linkProps, runPath } from "../lib/router";
@@ -8,6 +13,7 @@ import { Badge, Button, Card, EmptyState } from "./ui";
 
 interface EvalDashboardProps {
   benchmarks: BenchmarkCase[];
+  benchmarksLoading?: boolean;
   evalRuns: EvalSuiteReport[];
   running: boolean;
   canRun: boolean;
@@ -75,15 +81,18 @@ function CaseResult({ r }: { r: CaseEvalResult }) {
   );
 }
 
-export function EvalDashboard({ benchmarks, evalRuns, running, canRun, onRunEval }: EvalDashboardProps) {
+export function EvalDashboard({
+  benchmarks,
+  benchmarksLoading = false,
+  evalRuns,
+  running,
+  canRun,
+  onRunEval,
+}: EvalDashboardProps) {
   const total = benchmarks.length;
-  const [limit, setLimit] = useState(Math.min(2, Math.max(1, total)));
-
-  useEffect(() => {
-    if (total > 0 && limit > total) setLimit(total);
-  }, [total, limit]);
-
-  const countOptions = Array.from({ length: Math.max(1, total) }, (_, i) => i + 1);
+  const [manualLimit, setManualLimit] = useState<number | null>(null);
+  const effectiveLimit = resolveEvalLimit(total, manualLimit);
+  const countOptions = getEvalLimitOptions(total);
 
   return (
     <section className="anim-view max-w-4xl mx-auto px-5 py-8 space-y-7" aria-labelledby="quality-title">
@@ -103,23 +112,32 @@ export function EvalDashboard({ benchmarks, evalRuns, running, canRun, onRunEval
           </label>
           <select
             id="eval-count"
-            value={limit}
-            disabled={running}
-            onChange={(e) => setLimit(Number(e.target.value))}
+            value={effectiveLimit === null ? "" : String(effectiveLimit)}
+            disabled={running || effectiveLimit === null}
+            onChange={(e) => {
+              const parsed = parseManualEvalLimit(e.target.value, total);
+              if (parsed !== null) setManualLimit(parsed);
+            }}
             className="min-h-[44px] px-3 rounded-lg border text-sm"
             style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
           >
-            {countOptions.map((n) => (
-              <option key={n} value={n}>
-                {n === total && total > 1 ? `All ${n} questions` : pluralize(n, "question")}
-              </option>
-            ))}
+            {countOptions.length === 0 ? (
+              <option value="">{benchmarksLoading ? "Loading questions…" : "No test questions"}</option>
+            ) : (
+              countOptions.map((n) => (
+                <option key={n} value={n}>
+                  {n === total && total > 1 ? `All ${n} questions` : pluralize(n, "question")}
+                </option>
+              ))
+            )}
           </select>
           <Button
             variant="primary"
             loading={running}
-            disabled={!canRun || total === 0}
-            onClick={() => onRunEval(limit)}
+            disabled={!canRun || running || effectiveLimit === null}
+            onClick={() => {
+              if (effectiveLimit !== null) onRunEval(effectiveLimit);
+            }}
             icon={<FlaskConical size={16} aria-hidden="true" />}
           >
             {running ? "Running checks…" : "Run checks"}
