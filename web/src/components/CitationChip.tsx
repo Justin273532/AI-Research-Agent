@@ -2,6 +2,12 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { BookOpenText, CheckCircle2, ExternalLink, TriangleAlert, X } from "lucide-react";
 import { rankClaimsForCitation, resolveReceiptProvenance, type CitationRef } from "../lib/evidence";
+import {
+  focusOpenedDialog,
+  handlePopoverDialogKeyDown,
+  isOutsidePopoverTarget,
+  restoreDialogTriggerFocus,
+} from "../lib/interaction-a11y";
 import { TIER_LABELS, formatSourceDate, safeHttpUrl, sourceNumber } from "../lib/labels";
 import type { ResearchReport } from "../types";
 import { Badge, Button } from "./ui";
@@ -38,7 +44,7 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
 
   const close = useCallback((restoreFocus = false) => {
     setOpen(false);
-    if (restoreFocus) btnRef.current?.focus();
+    if (restoreFocus) restoreDialogTriggerFocus(btnRef.current);
   }, []);
 
   const place = useCallback(() => {
@@ -76,25 +82,26 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent | TouchEvent) => {
-      const t = e.target as Node;
-      if (popRef.current?.contains(t) || btnRef.current?.contains(t)) return;
-      close();
+      if (isOutsidePopoverTarget(e.target as Node | null, popRef.current, btnRef.current)) {
+        close();
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close(true);
+      handlePopoverDialogKeyDown(e, popRef.current, document.activeElement, () => close(true));
     };
     const onMove = () => place();
     document.addEventListener("mousedown", onDown);
     document.addEventListener("touchstart", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onMove);
     window.addEventListener("scroll", onMove, true);
     // Move focus into the dialog for keyboard and screen-reader users
-    requestAnimationFrame(() => popRef.current?.focus());
+    const raf = requestAnimationFrame(() => focusOpenedDialog(popRef.current));
     return () => {
+      cancelAnimationFrame(raf);
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("touchstart", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onMove);
       window.removeEventListener("scroll", onMove, true);
     };
@@ -102,7 +109,12 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
 
   if (!citation.valid || !source) {
     return (
-      <span className="cite-missing" title="This citation pointed to a source that was never retrieved, so it was not counted.">
+      <span
+        className="cite-missing"
+        role="note"
+        aria-label="Unresolved citation: source was not retrieved"
+        title="This citation pointed to a source that was never retrieved, so it was not counted."
+      >
         ?
       </span>
     );
@@ -172,7 +184,7 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
                   className="shrink-0 w-8 h-8 inline-flex items-center justify-center rounded-md btn-press"
                   style={{ color: "var(--text-muted)" }}
                 >
-                  <X size={16} />
+                  <X size={16} aria-hidden="true" />
                 </button>
               </div>
 
