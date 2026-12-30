@@ -719,6 +719,7 @@ export default function App() {
     } else if (reportForRoute) {
       main = (
         <ReportViewer
+          key={reportForRoute.run_id}
           report={reportForRoute}
           selectedSourceId={selection.sourceId}
           onOpenSource={handleOpenSource}
@@ -818,7 +819,7 @@ export default function App() {
             id="mobile-panel-report"
             role="tabpanel"
             aria-labelledby="mobile-tab-report"
-            className={unavailable || mobilePane === "report" ? "block" : "hidden lg:block"}
+            className={unavailable || mobilePane === "report" ? "block min-w-0" : "hidden lg:block min-w-0"}
           >
             {main}
           </div>
@@ -826,7 +827,7 @@ export default function App() {
           {!unavailable && (
           <aside
             aria-label="Supporting details"
-            className={`print-hidden rounded-xl border lg:sticky lg:top-[calc(var(--header-h)+16px)] lg:max-h-[calc(100dvh-var(--header-h)-32px)] flex-col overflow-hidden ${
+            className={`min-w-0 print-hidden rounded-xl border lg:sticky lg:top-[calc(var(--header-h)+16px)] lg:max-h-[calc(100dvh-var(--header-h)-32px)] flex-col overflow-hidden ${
               mobilePane !== "report" ? "flex" : "hidden lg:flex"
             }`}
             style={{ background: "var(--surface)", borderColor: "var(--border)" }}
