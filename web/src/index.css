@@ -342,6 +342,7 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
   .print-break-avoid { break-inside: avoid; }
   .cite-chip { border-color: #A1A1AA; }
   .prose-table-wrap { overflow: visible; border: none; }
+  .prose-report th, .prose-report td { overflow-wrap: anywhere; }
   .prose-report pre { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
   .prose-report pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
   a[href^="http"]:not(.no-print-url)::after { content: " (" attr(href) ")"; font-size: 8.5pt; color: #52525B; word-break: break-all; }
