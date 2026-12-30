@@ -27,6 +27,11 @@ import {
   safeHttpUrl,
   sourceNumber,
 } from "../lib/labels";
+import {
+  createReportSectionDisclosureState,
+  resolveReportOpenSections,
+  toggleReportSectionDisclosure,
+} from "../lib/report-layout";
 import type { ConflictDossier, ResearchReport, SourceDocument } from "../types";
 import { CitedMarkdown } from "./CitedMarkdown";
 import { Badge, Button, Card } from "./ui";
@@ -149,7 +154,7 @@ function ConflictCard({
             {CONFLICT_LABELS[conflict.conflict_type] || "Disagreement"}
           </Badge>
         </div>
-        <h3 className="text-base font-semibold leading-snug">{conflict.topic}</h3>
+        <h3 className="text-base font-semibold leading-snug break-words">{conflict.topic}</h3>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
@@ -158,13 +163,13 @@ function ConflictCard({
           return (
             <div
               key={side.label}
-              className="rounded-lg border p-3 flex flex-col gap-2"
+              className="rounded-lg border p-3 flex flex-col gap-2 min-w-0"
               style={{ background: "var(--bg)", borderColor: "var(--border)" }}
             >
               <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
                 {side.label}
               </p>
-              <p className="leading-relaxed">{side.summary}</p>
+              <p className="leading-relaxed break-words">{side.summary}</p>
               {sourceIds.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 mt-auto pt-1">
                   {sourceIds.map((sid) => {
@@ -175,13 +180,13 @@ function ConflictCard({
                         key={sid}
                         type="button"
                         onClick={() => onOpenSource(sid, claimId)}
-                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border text-xs font-semibold btn-press"
+                        className="inline-flex items-center gap-1 min-h-[32px] max-w-full px-2.5 rounded-md border text-xs font-semibold btn-press"
                         style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
                         title={src?.title}
                       >
-                        Source {sourceNumber(sid)}
+                        <span className="shrink-0">Source {sourceNumber(sid)}</span>
                         {src && (
-                          <span className="font-normal" style={{ color: "var(--text-muted)" }}>
+                          <span className="font-normal truncate" style={{ color: "var(--text-muted)" }}>
                             · {src.domain}
                           </span>
                         )}
@@ -215,7 +220,11 @@ function ConflictCard({
 }
 
 export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, onToast }: ReportViewerProps) {
-  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  const [sectionState, setSectionState] = useState(() => createReportSectionDisclosureState(report.run_id));
+  if (sectionState.runId !== report.run_id) {
+    setSectionState(createReportSectionDisclosureState(report.run_id));
+  }
+  const openSections = resolveReportOpenSections(sectionState, report.run_id);
   const sourceMap = new Map<string, SourceDocument>(report.sources.map((s) => [s.source_id, s]));
   const conflicts = report.evidence_graph.conflicts || [];
   const openConflicts = conflicts.filter((k) => !k.resolved).length;
@@ -223,12 +232,12 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
   const m = report.metrics;
 
   return (
-    <article key={report.run_id} className="max-w-[72ch] space-y-8" aria-labelledby="report-title">
-      <header className="anim-item space-y-4">
-        <p className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-subtle)" }}>
+    <article key={report.run_id} className="min-w-0 w-full max-w-[72ch] space-y-8" aria-labelledby="report-title">
+      <header className="anim-item space-y-4 min-w-0">
+        <p className="text-xs font-semibold uppercase tracking-wide break-words" style={{ color: "var(--text-subtle)" }}>
           Research report · {formatDateShort(report.created_at)} · {depthLabel(report.depth)}
         </p>
-        <h1 id="report-title" className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight">
+        <h1 id="report-title" className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight break-words">
           {report.topic}
         </h1>
 
@@ -240,11 +249,11 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
             <Badge tone={overall.tone} className="text-sm px-2.5 py-1">
               {overall.label}
             </Badge>
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+            <p className="text-xs break-words" style={{ color: "var(--text-muted)" }}>
               {overall.reason}
             </p>
           </div>
-          <dl className="grid grid-cols-3 gap-4 text-sm sm:ml-auto shrink-0 tabular-nums">
+          <dl className="grid grid-cols-2 min-[380px]:grid-cols-3 gap-3 sm:gap-4 text-sm sm:ml-auto shrink-0 tabular-nums">
             <div>
               <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Sources</dt>
               <dd className="font-bold text-base">{report.sources.length}</dd>
@@ -325,7 +334,7 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
       </header>
 
       {/* Summary */}
-      <Card as="section" className="anim-item p-5 space-y-2 print-break-avoid">
+      <Card as="section" className="anim-item p-5 space-y-2 min-w-0 print-break-avoid">
         <h2 className="text-base font-bold">Summary</h2>
         <CitedMarkdown
           text={report.executive_summary}
@@ -366,12 +375,12 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
           return (
             <section
               key={sec.section_id}
-              className="anim-item space-y-3"
+              className="anim-item space-y-3 min-w-0"
               style={{ animationDelay: `${Math.min(220, 60 + idx * 45)}ms` }}
               aria-labelledby={`${sec.section_id}-heading`}
             >
-              <div className="space-y-1.5">
-                <h2 id={`${sec.section_id}-heading`} className="text-xl font-bold tracking-tight leading-snug">
+              <div className="space-y-1.5 min-w-0">
+                <h2 id={`${sec.section_id}-heading`} className="text-xl font-bold tracking-tight leading-snug break-words">
                   {sec.heading}
                 </h2>
                 <div className="flex flex-wrap items-center gap-2">
@@ -396,7 +405,9 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
                     type="button"
                     aria-expanded={isOpen}
                     aria-controls={`${sec.section_id}-sources`}
-                    onClick={() => setOpenSections((prev) => ({ ...prev, [sec.section_id]: !prev[sec.section_id] }))}
+                    onClick={() =>
+                      setSectionState((prev) => toggleReportSectionDisclosure(prev, report.run_id, sec.section_id))
+                    }
                     className="min-h-[44px] inline-flex items-center gap-2 text-sm font-semibold py-1"
                     style={{ color: "var(--text-muted)" }}
                   >
