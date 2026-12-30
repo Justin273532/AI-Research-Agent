@@ -790,7 +790,7 @@ _MD_INVISIBLE_RE = re.compile(
 _MD_URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _MD_URL_UNSAFE_NETLOC_CHARS = frozenset(' <>()"\'`\\{}|^;,')
 _MD_URL_ENCODE_CHARS = frozenset(' <>()"\'`\\[]{}|^')
-_MD_LABEL_ESCAPE_RE = re.compile(r"([\\\[\]`<>*_~])")
+_MD_LABEL_ESCAPE_RE = re.compile(r"([\\\[\]`<>*_~&])")
 _MD_GFM_AUTOLINK_TOKEN_RE = re.compile(
     r"(?i)"
     r"(?:(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<>()\[\]\"'`*_~]+)"
@@ -889,7 +889,10 @@ def format_markdown_source_link(title: str | None, url: str | None) -> str:
     if safe_url is None:
         return _format_inert_markdown_title(title, fallback="Untitled source")
     label = escape_markdown_label(title, fallback="Untitled source")
-    return f"[{label}]({safe_url})"
+    # Escape `&` at Markdown serialization time so entity-like query sequences (`&alpha;`, `&#65;`)
+    # are not HTML-entity-decoded by CommonMark/GFM while keeping query delimiters intact.
+    escaped_dest = safe_url.replace("&", r"\&")
+    return f"[{label}]({escaped_dest})"
 
 
 def format_markdown_code_span(text: str | None, *, fallback: str = "unknown") -> str:
