@@ -2,13 +2,10 @@ import { forwardRef, useId, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import type { Depth } from "../lib/api";
 import { getDepthOptions, type DepthBudgetStatus } from "../lib/labels";
+import type { ResearchOptions } from "../lib/research-options";
 import { Button, Kbd, Segmented } from "./ui";
 
-export interface ResearchOptions {
-  depth: Depth;
-  enableSkeptic: boolean;
-  useCache: boolean;
-}
+export type { ResearchOptions };
 
 interface ResearchFormProps {
   topic: string;
@@ -56,47 +53,98 @@ export const ResearchForm = forwardRef<HTMLInputElement, ResearchFormProps>(func
 
   if (variant === "compact") {
     return (
-      <form onSubmit={submit} className="flex flex-wrap items-center gap-2" noValidate role="search">
-        <div
-          className="flex-1 min-w-[220px] rounded-xl border p-1 flex items-center gap-2"
-          style={{ background: "var(--surface)", borderColor: "var(--border-strong)" }}
-        >
-          <Search size={16} className="ml-2 shrink-0" style={{ color: "var(--text-subtle)" }} aria-hidden="true" />
-          <label htmlFor={`${id}-topic`} className="sr-only">
-            Research question
+      <form onSubmit={submit} className="space-y-2" noValidate role="search">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="w-full sm:w-auto sm:flex-1 min-w-0 sm:min-w-[220px] rounded-xl border p-1 flex items-center gap-2"
+            style={{ background: "var(--surface)", borderColor: "var(--border-strong)" }}
+          >
+            <Search size={16} className="ml-2 shrink-0" style={{ color: "var(--text-subtle)" }} aria-hidden="true" />
+            <label htmlFor={`${id}-topic`} className="sr-only">
+              Research question
+            </label>
+            <input
+              ref={inputRef}
+              id={`${id}-topic`}
+              type="text"
+              value={topic}
+              maxLength={MAX_TOPIC_LENGTH}
+              onChange={(e) => onTopicChange(e.target.value)}
+              placeholder="Ask another question…"
+              aria-invalid={tooShort || undefined}
+              className="flex-1 min-w-0 min-h-[40px] px-1 bg-transparent text-sm outline-none"
+              style={{ color: "var(--text)" }}
+              enterKeyHint="search"
+            />
+            <Button type="submit" variant="primary" size="sm" disabled={disabled || topic.trim().length < 3} loading={busy}>
+              Research
+            </Button>
+          </div>
+          <label htmlFor={`${id}-depth`} className="sr-only">
+            Detail level
           </label>
-          <input
-            ref={inputRef}
-            id={`${id}-topic`}
-            type="text"
-            value={topic}
-            maxLength={MAX_TOPIC_LENGTH}
-            onChange={(e) => onTopicChange(e.target.value)}
-            placeholder="Ask another question…"
-            className="flex-1 min-w-0 min-h-[40px] px-1 bg-transparent text-sm outline-none"
-            style={{ color: "var(--text)" }}
-            enterKeyHint="search"
-          />
-          <Button type="submit" variant="primary" size="sm" disabled={disabled || topic.trim().length < 3} loading={busy}>
-            Research
-          </Button>
+          <select
+            id={`${id}-depth`}
+            value={options.depth}
+            disabled={busy}
+            onChange={(e) => onOptionsChange({ ...options, depth: e.target.value as Depth })}
+            className="w-full sm:w-auto max-w-full min-h-[44px] px-3 rounded-lg border text-sm"
+            style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
+          >
+            {depthOptions.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.label} ({d.hint})
+              </option>
+            ))}
+          </select>
         </div>
-        <label htmlFor={`${id}-depth`} className="sr-only">
-          Detail level
-        </label>
-        <select
-          id={`${id}-depth`}
-          value={options.depth}
-          onChange={(e) => onOptionsChange({ ...options, depth: e.target.value as Depth })}
-          className="min-h-[44px] px-3 rounded-lg border text-sm"
-          style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color: "var(--text)" }}
+
+        <div
+          className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs px-0.5"
+          role="group"
+          aria-label="Research options"
+          style={{ color: "var(--text-muted)" }}
         >
-          {depthOptions.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.label} ({d.hint})
-            </option>
-          ))}
-        </select>
+          <label className="min-h-[36px] inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={options.enableSkeptic}
+              disabled={busy}
+              onChange={(e) => onOptionsChange({ ...options, enableSkeptic: e.target.checked })}
+              className="w-4 h-4 shrink-0"
+              style={{ accentColor: "var(--accent)" }}
+            />
+            <span style={{ color: "var(--text)" }}>Search for opposing evidence</span>
+            <span
+              className="font-semibold"
+              style={{ color: options.enableSkeptic ? "var(--text-subtle)" : "var(--caution-text)" }}
+            >
+              · {options.enableSkeptic ? "On" : "Off"}
+            </span>
+          </label>
+          <label className="min-h-[36px] inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={options.useCache}
+              disabled={busy}
+              onChange={(e) => onOptionsChange({ ...options, useCache: e.target.checked })}
+              className="w-4 h-4 shrink-0"
+              style={{ accentColor: "var(--accent)" }}
+            />
+            <span style={{ color: "var(--text)" }}>Reuse recent results</span>
+            <span
+              className="font-semibold"
+              style={{ color: options.useCache ? "var(--text-subtle)" : "var(--caution-text)" }}
+            >
+              · {options.useCache ? "On" : "Fresh"}
+            </span>
+          </label>
+        </div>
+        {(disabledReason || tooShort) && (
+          <p className="text-xs px-0.5" style={{ color: "var(--caution-text)" }}>
+            {disabledReason || "Questions need at least 3 characters."}
+          </p>
+        )}
       </form>
     );
   }
