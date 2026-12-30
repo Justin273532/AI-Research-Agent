@@ -134,6 +134,7 @@ export default function App() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [benchmarks, setBenchmarks] = useState<BenchmarkCase[]>([]);
+  const [benchmarksLoading, setBenchmarksLoading] = useState(true);
   const [evalRuns, setEvalRuns] = useState<EvalSuiteReport[]>([]);
 
   const refreshMetadata = useCallback(async () => {
@@ -146,6 +147,7 @@ export default function App() {
     }
     if (r.status === "fulfilled") setRuns(r.value);
     if (b.status === "fulfilled") setBenchmarks(b.value);
+    setBenchmarksLoading(false);
     if (e.status === "fulfilled") setEvalRuns(e.value);
   }, []);
 
@@ -944,6 +946,7 @@ export default function App() {
         {route.name === "quality" && (
           <EvalDashboard
             benchmarks={benchmarks}
+            benchmarksLoading={benchmarksLoading}
             evalRuns={evalRuns}
             running={Boolean(evalJobId)}
             canRun={canResearch}
