@@ -205,6 +205,12 @@ mark.quote-mark {
 }
 mark.quote-mark.is-unverified { background: transparent; color: inherit; border-bottom: 2px dashed var(--caution-border); }
 mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1px; animation: receiptFlash 750ms var(--ease-out) 1; }
+mark.quote-mark:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  border-radius: 4px;
+}
 
 /* ---------- Motion ---------- */
 @keyframes viewEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
@@ -239,14 +245,9 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 .btn-press:active:not(:disabled) { transform: scale(0.975); }
 .btn-press:disabled { opacity: 0.55; }
 
-.popover-menu {
-  transform-origin: top right; opacity: 0; transform: translateY(-6px) scale(0.96);
-  visibility: hidden; pointer-events: none;
-  transition: opacity 150ms var(--ease-in), transform 150ms var(--ease-in), visibility 150ms step-end;
-}
-.popover-menu.is-open {
-  opacity: 1; transform: none; visibility: visible; pointer-events: auto;
-  transition: opacity 220ms var(--ease-out), transform 240ms var(--ease-out), visibility 0ms;
+.settings-popover {
+  transform-origin: top right;
+  animation: popIn 160ms var(--ease-out) both;
 }
 
 .cite-popover { animation: popIn 160ms var(--ease-out) both; }
@@ -256,9 +257,14 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 
 .collapse-grid {
   display: grid; grid-template-rows: 0fr; opacity: 0;
-  transition: grid-template-rows 250ms var(--ease-out), opacity 210ms var(--ease-out);
+  visibility: hidden; pointer-events: none;
+  transition: grid-template-rows 250ms var(--ease-out), opacity 210ms var(--ease-out), visibility 250ms step-end;
 }
-.collapse-grid.is-open { grid-template-rows: 1fr; opacity: 1; }
+.collapse-grid.is-open {
+  grid-template-rows: 1fr; opacity: 1;
+  visibility: visible; pointer-events: auto;
+  transition: grid-template-rows 250ms var(--ease-out), opacity 210ms var(--ease-out), visibility 0ms;
+}
 
 .progress-sweep {
   width: 38%; height: 100%; background: var(--accent); border-radius: 3px;
@@ -322,12 +328,12 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 /* ---------- Reduced motion ---------- */
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .anim-view, .anim-panel, .anim-item, .cite-popover, .toast, .evidence-map-fullscreen, mark.quote-mark.is-active { animation: none !important; }
+  .anim-view, .anim-panel, .anim-item, .cite-popover, .settings-popover, .toast, .evidence-map-fullscreen, mark.quote-mark.is-active { animation: none !important; }
   .anim-spin { animation-duration: 2.4s; }
   .progress-sweep { animation: none !important; width: 100%; opacity: 0.45; }
   .skel-shimmer { animation: none !important; background: var(--surface-2); }
-  .btn-press:active:not(:disabled), .card-lift-target:hover .card-lift-surface, .card-lift-surface:hover, .card-lift-surface:active, .popover-menu { transform: none !important; }
-  .popover-menu, .collapse-grid { transition-duration: 120ms !important; }
+  .btn-press:active:not(:disabled), .card-lift-target:hover .card-lift-surface, .card-lift-surface:hover, .card-lift-surface:active { transform: none !important; }
+  .collapse-grid { transition-duration: 120ms !important; }
 }
 
 /* ---------- Print / Save as PDF ---------- */
