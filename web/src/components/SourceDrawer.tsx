@@ -6,6 +6,11 @@ import {
   tokenizeWithSpans,
 } from "../lib/evidence";
 import {
+  buildReceiptHighlightLabel,
+  handleReceiptHighlightKeyDown,
+  nextReceiptSelection,
+} from "../lib/interaction-a11y";
+import {
   TIER_LABELS,
   TIER_ORDER,
   formatSourceDate,
@@ -121,18 +126,27 @@ function HighlightedText({
   onSelectClaim: (claimId: string) => void;
 }) {
   const highlights = useMemo(() => locateQuotes(text, claims), [text, claims]);
+  const claimsById = useMemo(() => new Map(claims.map((c) => [c.claim_id, c])), [claims]);
   const parts: ReactNode[] = [];
   let cursor = 0;
   highlights.forEach((h, i) => {
     if (h.start > cursor) parts.push(<span key={`t${i}`}>{text.slice(cursor, h.start)}</span>);
+    const quoteText = text.slice(h.start, h.end);
+    const isActive = h.claimId === activeClaimId;
+    const ariaLabel = buildReceiptHighlightLabel(quoteText, claimsById.get(h.claimId), h.verified);
     parts.push(
       <mark
         key={`m${i}`}
         data-claim-id={h.claimId}
-        className={`quote-mark ${h.verified ? "" : "is-unverified"} ${h.claimId === activeClaimId ? "is-active" : ""}`}
+        role="button"
+        tabIndex={0}
+        aria-pressed={isActive}
+        aria-label={ariaLabel}
+        className={`quote-mark ${h.verified ? "" : "is-unverified"} ${isActive ? "is-active" : ""}`}
         onClick={() => onSelectClaim(h.claimId)}
+        onKeyDown={(e) => handleReceiptHighlightKeyDown(e, h.claimId, onSelectClaim)}
       >
-        {text.slice(h.start, h.end)}
+        {quoteText}
       </mark>
     );
     cursor = h.end;
@@ -154,6 +168,7 @@ function SourceReader({
 }) {
   const textRef = useRef<HTMLDivElement | null>(null);
   const topRef = useRef<HTMLDivElement | null>(null);
+  const prevSourceIdRef = useRef<string>(source.source_id);
   const claims = useMemo(
     () => report.evidence_graph.claims.filter((c) => c.source_id === source.source_id),
     [report, source.source_id]
@@ -220,13 +235,18 @@ function SourceReader({
     [claims, resolvedByClaimId, showFullTextSection, excerpt]
   );
 
-  // Bring the selected quote into view; otherwise start at the top of the source
+  // Bring the selected quote into view; scroll to top only when switching to a different source
   useEffect(() => {
-    const target = selectedClaimId
-      ? textRef.current?.querySelector(`mark[data-claim-id="${CSS.escape(selectedClaimId)}"]`)
+    const sourceChanged = prevSourceIdRef.current !== source.source_id;
+    prevSourceIdRef.current = source.source_id;
+    const escapedId = selectedClaimId
+      ? typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(selectedClaimId)
+        : selectedClaimId.replace(/"/g, '\\"')
       : null;
+    const target = escapedId ? textRef.current?.querySelector(`mark[data-claim-id="${escapedId}"]`) : null;
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-    else topRef.current?.scrollIntoView({ block: "nearest" });
+    else if (sourceChanged) topRef.current?.scrollIntoView({ block: "nearest" });
   }, [source.source_id, selectedClaimId]);
 
   const fullHighlights = useMemo(
@@ -257,7 +277,7 @@ function SourceReader({
             className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
             style={{ borderColor: "var(--border)", color: "var(--text)" }}
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={16} aria-hidden="true" />
           </button>
           <span className="text-xs tabular-nums px-1" style={{ color: "var(--text-muted)" }}>
             {idx + 1} / {report.sources.length}
@@ -270,7 +290,7 @@ function SourceReader({
             className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
             style={{ borderColor: "var(--border)", color: "var(--text)" }}
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={16} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -418,7 +438,7 @@ function SourceReader({
                 text={excerpt}
                 claims={excerptClaims}
                 activeClaimId={selectedClaimId}
-                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+                onSelectClaim={(cid) => onSelect(source.source_id, nextReceiptSelection(selectedClaimId, cid))}
               />
             </div>
           </div>
@@ -449,7 +469,7 @@ function SourceReader({
                 text={fullText}
                 claims={fullTextClaims}
                 activeClaimId={selectedClaimId}
-                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+                onSelectClaim={(cid) => onSelect(source.source_id, nextReceiptSelection(selectedClaimId, cid))}
               />
             </div>
           </div>
