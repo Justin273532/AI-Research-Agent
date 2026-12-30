@@ -27,6 +27,11 @@ import {
   parseEpochSecondsToMs,
   type LiveProgressState,
 } from "./lib/live-progress";
+import {
+  buildResearchStartPayload,
+  loadResearchOptions,
+  saveResearchOptions,
+} from "./lib/research-options";
 import { linkProps, parseRoute, runPath, useRoute } from "./lib/router";
 import { loadCurrentReport, StreamGeneration } from "./lib/run-state";
 import type {
@@ -49,7 +54,6 @@ interface LiveRun extends LiveProgressState {
   options: ResearchOptions;
 }
 
-const DEFAULT_OPTIONS: ResearchOptions = { depth: "standard", enableSkeptic: true, useCache: true };
 const EVAL_JOB_KEY = "evidentia_eval_job";
 
 function readStorage(key: string): string | null {
@@ -76,22 +80,6 @@ function initialThemePref(): ThemePreference {
 function initialAccent(): AccentColor {
   const saved = readStorage("evidentia_accent") as AccentColor | null;
   return saved && ACCENT_OPTIONS.some((a) => a.id === saved) ? saved : "blue";
-}
-
-function initialOptions(): ResearchOptions {
-  try {
-    const parsed = JSON.parse(readStorage("evidentia_options") || "null");
-    if (parsed && ["quick", "standard", "deep"].includes(parsed.depth)) {
-      return {
-        depth: parsed.depth,
-        enableSkeptic: parsed.enableSkeptic !== false,
-        useCache: parsed.useCache !== false,
-      };
-    }
-  } catch {
-    // fall through
-  }
-  return DEFAULT_OPTIONS;
 }
 
 const isDesktop = () => window.matchMedia("(min-width: 1024px)").matches;
@@ -167,13 +155,13 @@ export default function App() {
 
   // ---------- Research form ----------
   const [topic, setTopic] = useState("");
-  const [options, setOptions] = useState<ResearchOptions>(initialOptions);
+  const [options, setOptions] = useState<ResearchOptions>(() => loadResearchOptions());
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    writeStorage("evidentia_options", JSON.stringify(options));
+    saveResearchOptions(options);
   }, [options]);
 
   // ---------- Report + live run ----------
@@ -326,16 +314,12 @@ export default function App() {
         return;
       }
       const runOptions = { ...options, ...optionOverride };
+      const payload = buildResearchStartPayload(clean, options, optionOverride);
       setErrorMsg(null);
       startingRef.current = true;
       setStarting(true);
       try {
-        const { run_id, started_at } = await api.startResearch({
-          topic: clean,
-          depth: runOptions.depth,
-          use_cache: runOptions.useCache,
-          enable_skeptic: runOptions.enableSkeptic,
-        });
+        const { run_id, started_at } = await api.startResearch(payload);
         setReport(null);
         setReportError(null);
         setTopic(clean);
