@@ -1,10 +1,12 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { prepareCitedMarkdown } from "../lib/evidence";
 import { isSameUrlText, safeHttpUrl } from "../lib/labels";
 import type { ResearchReport } from "../types";
 import { CitationChip } from "./CitationChip";
+
+export const EMPTY_CLAIM_IDS: string[] = [];
 
 interface CitedMarkdownProps {
   text: string;
@@ -16,24 +18,36 @@ interface CitedMarkdownProps {
 }
 
 /** Renders LLM-written Markdown safely (no raw HTML) with interactive source citations. */
-export function CitedMarkdown({ text, report, blockKey, sectionClaimIds = [], onOpenSource }: CitedMarkdownProps) {
+export function CitedMarkdown({
+  text,
+  report,
+  blockKey,
+  sectionClaimIds = EMPTY_CLAIM_IDS,
+  onOpenSource,
+}: CitedMarkdownProps) {
   const { markdown, refs } = useMemo(() => {
     const valid = new Set(report.sources.map((s) => s.source_id));
     return prepareCitedMarkdown(text, valid, blockKey);
   }, [text, report.sources, blockKey]);
 
+  // Keep component function identities stable across parent rerenders (e.g. async metadata updates)
+  // so open CitationChip dialogs never unmount and lose state or focus.
+  const latestRef = useRef({ refs, report, sectionClaimIds, onOpenSource });
+  latestRef.current = { refs, report, sectionClaimIds, onOpenSource };
+
   const components = useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
+        const current = latestRef.current;
         if (href && href.startsWith("#cite-")) {
-          const ref = refs.get(href.slice("#cite-".length));
+          const ref = current.refs.get(href.slice("#cite-".length));
           if (ref) {
             return (
               <CitationChip
-                report={report}
+                report={current.report}
                 citation={ref}
-                sectionClaimIds={sectionClaimIds}
-                onOpenSource={onOpenSource}
+                sectionClaimIds={current.sectionClaimIds}
+                onOpenSource={current.onOpenSource}
               />
             );
           }
@@ -68,7 +82,7 @@ export function CitedMarkdown({ text, report, blockKey, sectionClaimIds = [], on
       ),
       img: () => null,
     }),
-    [refs, report, sectionClaimIds, onOpenSource]
+    []
   );
 
   return (
