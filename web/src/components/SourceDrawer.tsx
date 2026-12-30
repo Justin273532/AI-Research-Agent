@@ -6,6 +6,12 @@ import {
   tokenizeWithSpans,
 } from "../lib/evidence";
 import {
+  buildReceiptHighlightLabel,
+  focusSourceReceiptTarget,
+  handleReceiptHighlightKeyDown,
+  nextReceiptSelection,
+} from "../lib/interaction-a11y";
+import {
   TIER_LABELS,
   TIER_ORDER,
   formatSourceDate,
@@ -20,6 +26,8 @@ interface SourceDrawerProps {
   report: ResearchReport | null;
   selectedSourceId: string | null;
   selectedClaimId: string | null;
+  focusRequestKey?: number;
+  onFocusHandled?: () => void;
   onSelect: (sourceId: string | null, claimId?: string | null) => void;
 }
 
@@ -121,18 +129,27 @@ function HighlightedText({
   onSelectClaim: (claimId: string) => void;
 }) {
   const highlights = useMemo(() => locateQuotes(text, claims), [text, claims]);
+  const claimsById = useMemo(() => new Map(claims.map((c) => [c.claim_id, c])), [claims]);
   const parts: ReactNode[] = [];
   let cursor = 0;
   highlights.forEach((h, i) => {
     if (h.start > cursor) parts.push(<span key={`t${i}`}>{text.slice(cursor, h.start)}</span>);
+    const quoteText = text.slice(h.start, h.end);
+    const isActive = h.claimId === activeClaimId;
+    const ariaLabel = buildReceiptHighlightLabel(quoteText, claimsById.get(h.claimId), h.verified);
     parts.push(
       <mark
         key={`m${i}`}
         data-claim-id={h.claimId}
-        className={`quote-mark ${h.verified ? "" : "is-unverified"} ${h.claimId === activeClaimId ? "is-active" : ""}`}
+        role="button"
+        tabIndex={0}
+        aria-pressed={isActive}
+        aria-label={ariaLabel}
+        className={`quote-mark ${h.verified ? "" : "is-unverified"} ${isActive ? "is-active" : ""}`}
         onClick={() => onSelectClaim(h.claimId)}
+        onKeyDown={(e) => handleReceiptHighlightKeyDown(e, h.claimId, onSelectClaim)}
       >
-        {text.slice(h.start, h.end)}
+        {quoteText}
       </mark>
     );
     cursor = h.end;
@@ -145,15 +162,24 @@ function SourceReader({
   report,
   source,
   selectedClaimId,
+  focusRequestKey = 0,
+  onFocusHandled,
   onSelect,
 }: {
   report: ResearchReport;
   source: SourceDocument;
   selectedClaimId: string | null;
+  focusRequestKey?: number;
+  onFocusHandled?: () => void;
   onSelect: (sourceId: string | null, claimId?: string | null) => void;
 }) {
   const textRef = useRef<HTMLDivElement | null>(null);
+  const claimsRef = useRef<HTMLUListElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const backBtnRef = useRef<HTMLButtonElement | null>(null);
   const topRef = useRef<HTMLDivElement | null>(null);
+  const prevSourceIdRef = useRef<string>(source.source_id);
+  const handledFocusKeyRef = useRef<number>(0);
   const claims = useMemo(
     () => report.evidence_graph.claims.filter((c) => c.source_id === source.source_id),
     [report, source.source_id]
@@ -220,14 +246,33 @@ function SourceReader({
     [claims, resolvedByClaimId, showFullTextSection, excerpt]
   );
 
-  // Bring the selected quote into view; otherwise start at the top of the source
+  // Bring the selected quote into view; scroll to top only when switching to a different source
   useEffect(() => {
-    const target = selectedClaimId
-      ? textRef.current?.querySelector(`mark[data-claim-id="${CSS.escape(selectedClaimId)}"]`)
+    const sourceChanged = prevSourceIdRef.current !== source.source_id;
+    prevSourceIdRef.current = source.source_id;
+
+    if (focusRequestKey > 0 && handledFocusKeyRef.current !== focusRequestKey) {
+      handledFocusKeyRef.current = focusRequestKey;
+      focusSourceReceiptTarget({
+        textContainer: textRef.current,
+        claimListContainer: claimsRef.current,
+        heading: headingRef.current,
+        fallbackControl: backBtnRef.current,
+        claimId: selectedClaimId,
+      });
+      onFocusHandled?.();
+      return;
+    }
+
+    const escapedId = selectedClaimId
+      ? typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(selectedClaimId)
+        : selectedClaimId.replace(/"/g, '\\"')
       : null;
+    const target = escapedId ? textRef.current?.querySelector(`mark[data-claim-id="${escapedId}"]`) : null;
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-    else topRef.current?.scrollIntoView({ block: "nearest" });
-  }, [source.source_id, selectedClaimId]);
+    else if (sourceChanged) topRef.current?.scrollIntoView({ block: "nearest" });
+  }, [source.source_id, selectedClaimId, focusRequestKey, onFocusHandled]);
 
   const fullHighlights = useMemo(
     () => (showFullTextSection ? locateQuotes(fullText, fullTextClaims) : []),
@@ -245,7 +290,7 @@ function SourceReader({
   return (
     <div className="space-y-4 anim-panel" ref={topRef}>
       <div className="flex items-center justify-between gap-2">
-        <Button size="sm" variant="ghost" icon={<ArrowLeft size={15} aria-hidden="true" />} onClick={() => onSelect(null)}>
+        <Button ref={backBtnRef} size="sm" variant="ghost" icon={<ArrowLeft size={15} aria-hidden="true" />} onClick={() => onSelect(null)}>
           All sources
         </Button>
         <div className="flex items-center gap-1">
@@ -257,7 +302,7 @@ function SourceReader({
             className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
             style={{ borderColor: "var(--border)", color: "var(--text)" }}
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={16} aria-hidden="true" />
           </button>
           <span className="text-xs tabular-nums px-1" style={{ color: "var(--text-muted)" }}>
             {idx + 1} / {report.sources.length}
@@ -270,7 +315,7 @@ function SourceReader({
             className="w-9 h-9 inline-flex items-center justify-center rounded-lg border btn-press"
             style={{ borderColor: "var(--border)", color: "var(--text)" }}
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={16} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -279,7 +324,9 @@ function SourceReader({
         <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
           Source {sourceNumber(source.source_id)}
         </p>
-        <h2 className="text-base font-semibold leading-snug break-words">{source.title}</h2>
+        <h2 ref={headingRef} tabIndex={-1} className="text-base font-semibold leading-snug break-words">
+          {source.title}
+        </h2>
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
           {formatSourceDate(source.published_date, source.date_provenance) && (
@@ -310,7 +357,7 @@ function SourceReader({
       {claims.length > 0 && (
         <div className="space-y-2">
           <h3 className="text-sm font-semibold">Key points from this source</h3>
-          <ul className="space-y-2">
+          <ul ref={claimsRef} className="space-y-2">
             {claims.map((claim) => {
               const active = claim.claim_id === selectedClaimId;
               const resolved = resolvedByClaimId.get(claim.claim_id);
@@ -320,6 +367,7 @@ function SourceReader({
                 <li key={claim.claim_id}>
                   <button
                     type="button"
+                    data-claim-id={claim.claim_id}
                     aria-pressed={active}
                     onClick={() => onSelect(source.source_id, active ? null : claim.claim_id)}
                     className="w-full text-left rounded-lg border p-3 text-sm space-y-1.5 btn-press"
@@ -418,7 +466,7 @@ function SourceReader({
                 text={excerpt}
                 claims={excerptClaims}
                 activeClaimId={selectedClaimId}
-                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+                onSelectClaim={(cid) => onSelect(source.source_id, nextReceiptSelection(selectedClaimId, cid))}
               />
             </div>
           </div>
@@ -449,7 +497,7 @@ function SourceReader({
                 text={fullText}
                 claims={fullTextClaims}
                 activeClaimId={selectedClaimId}
-                onSelectClaim={(cid) => onSelect(source.source_id, cid)}
+                onSelectClaim={(cid) => onSelect(source.source_id, nextReceiptSelection(selectedClaimId, cid))}
               />
             </div>
           </div>
@@ -471,7 +519,27 @@ function SourceReader({
   );
 }
 
-export function SourceDrawer({ report, selectedSourceId, selectedClaimId, onSelect }: SourceDrawerProps) {
+export function SourceDrawer({
+  report,
+  selectedSourceId,
+  selectedClaimId,
+  focusRequestKey = 0,
+  onFocusHandled,
+  onSelect,
+}: SourceDrawerProps) {
+  const missingNoticeRef = useRef<HTMLParagraphElement | null>(null);
+  const handledMissingFocusKeyRef = useRef<number>(0);
+  const source = report && selectedSourceId ? report.sources.find((s) => s.source_id === selectedSourceId) : null;
+
+  useEffect(() => {
+    if (!report || !selectedSourceId || source) return;
+    if (focusRequestKey > 0 && handledMissingFocusKeyRef.current !== focusRequestKey) {
+      handledMissingFocusKeyRef.current = focusRequestKey;
+      focusSourceReceiptTarget({ heading: missingNoticeRef.current, claimId: null });
+      onFocusHandled?.();
+    }
+  }, [report, selectedSourceId, source, focusRequestKey, onFocusHandled]);
+
   if (!report) {
     return (
       <p className="rounded-xl border p-6 text-center text-sm" style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text-muted)" }}>
@@ -488,11 +556,15 @@ export function SourceDrawer({ report, selectedSourceId, selectedClaimId, onSele
   }
 
   // Never fall back to another source: an unknown id must not show the wrong evidence.
-  const source = selectedSourceId ? report.sources.find((s) => s.source_id === selectedSourceId) : null;
   if (selectedSourceId && !source) {
     return (
       <div className="space-y-3">
-        <p className="rounded-xl border p-4 text-sm" style={{ background: "var(--caution-bg)", borderColor: "var(--caution-border)", color: "var(--caution-text)" }}>
+        <p
+          ref={missingNoticeRef}
+          tabIndex={-1}
+          className="rounded-xl border p-4 text-sm"
+          style={{ background: "var(--caution-bg)", borderColor: "var(--caution-border)", color: "var(--caution-text)" }}
+        >
           Source {sourceNumber(selectedSourceId)} isn't part of this report.
         </p>
         <SourceList report={report} onSelect={(sid) => onSelect(sid)} />
@@ -500,5 +572,14 @@ export function SourceDrawer({ report, selectedSourceId, selectedClaimId, onSele
     );
   }
   if (!source) return <SourceList report={report} onSelect={(sid) => onSelect(sid)} />;
-  return <SourceReader report={report} source={source} selectedClaimId={selectedClaimId} onSelect={onSelect} />;
+  return (
+    <SourceReader
+      report={report}
+      source={source}
+      selectedClaimId={selectedClaimId}
+      focusRequestKey={focusRequestKey}
+      onFocusHandled={onFocusHandled}
+      onSelect={onSelect}
+    />
+  );
 }

@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Monitor, Moon, Settings2, Sun } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Monitor, Moon, Settings2, Sun, X } from "lucide-react";
+import {
+  focusOpenedDialog,
+  handlePopoverDialogKeyDown,
+  isOutsidePopoverTarget,
+  restoreDialogTriggerFocus,
+} from "../lib/interaction-a11y";
 import { ACCENT_OPTIONS, type AccentColor, type ThemePreference } from "../lib/labels";
 import { linkProps, type Route } from "../lib/router";
 import type { HealthStatus } from "../types";
@@ -35,28 +41,52 @@ function SettingsMenu({
   const [open, setOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (menuRef.current?.contains(t) || btnRef.current?.contains(t)) return;
-      setOpen(false);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpen(false);
-        btnRef.current?.focus();
+  }, []);
+
+  const closeMenu = useCallback((restoreFocus: boolean) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    setOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      if (restoreFocusOnCloseRef.current) {
+        restoreFocusOnCloseRef.current = false;
+        restoreDialogTriggerFocus(btnRef.current);
+      }
+      return;
+    }
+
+    focusOpenedDialog(menuRef.current, closeBtnRef.current);
+
+    const onDocPointer = (e: MouseEvent | TouchEvent) => {
+      if (isOutsidePopoverTarget(e.target as Node | null, menuRef.current, btnRef.current)) {
+        closeMenu(false);
       }
     };
-    document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
+    const onKeyDown = (e: KeyboardEvent) => {
+      handlePopoverDialogKeyDown(e, menuRef.current, document.activeElement, () => closeMenu(true));
     };
-  }, [open]);
+
+    document.addEventListener("mousedown", onDocPointer);
+    document.addEventListener("touchstart", onDocPointer);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocPointer);
+      document.removeEventListener("touchstart", onDocPointer);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, closeMenu]);
 
   const providers = health?.configured_llm_providers || [];
   const statusTone = healthError ? "danger" : providers.length ? "ok" : "caution";
@@ -66,9 +96,10 @@ function SettingsMenu({
       <button
         ref={btnRef}
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => (open ? closeMenu(true) : setOpen(true))}
         aria-expanded={open}
-        aria-controls="settings-menu"
+        aria-haspopup="dialog"
+        aria-controls={open ? "settings-menu" : undefined}
         aria-label="Settings"
         className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg border inline-flex items-center justify-center gap-2 text-sm font-medium btn-press relative"
         style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text-muted)" }}
@@ -82,104 +113,120 @@ function SettingsMenu({
         />
       </button>
 
-      <div
-        ref={menuRef}
-        id="settings-menu"
-        role="dialog"
-        aria-label="Settings"
-        className={`popover-menu surface-morph absolute right-0 mt-2 w-[min(320px,calc(100vw-24px))] rounded-xl border p-4 z-50 space-y-4 ${open ? "is-open" : ""}`}
-        style={{ background: "var(--surface)", borderColor: "var(--border-strong)", boxShadow: "var(--shadow-pop)" }}
-      >
-        <section className="space-y-2">
-          <h2 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
-            Status
-          </h2>
-          {healthError ? (
-            <Badge tone="danger">Server unreachable</Badge>
-          ) : health ? (
-            <div className="space-y-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
-              <p className="flex items-center gap-2 flex-wrap">
-                <Badge tone={statusTone}>{providers.length ? "Ready" : "Example mode"}</Badge>
-                {providers.length ? `AI: ${providers.join(", ")}` : "Add an API key in .env to run live research"}
-              </p>
-              <p>Web search: {health.tavily_enabled ? "Tavily" : "DuckDuckGo"} + Wikipedia, arXiv, Hacker News</p>
-              <p>PDF reading: {health.pdf_support ? "on" : "off (pip install pypdf)"}</p>
-            </div>
-          ) : (
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>Checking…</p>
-          )}
-        </section>
-
-        <section className="pt-4 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
-          <h2 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
-            Appearance
-          </h2>
-          <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Theme">
-            {THEME_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                tabIndex={open ? 0 : -1}
-                aria-pressed={themePref === opt.id}
-                onClick={() => onThemePref(opt.id)}
-                className="min-h-[40px] rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 btn-press"
-                style={
-                  themePref === opt.id
-                    ? { background: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
-                    : { background: "var(--bg)", color: "var(--text)", borderColor: "var(--border)" }
-                }
-              >
-                {opt.icon}
-                {opt.label}
-              </button>
-            ))}
-          </div>
-          <div className="flex gap-2 pt-1" role="group" aria-label="Accent colour">
-            {ACCENT_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                tabIndex={open ? 0 : -1}
-                aria-pressed={accent === opt.id}
-                aria-label={`${opt.label} accent`}
-                title={opt.label}
-                onClick={() => onAccent(opt.id)}
-                className="w-9 h-9 rounded-full border-2 inline-flex items-center justify-center btn-press"
-                style={{ borderColor: accent === opt.id ? "var(--text)" : "transparent" }}
-              >
-                <span className="w-6 h-6 rounded-full border border-black/15" style={{ background: opt.swatch }} />
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {health && (
-          <section className="pt-4 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
-            <h2 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
-              Saved results
+      {open && (
+        <div
+          ref={menuRef}
+          id="settings-menu"
+          role="dialog"
+          aria-labelledby="settings-menu-title"
+          tabIndex={-1}
+          className="settings-popover surface-morph absolute right-0 mt-2 w-[min(320px,calc(100vw-24px))] rounded-xl border p-4 z-50 space-y-4"
+          style={{ background: "var(--surface)", borderColor: "var(--border-strong)", boxShadow: "var(--shadow-pop)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 id="settings-menu-title" className="text-sm font-semibold">
+              Settings
             </h2>
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              {health.cache_stats.search_entries} searches and {health.cache_stats.page_entries} pages saved for{" "}
-              {health.cache_stats.ttl_hours} h · {health.cache_stats.total_calls_saved} API calls avoided so far.
-            </p>
-            <Button
-              size="sm"
-              tabIndex={open ? 0 : -1}
-              loading={clearing}
-              onClick={async () => {
-                setClearing(true);
-                try {
-                  await onClearCache();
-                } finally {
-                  setClearing(false);
-                }
-              }}
+            <button
+              ref={closeBtnRef}
+              type="button"
+              onClick={() => closeMenu(true)}
+              aria-label="Close settings"
+              className="w-8 h-8 -mr-1 inline-flex items-center justify-center rounded-lg btn-press"
+              style={{ color: "var(--text-muted)" }}
             >
-              Clear saved results
-            </Button>
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+
+          <section className="space-y-2">
+            <h3 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+              Status
+            </h3>
+            {healthError ? (
+              <Badge tone="danger">Server unreachable</Badge>
+            ) : health ? (
+              <div className="space-y-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                <p className="flex items-center gap-2 flex-wrap">
+                  <Badge tone={statusTone}>{providers.length ? "Ready" : "Example mode"}</Badge>
+                  {providers.length ? `AI: ${providers.join(", ")}` : "Add an API key in .env to run live research"}
+                </p>
+                <p>Web search: {health.tavily_enabled ? "Tavily" : "DuckDuckGo"} + Wikipedia, arXiv, Hacker News</p>
+                <p>PDF reading: {health.pdf_support ? "on" : "off (pip install pypdf)"}</p>
+              </div>
+            ) : (
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>Checking…</p>
+            )}
           </section>
-        )}
-      </div>
+
+          <section className="pt-4 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+            <h3 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+              Appearance
+            </h3>
+            <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Theme">
+              {THEME_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={themePref === opt.id}
+                  onClick={() => onThemePref(opt.id)}
+                  className="min-h-[40px] rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 btn-press"
+                  style={
+                    themePref === opt.id
+                      ? { background: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
+                      : { background: "var(--bg)", color: "var(--text)", borderColor: "var(--border)" }
+                  }
+                >
+                  {opt.icon}
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2 pt-1" role="group" aria-label="Accent colour">
+              {ACCENT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={accent === opt.id}
+                  aria-label={`${opt.label} accent`}
+                  title={opt.label}
+                  onClick={() => onAccent(opt.id)}
+                  className="w-9 h-9 rounded-full border-2 inline-flex items-center justify-center btn-press"
+                  style={{ borderColor: accent === opt.id ? "var(--text)" : "transparent" }}
+                >
+                  <span className="w-6 h-6 rounded-full border border-black/15" style={{ background: opt.swatch }} aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {health && (
+            <section className="pt-4 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+              <h3 className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+                Saved results
+              </h3>
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                {health.cache_stats.search_entries} searches and {health.cache_stats.page_entries} pages saved for{" "}
+                {health.cache_stats.ttl_hours} h · {health.cache_stats.total_calls_saved} API calls avoided so far.
+              </p>
+              <Button
+                size="sm"
+                loading={clearing}
+                onClick={async () => {
+                  setClearing(true);
+                  try {
+                    await onClearCache();
+                  } finally {
+                    if (mountedRef.current) setClearing(false);
+                  }
+                }}
+              >
+                Clear saved results
+              </Button>
+            </section>
+          )}
+        </div>
+      )}
     </div>
   );
 }

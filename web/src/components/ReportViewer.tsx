@@ -91,6 +91,7 @@ function SourceButton({
   return (
     <button
       type="button"
+      disabled={!focusable}
       tabIndex={focusable ? 0 : -1}
       aria-pressed={active}
       onClick={onClick}

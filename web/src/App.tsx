@@ -180,10 +180,12 @@ export default function App() {
 
   const [sideTab, setSideTab] = useState<SideTab>("sources");
   const [mobilePane, setMobilePane] = useState<MobilePane>("report");
-  const [selection, setSelection] = useState<{ sourceId: string | null; claimId: string | null }>({
+  const [selection, setSelection] = useState<{ sourceId: string | null; claimId: string | null; focusNonce: number }>({
     sourceId: null,
     claimId: null,
+    focusNonce: 0,
   });
+  const selectionFocusNonceRef = useRef(0);
   const [showMobileBar, setShowMobileBar] = useState(false);
   const asideBodyRef = useRef<HTMLDivElement | null>(null);
   const savedMapStateRef = useRef<PerReportMapViewState | null>(null);
@@ -205,7 +207,7 @@ export default function App() {
         setReport(full);
         setReportError(null);
         setTopic(full.topic);
-        setSelection({ sourceId: null, claimId: null });
+        setSelection({ sourceId: null, claimId: null, focusNonce: 0 });
         setSideTab("sources");
         setMobilePane("report");
       }),
@@ -437,6 +439,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (document.querySelector('[role="dialog"]:not([aria-hidden="true"]):not([hidden])')) return;
       const el = e.target as HTMLElement;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
       e.preventDefault();
@@ -460,7 +463,7 @@ export default function App() {
       setReport(res.report);
       setReportError(null);
       setTopic(res.report.topic);
-      setSelection({ sourceId: null, claimId: null });
+      setSelection({ sourceId: null, claimId: null, focusNonce: 0 });
       setSideTab("sources");
       setMobilePane("report");
       nav(runPath(res.run_id));
@@ -472,7 +475,8 @@ export default function App() {
   };
 
   const handleOpenSource = useCallback((sourceId: string, claimId?: string) => {
-    setSelection({ sourceId, claimId: claimId || null });
+    selectionFocusNonceRef.current += 1;
+    setSelection({ sourceId, claimId: claimId || null, focusNonce: selectionFocusNonceRef.current });
     savedMapStateRef.current = syncSavedMapSelection(
       savedMapStateRef.current,
       reportRef.current?.run_id ?? null,
@@ -483,6 +487,10 @@ export default function App() {
       setMobilePane("sources");
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
+  }, []);
+
+  const handleSourceFocusHandled = useCallback(() => {
+    setSelection((prev) => (prev.focusNonce ? { ...prev, focusNonce: 0 } : prev));
   }, []);
 
   const handleRetryReportLoad = useCallback(
@@ -647,8 +655,10 @@ export default function App() {
           report={reportForRoute}
           selectedSourceId={selection.sourceId}
           selectedClaimId={selection.claimId}
+          focusRequestKey={selection.focusNonce}
+          onFocusHandled={handleSourceFocusHandled}
           onSelect={(sourceId, claimId) => {
-            setSelection({ sourceId, claimId: claimId || null });
+            setSelection({ sourceId, claimId: claimId || null, focusNonce: 0 });
             savedMapStateRef.current = syncSavedMapSelection(
               savedMapStateRef.current,
               reportForRoute?.run_id ?? null,
