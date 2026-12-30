@@ -70,7 +70,7 @@ function SourceList({
               <button
                 type="button"
                 onClick={() => onSelect(s.source_id)}
-                className="w-full text-left rounded-lg border p-3 flex gap-3 card-lift-target btn-press"
+                className="w-full text-left rounded-lg border p-3 flex gap-3 card-lift-surface btn-press"
                 style={{ background: "var(--bg)", borderColor: "var(--border)" }}
               >
                 <span
@@ -81,8 +81,8 @@ function SourceList({
                   {sourceNumber(s.source_id)}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-semibold leading-snug line-clamp-2">{s.title}</span>
-                  <span className="block text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                  <span className="block text-sm font-semibold leading-snug line-clamp-2 break-words">{s.title}</span>
+                  <span className="block text-xs mt-1 break-words" style={{ color: "var(--text-muted)" }}>
                     {s.domain} · {TIER_LABELS[s.authority_tier] || "Web article"}
                     {formatSourceDate(s.published_date, s.date_provenance)
                       ? ` · ${formatSourceDate(s.published_date, s.date_provenance)}`
@@ -279,7 +279,7 @@ function SourceReader({
         <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
           Source {sourceNumber(source.source_id)}
         </p>
-        <h2 className="text-base font-semibold leading-snug">{source.title}</h2>
+        <h2 className="text-base font-semibold leading-snug break-words">{source.title}</h2>
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="neutral">{TIER_LABELS[source.authority_tier] || "Web article"}</Badge>
           {formatSourceDate(source.published_date, source.date_provenance) && (

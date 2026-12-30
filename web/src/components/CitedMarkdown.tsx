@@ -56,6 +56,16 @@ export function CitedMarkdown({ text, report, blockKey, sectionClaimIds = [], on
       // Report sections already have headings; demote any headings inside the prose
       h1: ({ children }) => <h3>{children}</h3>,
       h2: ({ children }) => <h3>{children}</h3>,
+      pre: ({ children }) => (
+        <pre tabIndex={0} aria-label="Code block">
+          {children}
+        </pre>
+      ),
+      table: ({ children }) => (
+        <div className="prose-table-wrap" role="region" aria-label="Scrollable table" tabIndex={0}>
+          <table>{children}</table>
+        </div>
+      ),
       img: () => null,
     }),
     [refs, report, sectionClaimIds, onOpenSource]

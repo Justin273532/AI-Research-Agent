@@ -317,11 +317,11 @@ export function HistoryView({
               return (
                 <li
                   key={run.run_id}
-                  className="anim-item rounded-xl border flex items-stretch overflow-hidden card-lift-target"
+                  className="anim-item rounded-xl border flex items-stretch overflow-hidden card-lift-surface"
                   style={{ background: "var(--surface)", borderColor: "var(--border)", animationDelay: `${Math.min(200, idx * 30)}ms` }}
                 >
                   <a {...linkProps(runPath(run.run_id))} className="flex-1 min-w-0 p-4 block" style={{ color: "var(--text)" }}>
-                    <span className="block text-base font-semibold leading-snug">{run.topic}</span>
+                    <span className="block text-base font-semibold leading-snug break-words">{run.topic}</span>
                     <span className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
                       <Badge tone={ev.tone}>{ev.label}</Badge>
                       <span>{pluralize(run.sources_count, "source")}</span>
