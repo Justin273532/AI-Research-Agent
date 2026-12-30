@@ -238,7 +238,7 @@ export function CitationChip({ report, citation, sectionClaimIds, onOpenSource }
                   variant="primary"
                   icon={<BookOpenText size={15} aria-hidden="true" />}
                   onClick={() => {
-                    close();
+                    close(false);
                     onOpenSource(source.source_id, best?.claim_id);
                   }}
                 >
