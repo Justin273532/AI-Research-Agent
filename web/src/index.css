@@ -139,9 +139,9 @@ button:disabled, select:disabled, input:disabled { cursor: not-allowed; }
 .skip-link:focus { top: 12px; }
 
 /* ---------- Prose (rendered Markdown) ---------- */
-.prose-report { font-size: 1.0625rem; line-height: 1.75; }
+.prose-report { font-size: 1.0625rem; line-height: 1.75; min-width: 0; max-width: 100%; overflow-wrap: break-word; }
 .prose-report > * + * { margin-top: 0.85em; }
-.prose-report p { margin: 0; }
+.prose-report p { margin: 0; overflow-wrap: break-word; }
 .prose-report p + p { margin-top: 0.85em; }
 .prose-report ul, .prose-report ol { padding-left: 1.35em; }
 .prose-report ul { list-style: disc; }
@@ -150,12 +150,27 @@ button:disabled, select:disabled, input:disabled { cursor: not-allowed; }
 .prose-report li::marker { color: var(--text-subtle); }
 .prose-report strong { font-weight: 650; }
 .prose-report h3, .prose-report h4 { font-weight: 700; font-size: 1.05rem; margin-top: 1.2em; }
-.prose-report a.prose-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.prose-report a.prose-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .prose-report blockquote {
   border-left: 3px solid var(--border-strong); padding-left: 0.9em; color: var(--text-muted);
 }
-.prose-report code {
+.prose-report :not(pre) > code {
   font-size: 0.9em; padding: 0.1em 0.35em; border-radius: 4px; background: var(--surface-2);
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.prose-report pre {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  padding: 0.85em 1em; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: 0.875rem; line-height: 1.55;
+}
+.prose-report pre code {
+  display: block; padding: 0; background: transparent; border-radius: 0;
+  white-space: pre; overflow-wrap: normal; word-break: normal;
+}
+.prose-table-wrap {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  border-radius: 8px; border: 1px solid var(--border);
 }
 .prose-report table { width: 100%; border-collapse: collapse; font-size: 0.95em; }
 .prose-report th, .prose-report td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
@@ -255,10 +270,12 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
 }
 .toast { animation: toastIn 200ms var(--ease-out) both; }
 
-.card-lift-target:hover .card-lift-surface {
+.card-lift-target:hover .card-lift-surface,
+.card-lift-surface:hover {
   border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow-hover);
 }
-.card-lift-target:active .card-lift-surface { transform: translateY(0) scale(0.995); }
+.card-lift-target:active .card-lift-surface,
+.card-lift-surface:active { transform: translateY(0) scale(0.995); }
 .card-lift-surface {
   transition: border-color 220ms var(--ease-out), transform 220ms var(--ease-out),
     box-shadow 220ms var(--ease-out), background-color 240ms var(--ease-std);
@@ -309,7 +326,7 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
   .anim-spin { animation-duration: 2.4s; }
   .progress-sweep { animation: none !important; width: 100%; opacity: 0.45; }
   .skel-shimmer { animation: none !important; background: var(--surface-2); }
-  .btn-press:active:not(:disabled), .card-lift-target:hover .card-lift-surface, .popover-menu { transform: none !important; }
+  .btn-press:active:not(:disabled), .card-lift-target:hover .card-lift-surface, .card-lift-surface:hover, .card-lift-surface:active, .popover-menu { transform: none !important; }
   .popover-menu, .collapse-grid { transition-duration: 120ms !important; }
 }
 
@@ -324,6 +341,9 @@ mark.quote-mark.is-active { outline: 2px solid var(--accent); outline-offset: 1p
   .print-full { max-width: none !important; grid-template-columns: 1fr !important; padding: 0 !important; }
   .print-break-avoid { break-inside: avoid; }
   .cite-chip { border-color: #A1A1AA; }
+  .prose-table-wrap { overflow: visible; border: none; }
+  .prose-report pre { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .prose-report pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
   a[href^="http"]:not(.no-print-url)::after { content: " (" attr(href) ")"; font-size: 8.5pt; color: #52525B; word-break: break-all; }
   .no-print-url::after { content: none !important; }
 }
