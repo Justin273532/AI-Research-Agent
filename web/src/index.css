@@ -247,6 +247,10 @@ mark.quote-mark:focus-visible {
 
 .settings-popover {
   transform-origin: top right;
+  max-height: calc(100vh - var(--header-h) - 24px);
+  max-height: calc(100dvh - var(--header-h) - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   animation: popIn 160ms var(--ease-out) both;
 }
 
