@@ -48,6 +48,20 @@ def _extract_commonmark_links(md_text: str) -> list[tuple[str, str]]:
     return links
 
 
+def _extract_commonmark_text(md_text: str) -> str:
+    """Parse Markdown with CommonMark and return the rendered inline plain text."""
+    parts: list[str] = []
+    for token in _COMMONMARK.parse(md_text):
+        if token.type != "inline" or not token.children:
+            continue
+        for child in token.children:
+            if child.type in {"text", "code_inline"}:
+                parts.append(child.content)
+            elif child.type == "softbreak":
+                parts.append("\n")
+    return "".join(parts)
+
+
 def test_sanitize_markdown_url_encodes_spaces_and_parentheses_and_preserves_clean_urls() -> None:
     # Clean URLs stay byte-for-byte unchanged
     assert (
@@ -123,6 +137,7 @@ def test_sanitize_markdown_url_rejects_unsafe_or_malformed_destinations(bad_url:
 
 def test_escape_markdown_label_and_code_span_handle_special_characters() -> None:
     assert escape_markdown_label("[arXiv] Paper (2025)") == r"\[arXiv\] Paper (2025)"
+    assert escape_markdown_label("R&D &alpha; &#65; &copy;") == r"R\&D \&alpha; \&#65; \&copy;"
     assert escape_markdown_label(r"Trail\]") == r"Trail\\\]"
     assert escape_markdown_label("Line1\n- Fake bullet\r\n\tLine2") == "Line1 - Fake bullet Line2"
     assert escape_markdown_label("   ") == "Untitled source"
@@ -181,6 +196,24 @@ def test_format_markdown_source_link_parses_cleanly_under_commonmark() -> None:
         assert "`https://spoof.example`" in md_inert
 
 
+def test_format_markdown_source_link_preserves_literal_entities_in_label_destination_and_inert() -> None:
+    # Benign title and query URL containing HTML-entity-like sequences must parse back literally
+    # without decoding `&alpha;` -> `α`, `&copy;` -> `©`, or `&#65;` -> `A`, and without percent-encoding `&`.
+    title = "Notes on &alpha;, &copy;, &#65;, &#x41;, and R&D"
+    url = "https://example.org/search?a=1&alpha;=2&copy;=3&#65;=4&#x41;=5&b=6"
+
+    md_link = format_markdown_source_link(title, url)
+    assert "%26" not in md_link
+    links = _extract_commonmark_links(md_link)
+    assert links == [(url, title)]
+
+    # Inert fallback for unsafe URLs also preserves literal entity text and emits zero links
+    inert_title = "Untrusted &alpha; &copy; &#65; note with https://spoof.example?x=1&alpha;=2"
+    md_inert = format_markdown_source_link(inert_title, "javascript:alert(1)")
+    assert _extract_commonmark_links(md_inert) == []
+    assert _extract_commonmark_text(md_inert) == inert_title
+
+
 def test_render_report_markdown_safely_escapes_sources_while_preserving_prose_and_code() -> None:
     prose_paragraph = (
         "First paragraph cites [S1] and [S2] with inline `values = [S1, C2]`.\n\n"
@@ -209,8 +242,8 @@ def test_render_report_markdown_safely_escapes_sources_while_preserving_prose_an
         sources=[
             SourceDocument(
                 source_id="S1",
-                url="https://en.wikipedia.org/wiki/Python_(programming_language)",
-                title="[arXiv] Python [3.13] *Free-Threaded* Spec",
+                url="https://en.wikipedia.org/wiki/Python_(programming_language)?ref=1&alpha;=2&copy;=3",
+                title="[arXiv] Python [3.13] *Free-Threaded* &alpha; Spec",
                 domain="en.wikipedia.org",
                 provider="wikipedia",
                 authority_tier=AuthorityTier.PRIMARY_ACADEMIC,
@@ -256,8 +289,8 @@ def test_render_report_markdown_safely_escapes_sources_while_preserving_prose_an
         parsed_links = _extract_commonmark_links(block)
         assert parsed_links == [
             (
-                "https://en.wikipedia.org/wiki/Python_%28programming_language%29",
-                "[arXiv] Python [3.13] *Free-Threaded* Spec",
+                "https://en.wikipedia.org/wiki/Python_%28programming_language%29?ref=1&alpha;=2&copy;=3",
+                "[arXiv] Python [3.13] *Free-Threaded* &alpha; Spec",
             ),
             (
                 "https://example.org/files/Q4%20Report%20%28Final%29%20v2.pdf",
