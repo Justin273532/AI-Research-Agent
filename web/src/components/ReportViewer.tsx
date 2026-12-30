@@ -131,7 +131,7 @@ function ConflictCard({
 
   return (
     <div
-      className="surface-morph rounded-xl border p-5 space-y-4 print-break-avoid"
+      className="surface-morph rounded-xl border p-5 space-y-4 min-w-0 print-break-avoid"
       style={{
         background: "var(--surface)",
         borderColor: conflict.resolved ? "var(--border)" : "var(--caution-border)",
@@ -154,7 +154,9 @@ function ConflictCard({
             {CONFLICT_LABELS[conflict.conflict_type] || "Disagreement"}
           </Badge>
         </div>
-        <h3 className="text-base font-semibold leading-snug break-words">{conflict.topic}</h3>
+        <h3 className="text-base font-semibold leading-snug" style={{ overflowWrap: "anywhere" }}>
+          {conflict.topic}
+        </h3>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
@@ -169,7 +171,9 @@ function ConflictCard({
               <p className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
                 {side.label}
               </p>
-              <p className="leading-relaxed break-words">{side.summary}</p>
+              <p className="leading-relaxed" style={{ overflowWrap: "anywhere" }}>
+                {side.summary}
+              </p>
               {sourceIds.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 mt-auto pt-1">
                   {sourceIds.map((sid) => {
@@ -201,7 +205,10 @@ function ConflictCard({
       </div>
 
       {conflict.explanation && (
-        <p className="text-sm leading-relaxed" style={{ color: "var(--text-muted)" }}>
+        <p
+          className="text-sm leading-relaxed min-w-0"
+          style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}
+        >
           <strong style={{ color: "var(--text)" }}>Why they differ: </strong>
           {conflict.explanation}
         </p>
@@ -209,8 +216,13 @@ function ConflictCard({
 
       {conflict.resolution_verdict && (
         <div
-          className="rounded-lg border px-3.5 py-2.5 text-sm"
-          style={{ background: "var(--ok-bg)", color: "var(--ok-text)", borderColor: "var(--ok-border)" }}
+          className="rounded-lg border px-3.5 py-2.5 text-sm min-w-0"
+          style={{
+            background: "var(--ok-bg)",
+            color: "var(--ok-text)",
+            borderColor: "var(--ok-border)",
+            overflowWrap: "anywhere",
+          }}
         >
           <strong>Takeaway:</strong> {conflict.resolution_verdict}
         </div>
