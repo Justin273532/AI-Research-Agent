@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   buildReceiptHighlightLabel,
   focusOpenedDialog,
+  focusSourceReceiptTarget,
   handlePopoverDialogKeyDown,
   handleReceiptHighlightKeyDown,
   isOutsidePopoverTarget,
@@ -369,9 +370,13 @@ test("SourceDrawer renders keyboard-accessible receipt highlights with meaningfu
     /<mark[^>]*data-claim-id="C2"[^>]*role="button"[^>]*tabIndex="0"[^>]*aria-pressed="false"[^>]*aria-label="Unverified passage:/i
   );
 
-  // Accessible alternative claim list buttons remain intact
+  // Accessible alternative claim list buttons remain intact and carry data-claim-id for focus fallback
   assert.match(htmlInactive, /Key points from this source/);
+  assert.match(htmlInactive, /<button[^>]*data-claim-id="C1"[^>]*aria-pressed="false"/);
+  assert.match(htmlInactive, /<button[^>]*data-claim-id="C2"[^>]*aria-pressed="false"/);
   assert.match(htmlInactive, /Prototypes achieved 400 Wh\/kg in laboratory tests\./);
+  // Source title heading is programmatically focusable as fallback when no receipt exists
+  assert.match(htmlInactive, /<h2[^>]*tabIndex="-1"[^>]*>Battery Benchmark Study<\/h2>/i);
 
   // Active selection synchronizes aria-pressed="true" and is-active class on the receipt mark
   const htmlActive = renderToStaticMarkup(
@@ -431,13 +436,169 @@ test("AppHeader keeps closed settings completely absent/non-interactive and expo
   assert.doesNotMatch(html, /Blue accent/);
 });
 
-test("CSS, components, and packaged static bundle enforce focus visibility and closed-panel non-interactivity", () => {
+test("CitedMarkdown keeps stable default sectionClaimIds and stable anchor component identity across rerenders", async () => {
+  const { CitedMarkdown, EMPTY_CLAIM_IDS } = await loadBundledComponent("src/components/CitedMarkdown.tsx");
+  assert.ok(Array.isArray(EMPTY_CLAIM_IDS));
+  assert.equal(EMPTY_CLAIM_IDS.length, 0);
+
+  const report = makeSourceReport();
+
+  // Render CitedMarkdown cleanly when sectionClaimIds is omitted (e.g. Executive Summary)
+  const html = renderToStaticMarkup(
+    React.createElement(CitedMarkdown, {
+      text: "Verified finding [S1].",
+      report,
+      blockKey: "summary",
+      onOpenSource: () => {},
+    })
+  );
+  assert.match(html, /class="cite-chip\s*"/);
+  assert.match(html, /aria-haspopup="dialog"/);
+
+  // Verify with a stateful React hook dispatcher that consecutive rerenders (e.g. when async
+  // metadata finishes loading in App) preserve the exact ReactMarkdown `components.a` function
+  // identity so an open CitationChip dialog never unmounts or loses focus.
+  const internals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+  const prevDispatcher = internals.ReactCurrentDispatcher.current;
+  const hookSlots = [];
+  let hookIdx = 0;
+
+  const testDispatcher = {
+    useRef(initialValue) {
+      const idx = hookIdx++;
+      if (!(idx in hookSlots)) hookSlots[idx] = { current: initialValue };
+      return hookSlots[idx];
+    },
+    useMemo(factory, deps) {
+      const idx = hookIdx++;
+      const prev = hookSlots[idx];
+      const sameDeps =
+        prev &&
+        deps &&
+        prev.deps &&
+        deps.length === prev.deps.length &&
+        deps.every((d, i) => Object.is(d, prev.deps[i]));
+      if (sameDeps) return prev.value;
+      const value = factory();
+      hookSlots[idx] = { value, deps };
+      return value;
+    },
+  };
+
+  try {
+    internals.ReactCurrentDispatcher.current = testDispatcher;
+
+    // Render 1: metadata still loading, sectionClaimIds omitted
+    hookIdx = 0;
+    const tree1 = CitedMarkdown({
+      text: "Verified finding [S1].",
+      report,
+      blockKey: "summary",
+      onOpenSource: () => {},
+    });
+    const components1 = tree1.props.children.props.components;
+
+    // Render 2: metadata finished loading (parent rerender, new onOpenSource ref, omitted sectionClaimIds)
+    hookIdx = 0;
+    const tree2 = CitedMarkdown({
+      text: "Verified finding [S1].",
+      report,
+      blockKey: "summary",
+      onOpenSource: () => {},
+    });
+    const components2 = tree2.props.children.props.components;
+
+    assert.equal(components1, components2, "ReactMarkdown components object must stay stable across rerenders");
+    assert.equal(components1.a, components2.a, "Anchor component identity must stay stable so CitationChip never remounts");
+  } finally {
+    internals.ReactCurrentDispatcher.current = prevDispatcher;
+  }
+});
+
+test("focusSourceReceiptTarget focuses receipt first, then claim button, heading, and fallback control", () => {
+  const makeScrollableTarget = (label, connected = true) => ({
+    label,
+    isConnected: connected,
+    focusedCount: 0,
+    lastFocusOptions: null,
+    scrollCalls: [],
+    focus(options) {
+      this.focusedCount += 1;
+      this.lastFocusOptions = options ?? null;
+    },
+    scrollIntoView(options) {
+      this.scrollCalls.push(options);
+    },
+  });
+
+  const receiptMark = makeScrollableTarget("receipt-C1");
+  const claimBtn = makeScrollableTarget("claim-C1");
+  const heading = makeScrollableTarget("source-heading");
+  const backBtn = makeScrollableTarget("all-sources");
+
+  // 1. Receipt highlight exists -> focuses the highlighted receipt directly
+  const res1 = focusSourceReceiptTarget({
+    textContainer: { querySelector: (sel) => (sel === 'mark[data-claim-id="C1"]' ? receiptMark : null) },
+    claimListContainer: { querySelector: (sel) => (sel === 'button[data-claim-id="C1"]' ? claimBtn : null) },
+    heading,
+    fallbackControl: backBtn,
+    claimId: "C1",
+  });
+  assert.equal(res1, "receipt");
+  assert.equal(receiptMark.focusedCount, 1);
+  assert.deepEqual(receiptMark.lastFocusOptions, { preventScroll: true });
+  assert.deepEqual(receiptMark.scrollCalls, [{ behavior: "smooth", block: "center" }]);
+  assert.equal(claimBtn.focusedCount, 0);
+
+  // 2. Receipt highlight missing (unverified quote not in text) -> falls back to matching claim button
+  const res2 = focusSourceReceiptTarget({
+    textContainer: { querySelector: () => null },
+    claimListContainer: { querySelector: (sel) => (sel === 'button[data-claim-id="C2"]' ? claimBtn : null) },
+    heading,
+    fallbackControl: backBtn,
+    claimId: "C2",
+  });
+  assert.equal(res2, "claim");
+  assert.equal(claimBtn.focusedCount, 1);
+
+  // 3. No claim selected -> falls back to source heading
+  const res3 = focusSourceReceiptTarget({
+    textContainer: { querySelector: () => null },
+    claimListContainer: { querySelector: () => null },
+    heading,
+    fallbackControl: backBtn,
+    claimId: null,
+  });
+  assert.equal(res3, "heading");
+  assert.equal(heading.focusedCount, 1);
+
+  // 4. Disconnected heading -> falls back to All sources control
+  const detachedHeading = makeScrollableTarget("detached-heading", false);
+  const res4 = focusSourceReceiptTarget({
+    textContainer: { querySelector: () => null },
+    claimListContainer: { querySelector: () => null },
+    heading: detachedHeading,
+    fallbackControl: backBtn,
+    claimId: null,
+  });
+  assert.equal(res4, "fallback");
+  assert.equal(detachedHeading.focusedCount, 0);
+  assert.equal(backBtn.focusedCount, 1);
+
+  // 5. Nothing available -> safe no-op
+  assert.equal(focusSourceReceiptTarget({ claimId: "C1" }), "none");
+});
+
+test("CSS, components, and packaged static bundle enforce focus visibility, short-viewport settings scroll, and focus handoff", () => {
   const css = fs.readFileSync(path.join(webDir, "src/index.css"), "utf8");
   const activeIdx = css.indexOf("mark.quote-mark.is-active");
   const focusIdx = css.indexOf("mark.quote-mark:focus-visible");
   assert.ok(activeIdx !== -1 && focusIdx > activeIdx, "mark.quote-mark:focus-visible must appear after .is-active");
   assert.match(css, /mark\.quote-mark:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);/);
-  assert.match(css, /\.settings-popover\s*\{/);
+  assert.match(
+    css,
+    /\.settings-popover\s*\{[^}]*max-height:\s*calc\(100dvh - var\(--header-h\) - 24px\);[^}]*overflow-y:\s*auto;/
+  );
   assert.doesNotMatch(css, /\.popover-menu\s*\{/);
   assert.match(css, /\.collapse-grid\s*\{[^}]*visibility:\s*hidden;\s*pointer-events:\s*none;/);
   assert.match(css, /\.collapse-grid\.is-open\s*\{[^}]*visibility:\s*visible;\s*pointer-events:\s*auto;/);
@@ -452,14 +613,20 @@ test("CSS, components, and packaged static bundle enforce focus visibility and c
   assert.match(drawerSrc, /handleReceiptHighlightKeyDown\(/);
   assert.match(drawerSrc, /buildReceiptHighlightLabel\(/);
   assert.match(drawerSrc, /nextReceiptSelection\(/);
+  assert.match(drawerSrc, /focusSourceReceiptTarget\(/);
+
+  const chipSrc = fs.readFileSync(path.join(webDir, "src/components/CitationChip.tsx"), "utf8");
+  assert.match(chipSrc, /close\(false\);\s*onOpenSource\(/);
 
   const reportViewerSrc = fs.readFileSync(path.join(webDir, "src/components/ReportViewer.tsx"), "utf8");
   assert.match(reportViewerSrc, /disabled=\{!focusable\}/);
 
   const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
   assert.match(appSrc, /querySelector\('\[role="dialog"\]:not\(\[aria-hidden="true"\]\):not\(\[hidden\]\)'\)/);
+  assert.match(appSrc, /focusRequestKey=\{selection\.focusNonce\}/);
+  assert.match(appSrc, /onFocusHandled=\{handleSourceFocusHandled\}/);
 
-  // Packaged static CSS & JS bundles include the updated focus styles and keyboard handlers
+  // Packaged static CSS & JS bundles include the updated focus styles, short-viewport settings scroll, and keyboard handlers
   const assetsDir = path.join(repoDir, "src", "evidentia", "api", "static", "assets");
   const cssFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".css"));
   const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
@@ -467,7 +634,7 @@ test("CSS, components, and packaged static bundle enforce focus visibility and c
   const builtJs = jsFiles.map((f) => fs.readFileSync(path.join(assetsDir, f), "utf8")).join("\n");
 
   assert.match(builtCss, /mark\.quote-mark:focus-visible/);
-  assert.match(builtCss, /\.settings-popover/);
+  assert.match(builtCss, /\.settings-popover\{[^}]*max-height:calc\(100dvh - var\(--header-h\) - 24px\)[^}]*overflow-y:auto/);
   assert.match(builtJs, /Close settings/);
   assert.match(builtJs, /Verified quote/);
   assert.match(builtJs, /Unverified passage/);
