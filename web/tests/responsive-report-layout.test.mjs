@@ -94,7 +94,21 @@ function makeWideReport(runId) {
         },
       ],
       edges: [],
-      conflicts: [],
+      conflicts: [
+        {
+          conflict_id: "K1",
+          topic: "Long conflict topic",
+          claim_a_ids: ["C1"],
+          claim_b_ids: [],
+          side_a_summary: "View A",
+          side_b_summary: "View B",
+          conflict_type: "unresolved_debate",
+          explanation: `Explanation with ${"LONG_UNBROKEN_EXPLANATION_IDENTIFIER_".repeat(5)}`,
+          resolution_verdict: `Verdict with ${"LONG_UNBROKEN_VERDICT_IDENTIFIER_".repeat(5)}`,
+          tie_breaker_query: null,
+          resolved: true,
+        },
+      ],
       clusters: ["Core"],
     },
     steps: [],
@@ -152,9 +166,30 @@ test("ReportViewer renders scrollable table/code wrappers and containment classe
   // Root article and headings carry min-w-0 / break-words containment
   assert.match(html, /<article[^>]*class="[^"]*min-w-0[^"]*"/);
   assert.match(html, /<h1[^>]*class="[^"]*break-words[^"]*"/);
+  // ConflictCard Why they differ and Takeaway containers wrap long unbroken tokens via overflow-wrap: anywhere
+  assert.match(html, /overflow-wrap:anywhere[^>]*>[\s\S]*?Why they differ:/);
+  assert.match(html, /overflow-wrap:anywhere[^>]*>[\s\S]*?Takeaway:/);
   // Section disclosure starts collapsed
   assert.match(html, /aria-expanded="false"/);
 });
+
+function extractMediaPrintBlocks(cssText) {
+  const blocks = [];
+  const pattern = /@media\s+print\s*\{/g;
+  let match;
+  while ((match = pattern.exec(cssText)) !== null) {
+    let depth = 1;
+    let cursor = match.index + match[0].length;
+    const start = cursor;
+    while (cursor < cssText.length && depth > 0) {
+      if (cssText[cursor] === "{") depth += 1;
+      else if (cssText[cursor] === "}") depth -= 1;
+      cursor += 1;
+    }
+    blocks.push(cssText.slice(start, cursor - 1));
+  }
+  return blocks.join("\n");
+}
 
 test("CSS enforces local overflow scrolling for wide code/tables, min-w-0 grid containment, and valid card-lift styling", () => {
   const css = fs.readFileSync(path.join(webDir, "src/index.css"), "utf8");
@@ -163,6 +198,13 @@ test("CSS enforces local overflow scrolling for wide code/tables, min-w-0 grid c
   assert.match(css, /\.prose-table-wrap\s*\{[^}]*max-width:\s*100%;[^}]*overflow-x:\s*auto;/);
   assert.match(css, /\.prose-report\s+:not\(pre\)\s*>\s*code\s*\{[^}]*overflow-wrap:\s*anywhere;/);
   assert.match(css, /\.card-lift-surface:hover/);
+
+  // Print CSS wraps wide table cells cleanly so Print/PDF never scales down the entire report,
+  // while screen-mode table scrolling stays untouched.
+  const sourcePrintCss = extractMediaPrintBlocks(css);
+  assert.match(sourcePrintCss, /\.prose-report\s+th,\s*\.prose-report\s+td\s*\{[^}]*overflow-wrap:\s*anywhere;/);
+  const sourceScreenCss = css.replace(sourcePrintCss, "");
+  assert.doesNotMatch(sourceScreenCss, /\.prose-report\s+th,\s*\.prose-report\s+td\s*\{[^}]*overflow-wrap:\s*anywhere;/);
 
   // App.tsx keys ReportViewer by run_id and sets min-w-0 on report grid column
   const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
@@ -177,13 +219,15 @@ test("CSS enforces local overflow scrolling for wide code/tables, min-w-0 grid c
   assert.match(historySrc, /card-lift-surface/);
   assert.match(drawerSrc, /card-lift-surface/);
 
-  // Packaged static CSS & JS bundles include the responsive table/code wrappers
+  // Packaged static CSS & JS bundles include the responsive table/code wrappers and print table wrapping
   const assetsDir = path.join(repoDir, "src", "evidentia", "api", "static", "assets");
   const cssFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".css"));
   const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
   const builtCss = cssFiles.map((f) => fs.readFileSync(path.join(assetsDir, f), "utf8")).join("\n");
   const builtJs = jsFiles.map((f) => fs.readFileSync(path.join(assetsDir, f), "utf8")).join("\n");
   assert.match(builtCss, /\.prose-table-wrap/);
+  const builtPrintCss = extractMediaPrintBlocks(builtCss);
+  assert.match(builtPrintCss, /\.prose-report th,\.prose-report td\{overflow-wrap:anywhere\}/);
   assert.match(builtJs, /prose-table-wrap/);
   assert.match(builtJs, /Scrollable table/);
 });
