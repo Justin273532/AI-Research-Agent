@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
+from urllib.parse import quote, urlsplit, urlunsplit
 from pydantic import BaseModel, Field
 
 from evidentia.engine.context import current_date_line
@@ -782,6 +784,127 @@ async def synthesize_report_sections(
     return summary_text.strip(), sections, overall_consensus, resp, removed_citations
 
 
+_MD_INVISIBLE_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_MD_URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_MD_URL_UNSAFE_NETLOC_CHARS = frozenset(' <>()"\'`\\{}|^;,')
+_MD_URL_ENCODE_CHARS = frozenset(' <>()"\'`\\[]{}|^')
+_MD_LABEL_ESCAPE_RE = re.compile(r"([\\\[\]`<>*_~&])")
+_MD_GFM_AUTOLINK_TOKEN_RE = re.compile(
+    r"(?i)"
+    r"(?:(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<>()\[\]\"'`*_~]+)"
+    r"|(?:(?<![A-Za-z0-9._%+-])(?:mailto:|xmpp:)?[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+)
+
+
+def _normalize_markdown_inline_text(text: str | None) -> str:
+    """Strip invisible control chars and collapse line breaks/whitespace into a single line."""
+    cleaned = _MD_INVISIBLE_RE.sub("", text or "")
+    return " ".join(cleaned.split())
+
+
+def escape_markdown_label(text: str | None, *, fallback: str = "Untitled source") -> str:
+    """Escape CommonMark/GFM syntax characters in a single-line Markdown link label."""
+    normalized = _normalize_markdown_inline_text(text)
+    if not normalized:
+        return fallback
+    return _MD_LABEL_ESCAPE_RE.sub(r"\\\1", normalized)
+
+
+def _format_inert_markdown_title(text: str | None, *, fallback: str = "Untitled source") -> str:
+    """Render a source title as inert Markdown text that cannot trigger links or GFM autolinks."""
+    normalized = _normalize_markdown_inline_text(text)
+    if not normalized:
+        return fallback
+    parts: list[str] = []
+    cursor = 0
+    for match in _MD_GFM_AUTOLINK_TOKEN_RE.finditer(normalized):
+        start, end = match.span()
+        if start > cursor:
+            parts.append(_MD_LABEL_ESCAPE_RE.sub(r"\\\1", normalized[cursor:start]))
+        parts.append(format_markdown_code_span(match.group(0)))
+        cursor = end
+    if cursor < len(normalized):
+        parts.append(_MD_LABEL_ESCAPE_RE.sub(r"\\\1", normalized[cursor:]))
+    return "".join(parts)
+
+
+def _encode_markdown_url_component(component: str) -> str:
+    """Percent-encode only characters that break Markdown destinations, preserving existing %XX."""
+    if not component:
+        return ""
+    out: list[str] = []
+    for ch in component:
+        if ch in _MD_URL_ENCODE_CHARS or ch.isspace():
+            out.append(quote(ch, safe=""))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def sanitize_markdown_url(url: str | None) -> str | None:
+    """Validate and encode an HTTP(S) URL for safe bare CommonMark link destinations.
+
+    Rejects non-HTTP(S) schemes, credentials, control/bidi characters, malformed hosts/ports,
+    and whitespace in the authority. Encodes spaces, parentheses, brackets, quotes, backslashes,
+    and angle brackets in path/query/fragment without double-encoding existing percent-escapes.
+    """
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned or _MD_URL_CONTROL_RE.search(cleaned):
+        return None
+
+    try:
+        parsed = urlsplit(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return None
+        netloc = parsed.netloc
+        if not netloc or any(ch.isspace() or ch in _MD_URL_UNSAFE_NETLOC_CHARS for ch in netloc):
+            return None
+        hostname = parsed.hostname
+        if not hostname:
+            return None
+        if "[" in netloc or "]" in netloc:
+            ipaddress.ip_address(hostname)
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None
+    except ValueError:
+        return None
+
+    safe_path = _encode_markdown_url_component(parsed.path)
+    safe_query = _encode_markdown_url_component(parsed.query)
+    safe_fragment = _encode_markdown_url_component(parsed.fragment)
+    return urlunsplit((scheme, netloc, safe_path, safe_query, safe_fragment))
+
+
+def format_markdown_source_link(title: str | None, url: str | None) -> str:
+    """Format a source title + URL as a safe Markdown link, or inert escaped text if URL is unsafe."""
+    safe_url = sanitize_markdown_url(url)
+    if safe_url is None:
+        return _format_inert_markdown_title(title, fallback="Untitled source")
+    label = escape_markdown_label(title, fallback="Untitled source")
+    # Escape `&` at Markdown serialization time so entity-like query sequences (`&alpha;`, `&#65;`)
+    # are not HTML-entity-decoded by CommonMark/GFM while keeping query delimiters intact.
+    escaped_dest = safe_url.replace("&", r"\&")
+    return f"[{label}]({escaped_dest})"
+
+
+def format_markdown_code_span(text: str | None, *, fallback: str = "unknown") -> str:
+    """Format single-line metadata inside a CommonMark-safe inline code span."""
+    normalized = _normalize_markdown_inline_text(text) or fallback
+    runs = re.findall(r"`+", normalized)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if normalized.startswith("`") or normalized.endswith("`"):
+        return f"{fence} {normalized} {fence}"
+    return f"{fence}{normalized}{fence}"
+
+
 def _format_markdown_source_date(
     published_date: str | None,
     date_provenance: str | None,
@@ -842,9 +965,12 @@ def render_report_markdown(report: ResearchReport) -> str:
                         else ""
                     )
                     date_tag = _format_markdown_source_date(src.published_date, src.date_provenance)
+                    source_link = format_markdown_source_link(src.title, src.url)
+                    domain_code = format_markdown_code_span(src.domain)
+                    tier_code = format_markdown_code_span(src.authority_tier.value)
                     lines.append(
-                        f"- **[{sid}]** [{src.title}]({src.url}) — `{src.domain}` "
-                        f"· `{src.authority_tier.value}`{date_tag}{kind_tag}{cache_tag}"
+                        f"- **[{sid}]** {source_link} — {domain_code} "
+                        f"· {tier_code}{date_tag}{kind_tag}{cache_tag}"
                     )
         else:
             lines.append("- *No direct sources bound to this section.*")
@@ -872,8 +998,11 @@ def render_report_markdown(report: ResearchReport) -> str:
     lines.append("")
     for s in report.sources:
         date_tag = _format_markdown_source_date(s.published_date, s.date_provenance)
+        source_link = format_markdown_source_link(s.title, s.url)
+        provider_code = format_markdown_code_span(s.provider)
+        tier_code = format_markdown_code_span(s.authority_tier.value)
         lines.append(
-            f"- **[{s.source_id}]** [{s.title}]({s.url}) — `{s.provider}` · `{s.authority_tier.value}` "
+            f"- **[{s.source_id}]** {source_link} — {provider_code} · {tier_code} "
             f"· {s.word_count} words{date_tag}"
         )
     lines.append("")
