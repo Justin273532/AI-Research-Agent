@@ -158,3 +158,63 @@ export function isOutsidePopoverTarget(
 export function restoreDialogTriggerFocus(trigger: FocusableElementLike | null | undefined): boolean {
   return restoreFocusIfConnected(trigger);
 }
+
+export interface ScrollableFocusableLike extends FocusableElementLike {
+  scrollIntoView?: (options?: ScrollIntoViewOptions) => void;
+}
+
+export interface SelectorContainerLike {
+  querySelector(selector: string): ScrollableFocusableLike | null;
+}
+
+export type SourceFocusTargetKind = "receipt" | "claim" | "heading" | "fallback" | "none";
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function focusElementSafely(target: ScrollableFocusableLike | null | undefined, scrollBlock?: ScrollLogicalPosition): boolean {
+  if (!target || typeof target.focus !== "function") return false;
+  if (target.isConnected === false) return false;
+  if (scrollBlock && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ behavior: "smooth", block: scrollBlock });
+  }
+  try {
+    (target.focus as (options?: FocusOptions) => void)({ preventScroll: Boolean(scrollBlock) });
+  } catch {
+    target.focus();
+  }
+  return true;
+}
+
+/**
+ * Move keyboard focus explicitly into the opened source reader after navigating from a citation
+ * ("Read in source"), conflict card, or Evidence Map node. Prioritizes the highlighted receipt,
+ * then the matching claim button, then the source heading, then a fallback control.
+ */
+export function focusSourceReceiptTarget(options: {
+  textContainer?: SelectorContainerLike | null;
+  claimListContainer?: SelectorContainerLike | null;
+  heading?: ScrollableFocusableLike | null;
+  fallbackControl?: ScrollableFocusableLike | null;
+  claimId?: string | null;
+}): SourceFocusTargetKind {
+  const escapedId = options.claimId ? escapeAttrValue(options.claimId) : null;
+
+  if (escapedId && options.textContainer) {
+    const receipt = options.textContainer.querySelector(`mark[data-claim-id="${escapedId}"]`);
+    if (focusElementSafely(receipt, "center")) return "receipt";
+  }
+
+  if (escapedId && options.claimListContainer) {
+    const claimBtn = options.claimListContainer.querySelector(`button[data-claim-id="${escapedId}"]`);
+    if (focusElementSafely(claimBtn, "nearest")) return "claim";
+  }
+
+  if (focusElementSafely(options.heading, "nearest")) return "heading";
+  if (focusElementSafely(options.fallbackControl, "nearest")) return "fallback";
+  return "none";
+}
