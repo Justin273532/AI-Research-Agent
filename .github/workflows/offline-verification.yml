@@ -27,6 +27,7 @@ jobs:
         run: |
           uv run --locked --extra dev python -m pytest -q
           uv run --locked --extra dev evidentia --help
+          uv run --locked --extra dev evidentia eval --list
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
@@ -40,3 +41,8 @@ jobs:
         run: |
           git diff --exit-code -- src/evidentia/api/static
           test -z "$(git ls-files --others --exclude-standard src/evidentia/api/static)"
+      - name: Integrated offline Chromium browser regressions
+        working-directory: web
+        env:
+          EVIDENTIA_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: npm run test:browser
