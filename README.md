@@ -239,3 +239,18 @@ upload artifacts. Run it explicitly when hosted verification is desired.
   the authoritative server `started_at` timestamp (documented in Unix epoch seconds and
   converted to milliseconds on the client). Note that in-memory live runs are not persisted
   across server process restarts.
+- Golden Q&A benchmarks (`src/evidentia/evals/benchmarks.json`) declare explicit
+  `ground_truth_version`, `as_of_date` (`YYYY-MM-DD`), `time_sensitive`, and
+  `review_policy` metadata. Time-sensitive cases (such as commercialization timelines,
+  medical/epidemiology debates, and evolving technical standards) are anchored to their
+  `as_of_date` rather than unanchored "today" wording, and `load_benchmark_suite()`
+  validates these fields offline. When updating mutable ground-truth facts during an
+  explicit maintenance review, verify against authoritative primary sources, increment
+  `ground_truth_version` and `as_of_date`, and keep `case_id` stable—never silently
+  overwrite or regrade historic evaluation rows stored in SQLite (historic unversioned
+  `EvalSuiteReport` records remain readable and clearly labeled as legacy baselines).
+- The built-in example report (`demo_solid_state_2026` via **Open the example report** /
+  `POST /api/demo/seed`) is an explicit offline synthetic fixture (`is_demo_fixture=True`,
+  fixed snapshot datetime `2026-06-20`, `fixture_version`, `fixture_notice`) with
+  explicitly labeled historical example model metadata. It exists solely for zero-key UI
+  and workflow exploration and is not live AI output or proof of current factual accuracy.
