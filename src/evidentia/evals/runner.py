@@ -14,7 +14,7 @@ from evidentia.models.schemas import BenchmarkCase, CaseEvalResult, EvalSuiteRep
 DEFAULT_BENCHMARK_PATH = Path(__file__).parent / "benchmarks.json"
 MIN_EVAL_LIMIT = 1
 MAX_EVAL_LIMIT = 10
-VALID_EVAL_DEPTHS = frozenset({"quick", "standard", "deep"})
+VALID_EVAL_DEPTHS = frozenset({"quick", "standard"})
 
 
 def load_benchmarks(path: Path | None = None) -> list[BenchmarkCase]:
