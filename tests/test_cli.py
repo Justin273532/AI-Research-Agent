@@ -22,6 +22,7 @@ cli = import_module("evidentia.cli.app")
     ["research", "   "],
     ["research", "ab"],
     ["research", "x" * 501],
+    ["research", ("word " * 40) + ("   \n  " * 94)],  # 764 chars raw (~200 non-ws) must NOT be silently truncated
     ["research", "test topic", "--depth", "invalid"],
     ["eval", "--depth", "deep"],
     ["eval", "--limit", "0"],
@@ -387,3 +388,135 @@ def test_cli_doctor_preserves_saved_reports_on_healthy_existing_db(
 def test_cli_help_commands_succeed_offline(args: list[str]) -> None:
     res = CliRunner().invoke(cli.app, args)
     assert res.exit_code == 0, (args, res.output, res.exception)
+
+
+def test_cli_research_preserves_multiline_topic_and_indentation_verbatim(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evidentia.config import Settings
+
+    multiline_topic = (
+        "Compare GIL behavior in:\n"
+        "    def worker(items):\n"
+        "        return [x * 2 for x in items]\n"
+        "across Python 3.12 and 3.13?"
+    )
+    assert 3 <= len(multiline_topic) <= 500
+    settings = Settings(
+        _env_file=None,
+        evidentia_db_path=str(tmp_path / "multiline_topic.db"),
+        gemini_api_key="dummy-key",
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    captured_topics: list[str] = []
+
+    class CapturingPipeline:
+        async def run(self, topic, *, depth, use_cache, enable_skeptic, on_progress):
+            captured_topics.append(topic)
+            return build_demo_report()
+
+    monkeypatch.setattr(cli.ResearchPipeline, "from_settings", lambda _s: CapturingPipeline())
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=160, color_system=None))
+    res = CliRunner().invoke(cli.app, ["research", multiline_topic])
+    assert res.exit_code == 0, res.exception
+    assert captured_topics == [multiline_topic]
+
+
+def test_cli_doctor_rejects_in_memory_and_incompatible_schema_without_modifying_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from evidentia.config import Settings
+
+    # 1. :memory: cannot persist across separate CLI invocations -> UNAVAILABLE, exit 1
+    for mem_path in (":memory:", "file::memory:?cache=shared"):
+        settings = Settings(_env_file=None, evidentia_db_path=mem_path, gemini_api_key="dummy-key")
+        monkeypatch.setattr(cli, "get_settings", lambda s=settings: s)
+        output = StringIO()
+        monkeypatch.setattr(cli, "console", Console(file=output, width=160, color_system=None))
+        res = CliRunner().invoke(cli.app, ["doctor"])
+        assert res.exit_code == 1, (mem_path, output.getvalue())
+        rendered = output.getvalue()
+        sqlite_lines = [line for line in rendered.splitlines() if "SQLite Cache & Trace Store" in line]
+        assert sqlite_lines and "UNAVAILABLE" in sqlite_lines[0] and "READY" not in sqlite_lines[0]
+
+    # 2. Legacy/incomplete SQLite DB missing required columns & tables -> UNAVAILABLE without mutating schema/data
+    legacy_db = tmp_path / "legacy_incomplete.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute("CREATE TABLE research_runs (run_id TEXT PRIMARY KEY, topic TEXT NOT NULL);")
+        conn.execute("INSERT INTO research_runs (run_id, topic) VALUES ('legacy_1', 'Saved legacy row');")
+        conn.commit()
+    finally:
+        conn.close()
+    legacy_db.chmod(0o600)
+
+    settings = Settings(_env_file=None, evidentia_db_path=str(legacy_db), gemini_api_key="dummy-key")
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=180, color_system=None))
+    res = CliRunner().invoke(cli.app, ["doctor"])
+
+    assert res.exit_code == 1, output.getvalue()
+    rendered = output.getvalue()
+    sqlite_lines = [line for line in rendered.splitlines() if "SQLite Cache & Trace Store" in line]
+    assert sqlite_lines and "UNAVAILABLE" in sqlite_lines[0] and "READY" not in sqlite_lines[0]
+    assert "Incompatible SQLite schema" in rendered
+
+    # Verify doctor did NOT alter or migrate the legacy database tables or rows
+    check_conn = sqlite3.connect(legacy_db)
+    try:
+        tables = {
+            row[0]
+            for row in check_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchall()
+        }
+        rows = check_conn.execute("SELECT run_id, topic FROM research_runs;").fetchall()
+    finally:
+        check_conn.close()
+    assert tables == {"research_runs"}
+    assert rows == [("legacy_1", "Saved legacy row")]
+
+
+def test_cli_inspect_preserves_full_long_statement_and_verification_note_and_excerpt_label(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evidentia.config import Settings
+    from evidentia.storage.database import Database
+    from evidentia.storage.trace_store import TraceStore
+
+    db_path = tmp_path / "inspect_long_notes.db"
+    store = TraceStore(Database(db_path))
+    report = build_demo_report()
+    report.run_id = "run_inspect_long_1"
+
+    statement_tail = "FINAL_CLAIM_CONCLUSION_TOKEN_520"
+    long_statement = ("Solid-state electrolyte pilot measurements remained consistent across thermal cycles. " * 6) + statement_tail
+    assert len(long_statement) > 520
+
+    note_tail = "FINAL_VERIFICATION_NOTE_TAIL_339"
+    long_note = ("Quote verification flagged an ungrounded percentage delta between the abstract and table. " * 4) + note_tail
+    assert len(long_note) > 339
+
+    report.evidence_graph.claims[0].statement = long_statement
+    report.evidence_graph.claims[0].quote_verified = True
+    report.evidence_graph.claims[0].receipt_source = "excerpt"
+    report.evidence_graph.claims[0].verification_note = long_note
+    store.save_report(report)
+
+    settings = Settings(_env_file=None, evidentia_db_path=str(db_path))
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=180, color_system=None))
+    res = CliRunner().invoke(cli.app, ["inspect", "run_inspect_long_1"])
+
+    assert res.exit_code == 0, res.exception
+    rendered = output.getvalue()
+    # Normalize table line wrapping when verifying complete tail tokens
+    flattened = " ".join(rendered.split())
+    assert statement_tail in flattened
+    assert note_tail in flattened
+    assert "Receipt source: excerpt only" in flattened
