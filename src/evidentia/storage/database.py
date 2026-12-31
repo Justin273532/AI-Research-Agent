@@ -99,6 +99,90 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 );
 """
 
+REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
+    "search_cache": frozenset({
+        "cache_key",
+        "provider",
+        "normalized_query",
+        "results_json",
+        "created_at",
+        "expires_at",
+        "hit_count",
+    }),
+    "page_cache": frozenset({
+        "canonical_url",
+        "title",
+        "domain",
+        "authority_tier",
+        "published_date",
+        "cleaned_text",
+        "word_count",
+        "fetched_at",
+        "expires_at",
+        "hit_count",
+    }),
+    "page_cache_meta": frozenset({
+        "canonical_url",
+        "date_provenance",
+    }),
+    "research_runs": frozenset({
+        "run_id",
+        "topic",
+        "depth",
+        "created_at",
+        "overall_consensus",
+        "sources_count",
+        "conflicts_count",
+        "report_json",
+    }),
+    "research_steps": frozenset({
+        "id",
+        "run_id",
+        "step_index",
+        "timestamp",
+        "stage",
+        "action",
+        "input_summary",
+        "output_summary",
+        "provider",
+        "cache_hit",
+        "duration_ms",
+        "metadata_json",
+    }),
+    "eval_runs": frozenset({
+        "eval_id",
+        "suite_name",
+        "created_at",
+        "avg_composite",
+        "avg_fact_recall",
+        "avg_citation_integrity",
+        "contradiction_accuracy",
+        "eval_json",
+    }),
+}
+
+
+def validate_database_schema(conn: sqlite3.Connection) -> list[str]:
+    """Read-only check verifying every table and column required by cache, trace store, and evals exists."""
+    existing_tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        ).fetchall()
+    }
+    issues: list[str] = []
+    for table_name, required_cols in REQUIRED_SCHEMA_COLUMNS.items():
+        if table_name not in existing_tables:
+            issues.append(f"missing table '{table_name}'")
+            continue
+        actual_cols = {
+            str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table_name}");').fetchall()
+        }
+        missing_cols = sorted(required_cols - actual_cols)
+        if missing_cols:
+            issues.append(f"table '{table_name}' missing columns: {', '.join(missing_cols)}")
+    return issues
+
 
 _DB_CACHE_MAX_ENTRIES = 128
 _DB_REGISTRY_LOCK = threading.Lock()
