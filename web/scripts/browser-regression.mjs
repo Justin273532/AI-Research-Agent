@@ -90,6 +90,38 @@ function findPythonBinary() {
   throw new Error("BLOCKED: No Python executable found to start mock_workbench_server.py");
 }
 
+async function terminateProcess(proc, graceMs = 3000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(killTimer);
+      clearTimeout(hardTimer);
+      resolve();
+    };
+    proc.once("exit", finish);
+    proc.once("error", finish);
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // process may have exited just before SIGKILL
+        }
+      }
+    }, graceMs);
+    const hardTimer = setTimeout(finish, graceMs + 2000);
+  });
+}
+
 async function startMockServer(pythonBin) {
   const scriptPath = path.join(REPO_ROOT, "scripts", "mock_workbench_server.py");
   const proc = spawn(pythonBin, [scriptPath, "--host", "127.0.0.1", "--port", "0"], {
@@ -102,44 +134,47 @@ async function startMockServer(pythonBin) {
     stderr += chunk.toString();
   });
 
-  const baseUrl = await new Promise((resolve, reject) => {
-    let stdoutBuf = "";
-    const timer = setTimeout(() => {
-      reject(new Error(`Mock workbench server timed out.\nstderr:\n${stderr}`));
-    }, 15_000);
-
-    proc.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk.toString();
-      const match = stdoutBuf.match(/READY (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) {
+  try {
+    const baseUrl = await new Promise((resolve, reject) => {
+      let stdoutBuf = "";
+      let settled = false;
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    proc.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Mock workbench server exited early (${code}).\nstderr:\n${stderr}`));
-    });
-  });
+        fn(value);
+      };
+      const timer = setTimeout(() => {
+        settle(reject, new Error(`Mock workbench server timed out.\nstderr:\n${stderr}`));
+      }, 15_000);
 
-  return {
-    baseUrl,
-    async stop() {
-      if (proc.exitCode === null) {
-        proc.kill("SIGTERM");
-        await new Promise((resolve) => {
-          const t = setTimeout(() => {
-            if (proc.exitCode === null) proc.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          proc.once("exit", () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      }
-    },
-  };
+      proc.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString();
+        const match = stdoutBuf.match(/READY (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) settle(resolve, match[1]);
+      });
+      proc.once("error", (err) => {
+        settle(reject, new Error(`Mock workbench server spawn error: ${err.message}\nstderr:\n${stderr}`));
+      });
+      proc.once("exit", (code, signal) => {
+        settle(
+          reject,
+          new Error(`Mock workbench server exited early (code=${code}, signal=${signal}).\nstderr:\n${stderr}`)
+        );
+      });
+    });
+
+    return {
+      baseUrl,
+      pid: proc.pid,
+      async stop() {
+        await terminateProcess(proc);
+      },
+    };
+  } catch (err) {
+    await terminateProcess(proc);
+    throw err;
+  }
 }
 
 async function launchChromium(chromeBin) {
@@ -148,90 +183,111 @@ async function launchChromium(chromeBin) {
   const cacheDir = path.join(tempRoot, "cache");
   const dataDir = path.join(tempRoot, "data");
   const profileDir = path.join(tempRoot, "profile");
-  for (const d of [cfgDir, cacheDir, dataDir, profileDir]) {
-    fs.mkdirSync(d, { recursive: true });
-  }
+  let proc = null;
+  let cdp = null;
 
-  const args = [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--disable-crash-reporter",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-sync",
-    `--user-data-dir=${profileDir}`,
-    "--remote-debugging-address=127.0.0.1",
-    "--remote-debugging-port=0",
-    "about:blank",
-  ];
+  try {
+    for (const d of [cfgDir, cacheDir, dataDir, profileDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
 
-  const proc = spawn(chromeBin, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      XDG_CONFIG_HOME: cfgDir,
-      XDG_CACHE_HOME: cacheDir,
-      XDG_DATA_HOME: dataDir,
-    },
-  });
+    const args = [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      "--disable-crash-reporter",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-sync",
+      `--user-data-dir=${profileDir}`,
+      "--remote-debugging-address=127.0.0.1",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ];
 
-  let stderr = "";
-  const devToolsUrl = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Chromium CDP failed to start within 15s.\nstderr:\n${stderr}`));
-    }, 15_000);
+    proc = spawn(chromeBin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: cfgDir,
+        XDG_CACHE_HOME: cacheDir,
+        XDG_DATA_HOME: dataDir,
+      },
+    });
 
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/\S+)/);
-      if (match) {
+    let stderr = "";
+    const devToolsUrl = await new Promise((resolve, reject) => {
+      let settled = false;
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    proc.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chromium exited early (${code}).\nstderr:\n${stderr}`));
-    });
-  });
+        fn(value);
+      };
+      const timer = setTimeout(() => {
+        settle(reject, new Error(`Chromium CDP failed to start within 15s.\nstderr:\n${stderr}`));
+      }, 15_000);
 
-  const debugPort = new URL(devToolsUrl).port;
-  const targetsRes = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-  const targets = await targetsRes.json();
-  const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  if (!pageTarget) {
-    throw new Error(`No inspectable page target found from Chromium (${JSON.stringify(targets)})`);
+      proc.stderr.on("data", (chunk) => {
+        stderr += chunk.toString();
+        const match = stderr.match(
+          /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/\S+)/
+        );
+        if (match) settle(resolve, match[1]);
+      });
+      proc.once("error", (err) => {
+        settle(reject, new Error(`Chromium spawn error: ${err.message}\nstderr:\n${stderr}`));
+      });
+      proc.once("exit", (code, signal) => {
+        settle(
+          reject,
+          new Error(`Chromium exited early (code=${code}, signal=${signal}).\nstderr:\n${stderr}`)
+        );
+      });
+    });
+
+    const debugPort = new URL(devToolsUrl).port;
+    const targetsRes = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!targetsRes.ok) {
+      throw new Error(`Chromium /json/list returned HTTP ${targetsRes.status}`);
+    }
+    const targets = await targetsRes.json();
+    const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+    if (!pageTarget) {
+      throw new Error(`No inspectable page target found from Chromium (${JSON.stringify(targets)})`);
+    }
+
+    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl, 10_000);
+    return {
+      cdp,
+      async close() {
+        try {
+          await cdp?.close();
+        } catch {
+          // ignore close errors during teardown
+        }
+        try {
+          await terminateProcess(proc);
+        } finally {
+          fs.rmSync(tempRoot, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    try {
+      await cdp?.close();
+    } catch {
+      // ignore teardown errors after partial startup
+    }
+    await terminateProcess(proc);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    throw err;
   }
-
-  const cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl);
-  return {
-    cdp,
-    async close() {
-      try {
-        await cdp.close();
-      } catch {
-        // ignore close errors during teardown
-      }
-      if (proc.exitCode === null) {
-        proc.kill("SIGTERM");
-        await new Promise((resolve) => {
-          const t = setTimeout(() => {
-            if (proc.exitCode === null) proc.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          proc.once("exit", () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      }
-      fs.rmSync(tempRoot, { recursive: true, force: true });
-    },
-  };
 }
 
 class CdpClient {
@@ -240,16 +296,40 @@ class CdpClient {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    this.onceRejectors = new Set();
+    this.closed = false;
     this.consoleErrors = [];
     this.pageExceptions = [];
     this.cspViolations = [];
     this.mainDocumentStatuses = new Map();
+
+    const failAllInFlight = (reason) => {
+      this.closed = true;
+      const err = new Error(reason);
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      this.pending.clear();
+      for (const rejectOnce of [...this.onceRejectors]) {
+        rejectOnce(err);
+      }
+      this.onceRejectors.clear();
+    };
+
+    ws.addEventListener("close", (event) => {
+      failAllInFlight(`CDP WebSocket closed unexpectedly (code=${event.code})`);
+    });
+    ws.addEventListener("error", () => {
+      failAllInFlight("CDP WebSocket disconnected with error");
+    });
 
     ws.addEventListener("message", (event) => {
       const msg = JSON.parse(typeof event.data === "string" ? event.data : event.data.toString());
       if (msg.id) {
         const entry = this.pending.get(msg.id);
         if (entry) {
+          clearTimeout(entry.timer);
           this.pending.delete(msg.id);
           if (msg.error) {
             entry.reject(new Error(`CDP ${entry.method} failed: ${msg.error.message}`));
@@ -290,13 +370,35 @@ class CdpClient {
     });
   }
 
-  static async connect(wsUrl) {
+  static async connect(wsUrl, timeoutMs = 10_000) {
     const ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
-      ws.addEventListener("open", resolve, { once: true });
-      ws.addEventListener("error", (err) => reject(new Error(`CDP WS error: ${err.message || err}`)), {
-        once: true,
-      });
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(val);
+      };
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        done(reject, new Error(`CDP WebSocket connect timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      ws.addEventListener("open", () => done(resolve), { once: true });
+      ws.addEventListener(
+        "error",
+        (err) => done(reject, new Error(`CDP WS error: ${err.message || err}`)),
+        { once: true }
+      );
+      ws.addEventListener(
+        "close",
+        (ev) => done(reject, new Error(`CDP WS closed before open (code=${ev.code})`)),
+        { once: true }
+      );
     });
     const client = new CdpClient(ws);
     await client.send("Page.enable");
@@ -322,27 +424,52 @@ class CdpClient {
     return client;
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15_000) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`Cannot send CDP ${method}: WebSocket is not open`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { method, resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
   once(method, timeoutMs = 15_000) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`Cannot wait for CDP ${method}: WebSocket is not open`));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        set.delete(wrapper);
-        reject(new Error(`Timed out waiting for CDP event ${method}`));
-      }, timeoutMs);
       const set = this.listeners.get(method) || new Set();
       this.listeners.set(method, set);
-      const wrapper = (params) => {
+      const cleanup = () => {
         clearTimeout(timer);
         set.delete(wrapper);
+        this.onceRejectors.delete(onDisconnect);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      const onDisconnect = (err) => {
+        cleanup();
+        reject(err);
+      };
+      const wrapper = (params) => {
+        cleanup();
         resolve(params);
       };
+      this.onceRejectors.add(onDisconnect);
       set.add(wrapper);
     });
   }
@@ -513,12 +640,46 @@ async function main() {
   console.log(`  Chromium: ${chromeBin}`);
   console.log(`  Python:   ${pythonBin}`);
 
-  const server = await startMockServer(pythonBin);
-  const browser = await launchChromium(chromeBin);
-  const { cdp } = browser;
-  const baseUrl = server.baseUrl;
+  let server = null;
+  let browser = null;
+  let cleanupStarted = false;
+
+  const cleanup = async () => {
+    if (cleanupStarted) return;
+    cleanupStarted = true;
+    const errors = [];
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (err) {
+        errors.push(`browser cleanup: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      browser = null;
+    }
+    if (server) {
+      try {
+        await server.stop();
+      } catch (err) {
+        errors.push(`server cleanup: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      server = null;
+    }
+    if (errors.length) {
+      console.error(`Cleanup warnings:\n  ${errors.join("\n  ")}`);
+    }
+  };
+
+  const onSignal = (sig) => {
+    void cleanup().finally(() => process.exit(sig === "SIGINT" ? 130 : 143));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
 
   try {
+    server = await startMockServer(pythonBin);
+    browser = await launchChromium(chromeBin);
+    const { cdp } = browser;
+    const baseUrl = server.baseUrl;
     await cdp.setViewport(1280, 800, false);
 
     // -----------------------------------------------------------------------
@@ -628,17 +789,22 @@ async function main() {
       // Verify explicit ?from=4 cursor skips earlier events 0..3 and resumes strictly at id: 4
       const cursorCheck = await cdp.evalJs(`(async () => {
         const ctrl = new AbortController();
-        const res = await fetch('/api/research/${liveRunId}/stream?from=4', { signal: ctrl.signal });
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        while (!buf.includes('id: 4')) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
+        const deadline = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const res = await fetch('/api/research/${liveRunId}/stream?from=4', { signal: ctrl.signal });
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          while (!buf.includes('id: 4')) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+          }
+          ctrl.abort();
+          return buf;
+        } finally {
+          clearTimeout(deadline);
         }
-        ctrl.abort();
-        return buf;
       })()`);
       assert.ok(cursorCheck.includes("id: 4"), "Expected SSE ?from=4 to emit id: 4");
       assert.equal(cursorCheck.includes("id: 0"), false, "SSE ?from=4 must not replay id: 0");
@@ -885,6 +1051,13 @@ async function main() {
       );
       assert.ok(restoredLabel.includes("Full screen"), "Escape must restore focus to Full screen trigger");
 
+      // Change map filter to Disagreements before clicking node C1 so we can verify filter + selection reset
+      await cdp.clickButtonByText("Disagreements");
+      await cdp.waitFor(
+        "[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Disagreements')?.getAttribute('aria-pressed') === 'true'",
+        { label: "Disagreements filter active on report 1" }
+      );
+
       // Click claim node C1 -> verify Source Drawer opens with Source 1 & C1 highlighted
       await cdp.evalJs(`document.querySelector('.react-flow__node[data-id="C1"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('mark[data-claim-id=\"C1\"]'))", {
@@ -897,7 +1070,7 @@ async function main() {
       await cdp.evalJs(`document.querySelector('button[aria-label="Blue accent"]')?.click()`);
       await cdp.pressKey("Escape");
 
-      // Switch to second report via SPA navigation -> verify disclosure reset & isolated map state
+      // Switch to second report via SPA navigation -> verify disclosure, Source Drawer & Map isolation
       await cdp.evalJs(`(() => {
         window.history.pushState({}, '', '/runs/run_second_gate_02');
         window.dispatchEvent(new PopStateEvent('popstate'));
@@ -905,13 +1078,79 @@ async function main() {
       await cdp.waitFor("document.querySelector('#report-title')?.textContent?.includes('ÉNERGIE')", {
         label: "switched to second report",
       });
-      const disclosureAfterSwitch = await cdp.evalJs(
-        "[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Sources used here'))?.getAttribute('aria-expanded')"
-      );
+
+      const afterSwitchReport = await cdp.evalJs(`(() => {
+        const disclosureBtn = [...document.querySelectorAll('button')].find((b) =>
+          b.textContent?.includes('Sources used here')
+        );
+        const allSourcesBackBtn = [...document.querySelectorAll('button')].find((b) =>
+          b.textContent?.trim() === 'All sources'
+        );
+        const aside = document.querySelector('aside');
+        return {
+          disclosureExpanded: disclosureBtn?.getAttribute('aria-expanded'),
+          hasAllSourcesBackBtn: Boolean(allSourcesBackBtn),
+          hasLeakedMark: Boolean(document.querySelector('mark[data-claim-id]')),
+          asideText: aside?.innerText || '',
+        };
+      })()`);
       assert.equal(
-        disclosureAfterSwitch,
+        afterSwitchReport.disclosureExpanded,
         "false",
         "Section disclosure must reset to collapsed when switching reports"
+      );
+      assert.equal(
+        afterSwitchReport.hasAllSourcesBackBtn,
+        false,
+        "Source Drawer must reset from previous source reader to source list on report switch"
+      );
+      assert.equal(
+        afterSwitchReport.hasLeakedMark,
+        false,
+        "Highlighted receipt selection must not carry over across reports"
+      );
+      assert.ok(
+        afterSwitchReport.asideText.includes("ÉNERGIE Ångström Grid Storage Review"),
+        "Source Drawer should display second report's sources"
+      );
+      assert.equal(
+        afterSwitchReport.asideText.includes("Offline Battery Benchmark Study"),
+        false,
+        "Source Drawer must not display first report's sources"
+      );
+
+      // Switch to Map tab on second report -> verify filter reset, zero leaked selection, and report-2 nodes
+      await cdp.clickButtonByText("Map");
+      await cdp.waitFor(
+        "document.querySelectorAll('.react-flow__node').length >= 2 && document.body.innerText.includes('Grid-scale LFP installations')",
+        { label: "second report Evidence Map nodes rendered" }
+      );
+      const mapIsolation = await cdp.evalJs(`(() => {
+        const allLinksBtn = [...document.querySelectorAll('button')].find(
+          (b) => b.textContent?.trim() === 'All links'
+        );
+        const disagreementsBtn = [...document.querySelectorAll('button')].find(
+          (b) => b.textContent?.trim() === 'Disagreements'
+        );
+        const nodes = [...document.querySelectorAll('.react-flow__node')];
+        return {
+          allLinksPressed: allLinksBtn?.getAttribute('aria-pressed'),
+          disagreementsPressed: disagreementsBtn?.getAttribute('aria-pressed'),
+          selectedNodeIds: nodes.filter((n) => n.classList.contains('selected')).map((n) => n.dataset.id),
+          nodeTexts: nodes.map((n) => n.innerText),
+        };
+      })()`);
+      assert.equal(mapIsolation.allLinksPressed, "true", "Map filter must reset to All links on report switch");
+      assert.equal(mapIsolation.disagreementsPressed, "false", "Previous Disagreements filter must not carry over");
+      assert.deepEqual(
+        mapIsolation.selectedNodeIds,
+        [],
+        "Selected node from previous report must not leak onto second report's Evidence Map"
+      );
+      assert.equal(
+        mapIsolation.nodeTexts.some((t) => t.includes("412 Wh/kg")),
+        false,
+        "Nodes from first report must not appear on second report's Evidence Map"
       );
     });
 
@@ -1096,27 +1335,84 @@ async function main() {
       );
       await cdp.pressKey("Escape");
 
-      // CitationChip dialog stays open across delayed /api/health metadata completion
-      await fetch(`${baseUrl}/api/test-control/health-delay?ms=350`, { method: "POST" });
+      // Deterministic barrier: prove /api/health is actively in-flight BEFORE and AFTER opening CitationChip,
+      // then release /api/health and prove the exact same dialog DOM node stays mounted & open.
+      await fetch(`${baseUrl}/api/test-control/health-hold`, {
+        method: "POST",
+        signal: AbortSignal.timeout(5000),
+      });
       try {
         await cdp.setViewport(1280, 800, false);
         await cdp.goto(`${baseUrl}/runs/run_wide_gate_01`);
         await cdp.waitFor("Boolean(document.querySelector('button.cite-chip'))", {
-          label: "citation chip visible during pending health",
+          label: "citation chip visible during held /api/health",
         });
+
+        // Confirm /api/health request is genuinely in-flight on the server before clicking chip
+        const waitForHealthState = async (predicate, label) => {
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const res = await fetch(`${baseUrl}/api/test-control/health-state`, {
+              signal: AbortSignal.timeout(5000),
+            });
+            const state = await res.json();
+            if (predicate(state)) return state;
+            await sleep(25);
+          }
+          throw new Error(`Timed out waiting for health-state: ${label}`);
+        };
+
+        const beforeClickHealth = await waitForHealthState(
+          (s) => s.holding === true && s.in_flight >= 1 && s.completed_since_hold === 0,
+          "in_flight >= 1 before clicking CitationChip"
+        );
+        assert.ok(beforeClickHealth.in_flight >= 1, "Expected /api/health to be pending before click");
+
         await cdp.evalJs("document.querySelector('button.cite-chip').click()");
         await cdp.waitFor("Boolean(document.querySelector('.cite-popover'))", {
-          label: "citation popover opened while health pending",
+          label: "citation popover opened while /api/health held pending",
         });
-        // Wait past the 350ms delayed /api/health response
-        await sleep(600);
+        await cdp.evalJs("void (window.__gatePopoverNode = document.querySelector('.cite-popover'))");
+
+        // Prove /api/health is STILL pending AFTER the citation dialog opened
+        const whileOpenHealth = await (
+          await fetch(`${baseUrl}/api/test-control/health-state`, {
+            signal: AbortSignal.timeout(5000),
+          })
+        ).json();
+        assert.ok(
+          whileOpenHealth.in_flight >= 1 && whileOpenHealth.completed_since_hold === 0,
+          `Expected /api/health to remain pending while popover opened (got ${JSON.stringify(whileOpenHealth)})`
+        );
+
+        // Release /api/health and wait for server completion + browser state commit
+        await fetch(`${baseUrl}/api/test-control/health-release`, {
+          method: "POST",
+          signal: AbortSignal.timeout(5000),
+        });
+        await waitForHealthState(
+          (s) => s.in_flight === 0 && s.completed_since_hold >= 1,
+          "released /api/health completed"
+        );
+        // Wait for React to commit metadata state update after /api/health resolves
+        await cdp.evalJs(
+          "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        );
+        await sleep(50);
+
+        const samePopoverMounted = await cdp.evalJs(
+          "Boolean(window.__gatePopoverNode) && document.querySelector('.cite-popover') === window.__gatePopoverNode"
+        );
         assert.equal(
-          await cdp.evalJs("Boolean(document.querySelector('.cite-popover'))"),
+          samePopoverMounted,
           true,
-          "Open citation dialog must survive metadata reload without remounting/closing"
+          "Open citation dialog must remain open without remounting when /api/health finishes"
         );
       } finally {
-        await fetch(`${baseUrl}/api/test-control/health-delay?ms=0`, { method: "POST" });
+        await fetch(`${baseUrl}/api/test-control/health-release`, {
+          method: "POST",
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
       }
 
       // Desktop Read in source -> focus lands explicitly on <mark data-claim-id>, Space/Enter toggle
@@ -1166,8 +1462,9 @@ async function main() {
 
     console.log("\nAll 8 integrated Chromium browser regression flows PASSED.");
   } finally {
-    await browser.close();
-    await server.stop();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await cleanup();
   }
 }
 
