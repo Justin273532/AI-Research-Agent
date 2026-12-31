@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Optional
+import re
+import sqlite3
+from typing import Any, Optional
 
 from rich import box
 from rich.console import Console
@@ -16,10 +18,22 @@ import typer
 
 from evidentia.config import get_settings
 from evidentia.engine.pipeline import ResearchPipeline
-from evidentia.evals.runner import load_benchmarks, run_eval_suite
+from evidentia.evals.runner import (
+    MAX_EVAL_LIMIT,
+    MIN_EVAL_LIMIT,
+    VALID_EVAL_DEPTHS,
+    load_benchmarks,
+    run_eval_suite,
+)
+from evidentia.llm.base import LLMProviderError
 from evidentia.models.events import ProgressEvent
-from evidentia.models.schemas import ResearchReport
-from evidentia.security import normalize_local_bind_host
+from evidentia.models.schemas import AtomicClaim, ResearchReport
+from evidentia.security import (
+    is_valid_identifier,
+    normalize_local_bind_host,
+    redact_secrets,
+    sanitize_untrusted_text,
+)
 from evidentia.storage.cache import ResearchCache
 from evidentia.storage.database import Database
 from evidentia.storage.trace_store import TraceStore
@@ -34,6 +48,15 @@ app.add_typer(cache_app, name="cache")
 
 console = Console()
 
+def _validate_research_topic(value: str) -> str:
+    cleaned = _strip_terminal_controls(value, max_chars=600)
+    if len(cleaned) < 3:
+        raise typer.BadParameter("Research topic must be at least 3 characters.")
+    if len(cleaned) > 500:
+        raise typer.BadParameter("Research topic must be at most 500 characters.")
+    return cleaned
+
+
 def _validate_research_depth(value: str) -> str:
     if value not in {"quick", "standard", "deep"}:
         raise typer.BadParameter("Depth must be quick, standard or deep.")
@@ -41,9 +64,18 @@ def _validate_research_depth(value: str) -> str:
 
 
 def _validate_eval_depth(value: str) -> str:
-    if value not in {"quick", "standard"}:
+    if value not in VALID_EVAL_DEPTHS:
         raise typer.BadParameter("Depth must be quick or standard.")
     return value
+
+
+def _validate_optional_run_id(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or not is_valid_identifier(cleaned):
+        raise typer.BadParameter("Run ID must be 3-64 letters, digits, hyphens, or underscores.")
+    return cleaned
 
 
 def _validate_local_bind_host(value: str) -> str:
@@ -53,6 +85,112 @@ def _validate_local_bind_host(value: str) -> str:
             "Only local loopback hosts are supported (127.0.0.1, localhost, or ::1)."
         )
     return normalized
+
+
+def _collect_secret_values(settings: Any) -> list[str]:
+    secrets: list[str] = []
+    for attr in ("gemini_api_key", "groq_api_key", "openrouter_api_key", "tavily_api_key"):
+        val = getattr(settings, attr, "")
+        if isinstance(val, str) and val.strip():
+            secrets.append(val.strip())
+    return secrets
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def _strip_terminal_controls(text: str, *, max_chars: int) -> str:
+    without_ansi = _ANSI_ESCAPE_RE.sub("", text or "")
+    return " ".join(sanitize_untrusted_text(without_ansi, max_chars=max_chars).split())
+
+
+def _sanitize_cli_message(message: str, secrets: list[str] | None = None, *, max_chars: int = 500) -> str:
+    redacted = redact_secrets(message or "", secrets or [])
+    cleaned = _strip_terminal_controls(redacted, max_chars=max_chars)
+    return cleaned or "Unexpected error."
+
+
+def _load_settings_or_fail(command_label: str) -> Any:
+    try:
+        return get_settings()
+    except AssertionError:
+        raise
+    except Exception as exc:
+        _fail_cli(command_label, exc)
+        raise AssertionError("unreachable")
+
+
+def _classify_cli_error(exc: Exception) -> str:
+    if isinstance(exc, LLMProviderError):
+        provider = (exc.provider or "").strip()
+        return f"Provider Error ({provider})" if provider else "Provider Error"
+    if isinstance(exc, ValueError):
+        return "Invalid Input"
+    if isinstance(exc, (PermissionError, OSError, sqlite3.Error)):
+        return "Storage / I/O Error"
+    return type(exc).__name__
+
+
+def _fail_cli(command_label: str, exc: Exception, settings: Any = None, *, code: int = 1) -> None:
+    secrets = _collect_secret_values(settings) if settings is not None else []
+    kind = _classify_cli_error(exc)
+    detail = _sanitize_cli_message(str(exc), secrets)
+    console.print(
+        Panel(
+            escape(detail),
+            title=f"{escape(command_label)} Failed · {escape(kind)}",
+            border_style="red",
+        )
+    )
+    raise typer.Exit(code=code)
+
+
+def _check_database_readiness(db_path_raw: str | Path, secrets: list[str] | None = None) -> tuple[bool, str, str]:
+    """Verify SQLite storage can initialize and pass a read integrity check without altering saved rows.
+
+    Returns `(ready, display_path, note)`.
+    """
+    raw_str = str(db_path_raw) if db_path_raw is not None else ""
+    if not raw_str.strip():
+        return False, "(unset)", "Database path is empty."
+    if "\x00" in raw_str:
+        return False, _sanitize_cli_message(raw_str, secrets), "Database path contains null byte."
+
+    db_path = Path(raw_str)
+    try:
+        display_path = ":memory:" if raw_str == ":memory:" else str(db_path.resolve())
+    except OSError:
+        display_path = raw_str
+
+    try:
+        db = Database(db_path)
+        with db.connect() as conn:
+            row = conn.execute("PRAGMA quick_check(1);").fetchone()
+        if row is None or str(row[0]).lower() != "ok":
+            reason = str(row[0]) if row is not None else "integrity check returned no result"
+            return False, display_path, f"SQLite integrity check failed: {_sanitize_cli_message(reason, secrets)}"
+    except Exception as exc:
+        return False, display_path, _sanitize_cli_message(str(exc), secrets, max_chars=260)
+
+    if db.permission_warnings:
+        warn = _sanitize_cli_message(db.permission_warnings[0], secrets, max_chars=180)
+        return True, display_path, f"{display_path} (warning: {warn})"
+    return True, display_path, display_path
+
+
+def _format_claim_receipt_cell(claim: AtomicClaim) -> str:
+    """Format an atomic claim, verbatim quote, and optional verification note safely for Rich."""
+    statement = _strip_terminal_controls(claim.statement, max_chars=400)
+    quote = _strip_terminal_controls(claim.verbatim_quote, max_chars=110)
+    parts = [escape(statement)]
+    if quote:
+        parts.append(f'[dim]"{escape(quote)}"[/dim]')
+    note = _strip_terminal_controls(redact_secrets(claim.verification_note or ""), max_chars=240)
+    if note:
+        parts.append(f"[yellow]Verification note:[/yellow] {escape(note)}")
+    elif claim.quote_verified and claim.receipt_source == "excerpt":
+        parts.append("[dim]Receipt source: excerpt only[/dim]")
+    return "\n".join(parts)
 
 
 STAGE_STYLE = {
@@ -131,7 +269,7 @@ def _render_report_to_console(report: ResearchReport) -> None:
 @app.command()
 def doctor() -> None:
     """Check your $0 API keys, search connectors, and local SQLite setup."""
-    settings = get_settings()
+    settings = _load_settings_or_fail("Doctor")
     table = Table(title="EVIDENTIA Environment & $0 Provider Health", box=box.ROUNDED)
     table.add_column("Component", style="bold")
     table.add_column("Status")
@@ -172,10 +310,12 @@ def doctor() -> None:
         "[bold green]READY[/bold green]",
         "0 API keys required — always active!",
     )
+    secrets = _collect_secret_values(settings)
+    db_ready, db_display_path, db_note = _check_database_readiness(settings.evidentia_db_path, secrets)
     table.add_row(
         "SQLite Cache & Trace Store",
-        "[bold green]READY[/bold green]",
-        escape(str(settings.db_path.resolve())),
+        "[bold green]READY[/bold green]" if db_ready else "[bold red]UNAVAILABLE[/bold red]",
+        escape(db_note if db_ready else f"{db_display_path} — {db_note}"),
     )
     budgets = settings.effective_depth_budgets()
     table.add_row(
@@ -200,10 +340,24 @@ def doctor() -> None:
             )
         )
 
+    if not db_ready:
+        console.print(
+            Panel(
+                f"SQLite storage at `{escape(db_display_path)}` is unavailable:\n{escape(db_note)}",
+                title="Storage Check Failed",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=1)
+
 
 @app.command()
 def research(
-    topic: str = typer.Argument(..., help="Research topic or question to investigate."),
+    topic: str = typer.Argument(
+        ...,
+        callback=_validate_research_topic,
+        help="Research topic or question to investigate (3-500 characters).",
+    ),
     depth: str = typer.Option(
         "standard",
         callback=_validate_research_depth,
@@ -214,7 +368,7 @@ def research(
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Save full Markdown dossier to a file."),
 ) -> None:
     """Run an adversarial evidence-graph research investigation on a topic."""
-    settings = get_settings()
+    settings = _load_settings_or_fail("Research")
     if not settings.configured_llm_providers():
         console.print("[bold red]No free LLM API key configured.[/bold red] Run `evidentia doctor` for 1-minute $0 setup.")
         raise typer.Exit(code=1)
@@ -224,8 +378,6 @@ def research(
         console.print(
             f"[dim]Depth: {escape(depth)} (up to {effective_budget} sources; cap {settings.evidentia_max_sources})[/dim]"
         )
-
-    pipeline = ResearchPipeline.from_settings(settings)
 
     def _on_event(ev: ProgressEvent) -> None:
         style = STAGE_STYLE.get(ev.stage, "white")
@@ -240,30 +392,48 @@ def research(
         elif ev.event_type == "conflict_found":
             console.print(f"    [bold red]! {escape(ev.message)}[/bold red]")
 
-    report = asyncio.run(
-        pipeline.run(
-            topic,
-            depth=depth,
-            use_cache=not no_cache,
-            enable_skeptic=not no_skeptic,
-            on_progress=_on_event,
+    try:
+        pipeline = ResearchPipeline.from_settings(settings)
+        report = asyncio.run(
+            pipeline.run(
+                topic,
+                depth=depth,
+                use_cache=not no_cache,
+                enable_skeptic=not no_skeptic,
+                on_progress=_on_event,
+            )
         )
-    )
+    except typer.Exit:
+        raise
+    except KeyboardInterrupt:
+        console.print("[yellow]Research cancelled by user.[/yellow]")
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        _fail_cli("Research", exc, settings)
+
     console.print("")
     _render_report_to_console(report)
 
     if out is not None:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(report.markdown, encoding="utf-8")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(report.markdown, encoding="utf-8")
+        except OSError as exc:
+            _fail_cli("Markdown Export", exc, settings)
         console.print(f"\n[green]Saved Markdown report to:[/green] {escape(str(out.resolve()))}")
 
 
 @app.command()
 def runs(limit: int = typer.Option(15, min=1, max=200, help="Max runs to display.")) -> None:
     """List past research runs stored in SQLite."""
-    settings = get_settings()
-    store = TraceStore(Database(settings.db_path))
-    rows = store.list_runs(limit=limit)
+    settings = _load_settings_or_fail("Runs")
+    try:
+        store = TraceStore(Database(settings.db_path))
+        rows = store.list_runs(limit=limit)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_cli("Runs", exc, settings)
 
     if not rows:
         console.print("[dim]No research runs saved yet. Try `evidentia research \"...\"`![/dim]")
@@ -294,21 +464,29 @@ def runs(limit: int = typer.Option(15, min=1, max=200, help="Max runs to display
 
 @app.command()
 def inspect(
-    run_id: Optional[str] = typer.Argument(None, help="Run ID to inspect (defaults to most recent run)."),
+    run_id: Optional[str] = typer.Argument(
+        None,
+        callback=_validate_optional_run_id,
+        help="Run ID to inspect (defaults to most recent run).",
+    ),
     show_claims: bool = typer.Option(True, help="Show extracted atomic claims and quote receipts."),
 ) -> None:
     """Inspect every research step, cache hit, verified quote, and conflict offline (0 API calls)."""
-    settings = get_settings()
-    store = TraceStore(Database(settings.db_path))
+    settings = _load_settings_or_fail("Inspect")
+    try:
+        store = TraceStore(Database(settings.db_path))
+        if run_id is None:
+            recent = store.list_runs(limit=1)
+            if not recent:
+                console.print("[red]No saved runs found.[/red]")
+                raise typer.Exit(code=1)
+            run_id = recent[0]["run_id"]
+        report = store.get_report(run_id)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_cli("Inspect", exc, settings)
 
-    if run_id is None:
-        recent = store.list_runs(limit=1)
-        if not recent:
-            console.print("[red]No saved runs found.[/red]")
-            raise typer.Exit(code=1)
-        run_id = recent[0]["run_id"]
-
-    report = store.get_report(run_id)
     if report is None:
         console.print(f"[red]Run `{escape(run_id)}` not found.[/red]")
         raise typer.Exit(code=1)
@@ -359,44 +537,60 @@ def inspect(
                 escape(c.source_id),
                 v_badge,
                 escape(c.topic_cluster[:16]),
-                f"{escape(c.statement)}\n[dim]\"{escape(c.verbatim_quote[:110])}\"[/dim]",
+                _format_claim_receipt_cell(c),
             )
         console.print(claim_table)
 
 
 @app.command(name="eval")
 def run_eval(
-    limit: int = typer.Option(3, min=1, max=10, help="Number of benchmark questions to run."),
+    limit: int = typer.Option(3, min=MIN_EVAL_LIMIT, max=MAX_EVAL_LIMIT, help="Number of benchmark questions to run."),
     depth: str = typer.Option("quick", callback=_validate_eval_depth, help="Research depth during eval: quick | standard"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass cache during benchmark run."),
     list_only: bool = typer.Option(False, "--list", help="List available known-answer benchmark cases without running."),
 ) -> None:
     """Evaluate generated reports against Golden Q&A questions with known answers."""
     if list_only:
-        cases = load_benchmarks()
+        try:
+            cases = load_benchmarks()
+        except Exception as exc:
+            _fail_cli("Evaluation", exc)
         table = Table(title="Golden Benchmark Suite (Known-Answer Questions)", box=box.ROUNDED)
         table.add_column("Case ID", style="cyan")
         table.add_column("Category", style="magenta")
         table.add_column("Expect Conflict?", width=16)
         table.add_column("Question")
         for c in cases:
-            table.add_row(c.case_id, c.category, "YES" if c.expect_contradiction else "NO", c.question)
+            table.add_row(
+                escape(c.case_id),
+                escape(c.category),
+                "YES" if c.expect_contradiction else "NO",
+                escape(c.question),
+            )
         console.print(table)
         return
 
-    settings = get_settings()
+    settings = _load_settings_or_fail("Evaluation")
     if not settings.configured_llm_providers():
         console.print("[bold red]No free LLM API key configured.[/bold red] Run `evidentia doctor` first.")
         raise typer.Exit(code=1)
 
-    pipeline = ResearchPipeline.from_settings(settings)
-    console.print(f"[cyan]Running Golden Q&A Benchmark Suite ({limit} cases, depth={depth})...[/cyan]")
-    suite_report = asyncio.run(
-        run_eval_suite(pipeline, limit=limit, depth=depth, use_cache=not no_cache)
-    )
+    console.print(f"[cyan]Running Golden Q&A Benchmark Suite ({limit} cases, depth={escape(depth)})...[/cyan]")
+    try:
+        pipeline = ResearchPipeline.from_settings(settings)
+        suite_report = asyncio.run(
+            run_eval_suite(pipeline, limit=limit, depth=depth, use_cache=not no_cache)
+        )
+    except typer.Exit:
+        raise
+    except KeyboardInterrupt:
+        console.print("[yellow]Evaluation cancelled by user.[/yellow]")
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        _fail_cli("Evaluation", exc, settings)
 
     table = Table(
-        title=f"Evaluation Scorecard ({suite_report.eval_id}) — Avg Composite: {suite_report.average_composite_score}/100",
+        title=f"Evaluation Scorecard ({escape(suite_report.eval_id)}) — Avg Composite: {suite_report.average_composite_score}/100",
         box=box.ROUNDED,
     )
     table.add_column("Case ID", style="cyan")
@@ -410,7 +604,7 @@ def run_eval(
     for r in suite_report.results:
         score_color = "green" if r.composite_score >= 75 else "yellow" if r.composite_score >= 55 else "red"
         table.add_row(
-            r.case_id,
+            escape(r.case_id),
             f"[{score_color}]{r.composite_score:.1f}[/{score_color}]",
             f"{int(r.fact_recall * 100)}%",
             f"{int(r.deterministic.citation_integrity_rate * 100)}%",
@@ -424,9 +618,14 @@ def run_eval(
 @cache_app.command("stats")
 def cache_stats() -> None:
     """Show SQLite cache entries and total API calls saved."""
-    settings = get_settings()
-    cache = ResearchCache(Database(settings.db_path), ttl_hours=settings.evidentia_cache_ttl_hours)
-    st = cache.stats()
+    settings = _load_settings_or_fail("Cache Stats")
+    try:
+        cache = ResearchCache(Database(settings.db_path), ttl_hours=settings.evidentia_cache_ttl_hours)
+        st = cache.stats()
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_cli("Cache Stats", exc, settings)
     table = Table(title="SQLite Cache Statistics", box=box.ROUNDED)
     table.add_column("Metric", style="bold")
     table.add_column("Value", style="cyan", justify="right")
@@ -438,9 +637,14 @@ def cache_stats() -> None:
 @cache_app.command("clear")
 def cache_clear(expired_only: bool = typer.Option(False, "--expired-only", help="Delete only expired entries.")) -> None:
     """Clear cached search results and web pages."""
-    settings = get_settings()
-    cache = ResearchCache(Database(settings.db_path), ttl_hours=settings.evidentia_cache_ttl_hours)
-    deleted = cache.clear(expired_only=expired_only)
+    settings = _load_settings_or_fail("Cache Clear")
+    try:
+        cache = ResearchCache(Database(settings.db_path), ttl_hours=settings.evidentia_cache_ttl_hours)
+        deleted = cache.clear(expired_only=expired_only)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_cli("Cache Clear", exc, settings)
     console.print(
         f"[green]Cleared cache:[/green] {deleted['deleted_search_entries']} search entries, "
         f"{deleted['deleted_page_entries']} page entries."
