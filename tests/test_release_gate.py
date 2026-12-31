@@ -7,9 +7,14 @@ import json
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
 
 import pytest
+
+from evidentia.models.schemas import ResearchReport
+from evidentia.storage.database import Database
+from evidentia.storage.trace_store import TraceStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = REPO_ROOT / "src" / "evidentia" / "api" / "static"
@@ -122,3 +127,39 @@ def test_mock_server_loopback_guard_and_fixtures_are_strictly_offline(tmp_path):
             sock.close()
     finally:
         restore()
+
+
+def test_mock_server_refuses_existing_database_and_cli_db_path(tmp_path):
+    mod = _load_mock_server_module()
+
+    existing_db = tmp_path / "user_existing.db"
+    store = TraceStore(Database.for_path(existing_db))
+    sentinel_report = ResearchReport(
+        run_id="run_existing_user_01",
+        topic="Pre-existing user report that must stay untouched",
+        executive_summary="User saved summary.",
+    )
+    store.save_report(sentinel_report)
+    assert [r["run_id"] for r in store.list_runs(limit=10)] == ["run_existing_user_01"]
+
+    with pytest.raises(FileExistsError, match="existing database path"):
+        mod.configure_mock_server(existing_db)
+
+    with pytest.raises(ValueError, match="temporary database path"):
+        mod.validate_fresh_mock_db_path(Path(":memory:"))
+
+    orphan_wal_base = tmp_path / "wal_only.db"
+    Path(f"{orphan_wal_base}-wal").write_bytes(b"wal")
+    with pytest.raises(FileExistsError, match="existing database path"):
+        mod.validate_fresh_mock_db_path(orphan_wal_base)
+
+    # CLI must reject --db-path and leave the pre-existing DB completely untouched
+    proc = subprocess.run(
+        [sys.executable, str(MOCK_SERVER_PATH), "--db-path", str(existing_db)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode != 0
+    assert [r["run_id"] for r in store.list_runs(limit=10)] == ["run_existing_user_01"]
+
