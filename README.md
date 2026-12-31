@@ -57,18 +57,32 @@ Python lockfile with [uv](https://docs.astral.sh/uv/), and the committed npm loc
 uv sync --locked --extra dev
 uv run --locked --extra dev python -m pytest -q
 uv run --locked --extra dev evidentia --help
+uv run --locked --extra dev evidentia eval --list
 
 cd web
 npm ci --ignore-scripts --no-audit --no-fund
 npm test
 npm run build
+npm run test:browser
 ```
 
-The test suite clears provider credential variables and blocks external Python DNS
-and socket connections. It uses fake providers, temporary SQLite databases and
-mock transports. It does **not** benchmark live provider availability, model quality
-or real browser behavior. The frontend regression tests use Node 24's TypeScript
-support; building also type-checks and regenerates the packaged workbench assets.
+The Python suite clears provider credential variables and blocks external Python DNS
+and socket connections, using fake providers, temporary SQLite databases, and mock
+transports. The frontend unit/utility suite uses Node's built-in test runner; building
+type-checks and regenerates `src/evidentia/api/static/`.
+
+The integrated Chromium regression gate (`cd web && npm run test:browser`) launches the
+real FastAPI app and packaged static bundle via `scripts/mock_workbench_server.py`
+(loopback-only socket guard, zero API keys, temporary SQLite database, scripted live
+runs) and drives real headless Chromium over CDP with zero extra npm dependencies. It
+verifies demo provenance, live start/SSE `?from=` reconnect and atomic conflict
+replacement, cooperative cancellation with zero ghost reports, navigation/Unicode
+history search/404 contracts, Evidence Map theming/fullscreen/per-report isolation,
+320–1280 px responsive containment, `@media print` wrapping/link safety, and keyboard
+accessibility/focus handoff. If no local Chromium binary is available (overrideable via
+`EVIDENTIA_CHROMIUM_PATH`), the script exits with code `2` (`BLOCKED`) rather than
+skipping assertions. None of these offline suites benchmark live provider availability
+or live model accuracy.
 
 A manually triggered **Offline verification** GitHub Actions workflow is provided
 for the same checks. It does not run automatically (to conserve Actions usage) or
