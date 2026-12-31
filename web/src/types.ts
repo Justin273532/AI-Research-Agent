@@ -226,6 +226,8 @@ export interface EvalSuiteReport {
   suite_name: string;
   benchmark_suite_version?: string | null;
   benchmark_as_of_date?: string | null;
+  fixture_suite_version?: string | null;
+  fixture_total_cases?: number | null;
   average_composite_score: number;
   average_fact_recall: number;
   average_citation_integrity: number;

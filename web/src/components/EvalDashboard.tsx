@@ -173,14 +173,21 @@ export function EvalDashboard({
                     {formatDateShort(suite.created_at)}
                     <span className="ml-2 text-xs font-normal" style={{ color: "var(--text-muted)" }}>
                       {suite.benchmark_suite_version
-                        ? `Benchmark ${suite.benchmark_suite_version}${
+                        ? `Evaluated ${suite.benchmark_suite_version}${
                             suite.benchmark_as_of_date ? ` · as of ${formatDateShort(suite.benchmark_as_of_date)}` : ""
                           }`
                         : "Legacy unversioned baseline"}
+                      {suite.fixture_suite_version &&
+                      suite.fixture_suite_version !== suite.benchmark_suite_version
+                        ? ` (fixture ${suite.fixture_suite_version})`
+                        : ""}
                     </span>
                   </p>
                   <p className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-                    {pluralize(suite.results.length, "question")} · Facts {pct(suite.average_fact_recall)} · Citations{" "}
+                    {suite.fixture_total_cases && suite.results.length < suite.fixture_total_cases
+                      ? `${suite.results.length} of ${suite.fixture_total_cases} questions`
+                      : pluralize(suite.results.length, "question")}{" "}
+                    · Facts {pct(suite.average_fact_recall)} · Citations{" "}
                     {pct(suite.average_citation_integrity)} · Disagreements {pct(suite.contradiction_accuracy)}
                   </p>
                 </div>
