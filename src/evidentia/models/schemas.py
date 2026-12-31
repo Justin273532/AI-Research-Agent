@@ -260,6 +260,8 @@ class EvalSuiteReport(BaseModel):
     suite_name: str = "default"
     benchmark_suite_version: str | None = None
     benchmark_as_of_date: str | None = None
+    fixture_suite_version: str | None = None
+    fixture_total_cases: int | None = None
     average_composite_score: float = 0.0
     average_fact_recall: float = 0.0
     average_citation_integrity: float = 0.0
