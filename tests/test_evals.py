@@ -258,10 +258,10 @@ def test_load_benchmark_suite_validates_time_sensitive_metadata_and_accepts_lega
     assert env_ver == "2026.07.v2"
     assert env_date == "2026-07-15"
 
-    # 3. Time-sensitive case missing as_of_date, version, or review_policy, or with impossible date is rejected
+    # 3. Time-sensitive metadata, non-canonical dates (incl. PDF dates), and empty/whitespace versions are rejected
     bad_fixtures = [
-        {"case_id": "b1", "question": "Q?", "category": "c", "expected_facts": ["F"], "time_sensitive": True},
-        {
+        [{"case_id": "b1", "question": "Q?", "category": "c", "expected_facts": ["F"], "time_sensitive": True}],
+        [{
             "case_id": "b2",
             "question": "Q?",
             "category": "c",
@@ -269,8 +269,8 @@ def test_load_benchmark_suite_validates_time_sensitive_metadata_and_accepts_lega
             "time_sensitive": True,
             "as_of_date": "2026-06-01",
             "review_policy": "Review annually.",
-        },
-        {
+        }],
+        [{
             "case_id": "b3",
             "question": "Q?",
             "category": "c",
@@ -278,20 +278,160 @@ def test_load_benchmark_suite_validates_time_sensitive_metadata_and_accepts_lega
             "time_sensitive": True,
             "as_of_date": "2026-06-01",
             "ground_truth_version": "2026.06.v1",
+        }],
+        [{"case_id": "b4", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "2026-02-31"}],
+        [{"case_id": "b5", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "D:20260601120000Z"}],
+        [{"case_id": "b6", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "June 1, 2026"}],
+        [{"case_id": "b7", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "2026/06/01"}],
+        [{"case_id": "b8", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "2026-6-1"}],
+        [{"case_id": "b9", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": "2026-06-01T00:00:00Z"}],
+        [{"case_id": "b10", "question": "Q?", "category": "c", "expected_facts": ["F"], "as_of_date": " 2026-06-01 "}],
+        [{"case_id": "b11", "question": "Q?", "category": "c", "expected_facts": ["F"], "ground_truth_version": ""}],
+        [{"case_id": "b12", "question": "Q?", "category": "c", "expected_facts": ["F"], "ground_truth_version": "   "}],
+        {
+            "suite_version": "   ",
+            "as_of_date": "2026-06-01",
+            "cases": [{"case_id": "b13", "question": "Q?", "category": "c", "expected_facts": ["F"]}],
         },
         {
-            "case_id": "b4",
-            "question": "Q?",
-            "category": "c",
-            "expected_facts": ["F"],
-            "as_of_date": "2026-02-31",
+            "suite_version": "2026.06.v1",
+            "as_of_date": "D:20260601120000Z",
+            "cases": [{"case_id": "b14", "question": "Q?", "category": "c", "expected_facts": ["F"]}],
         },
     ]
     for idx, bad in enumerate(bad_fixtures):
         p = tmp_path / f"bad_{idx}.json"
-        p.write_text(json.dumps([bad]), encoding="utf-8")
+        p.write_text(json.dumps(bad), encoding="utf-8")
         with pytest.raises(ValueError):
             load_benchmark_suite(p)
+
+
+async def test_run_eval_suite_anchors_time_sensitive_questions_and_separates_partial_subset_metadata(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    from evidentia.evals.runner import build_benchmark_research_topic, run_eval_suite
+    from evidentia.storage.database import Database
+    from evidentia.storage.trace_store import TraceStore
+
+    # 1. Invalid fixture metadata fails BEFORE pipeline.run is ever called
+    bad_path = tmp_path / "bad_pdf_date.json"
+    bad_path.write_text(
+        json.dumps([
+            {
+                "case_id": "bad_case",
+                "question": "Status?",
+                "category": "contested_timeline",
+                "ground_truth_version": "2026.06.v1",
+                "as_of_date": "D:20260601120000Z",
+                "time_sensitive": True,
+                "review_policy": "Review semi-annually.",
+                "expected_facts": ["Fact"],
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    class _NeverPipeline:
+        async def run(self, *_a, **_kw):
+            raise AssertionError("pipeline.run must not be called for invalid benchmark metadata")
+
+    with pytest.raises(ValueError, match="strict YYYY-MM-DD"):
+        await run_eval_suite(_NeverPipeline(), benchmark_path=bad_path, limit=1, depth="quick")  # type: ignore[arg-type]
+
+    # 2. Mixed v1/v2 envelope fixture run with limit=1:
+    #    - Pipeline receives the time-sensitive as_of_date anchor (without leaking expected facts/myths)
+    #    - Evaluated suite summary reflects ONLY v1 (2026-05-01), distinct from fixture envelope identity (suite.v2, 2 cases)
+    mixed_path = tmp_path / "mixed_versions.json"
+    mixed_path.write_text(
+        json.dumps({
+            "suite_version": "suite.v2",
+            "as_of_date": "2026-06-01",
+            "cases": [
+                {
+                    "case_id": "case_coffee_v1",
+                    "question": "Does regular coffee consumption improve or harm cardiovascular health?",
+                    "category": "contested_nuanced",
+                    "ground_truth_version": "v1",
+                    "as_of_date": "2026-05-01",
+                    "time_sensitive": True,
+                    "review_policy": "Review annually against cardiology guidelines.",
+                    "expected_facts": ["SECRET_EXPECTED_FACT_DO_NOT_LEAK"],
+                    "forbidden_myths": ["SECRET_MYTH_DO_NOT_LEAK"],
+                    "expect_contradiction": False,
+                },
+                {
+                    "case_id": "case_battery_v2",
+                    "question": "Are solid-state EV batteries commercially mass-produced?",
+                    "category": "contested_timeline",
+                    "ground_truth_version": "v2",
+                    "as_of_date": "2026-06-01",
+                    "time_sensitive": True,
+                    "review_policy": "Review every 6 months.",
+                    "expected_facts": ["Fact v2"],
+                    "forbidden_myths": [],
+                    "expect_contradiction": False,
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    seen_topics: list[str] = []
+
+    class _MockJudgeLLM(BaseLLMProvider):
+        name = "mock-judge"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.0):
+            return LLMResponse(
+                text=json.dumps({
+                    "matched_facts": ["SECRET_EXPECTED_FACT_DO_NOT_LEAK"],
+                    "missing_facts": [],
+                    "triggered_myths": [],
+                    "conflict_topic_matched": False,
+                    "matched_conflict_ids": [],
+                    "notes": "Graded.",
+                }),
+                provider=self.name,
+                model=self.model,
+            )
+
+    store = TraceStore(Database(tmp_path / "partial_eval.db"))
+    router = LLMRouter(deep_providers=[_MockJudgeLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+
+    class _CapturingPipeline:
+        def __init__(self) -> None:
+            self.router = router
+            self.trace_store = store
+
+        async def run(self, topic, *, depth, use_cache, enable_skeptic):
+            seen_topics.append(topic)
+            rep = build_demo_report()
+            rep.run_id = "run_eval_cap_1"
+            rep.evidence_graph.conflicts = []
+            return rep
+
+    suite = await run_eval_suite(_CapturingPipeline(), benchmark_path=mixed_path, limit=1, depth="quick")  # type: ignore[arg-type]
+
+    assert len(seen_topics) == 1
+    assert "2026-05-01" in seen_topics[0]
+    assert "SECRET_EXPECTED_FACT_DO_NOT_LEAK" not in seen_topics[0]
+    assert "SECRET_MYTH_DO_NOT_LEAK" not in seen_topics[0]
+    assert "Review annually" not in seen_topics[0]
+
+    # Evaluated subset metadata reflects ONLY case 1 (v1 / 2026-05-01), NOT unexecuted v2 / 2026-06-01
+    assert suite.benchmark_suite_version == "v1"
+    assert suite.benchmark_as_of_date == "2026-05-01"
+    assert suite.fixture_suite_version == "suite.v2"
+    assert suite.fixture_total_cases == 2
+    assert len(suite.results) == 1
+    assert suite.results[0].benchmark_version == "v1"
+    assert suite.results[0].as_of_date == "2026-05-01"
+
+    # Settled non-time-sensitive case keeps its exact question untouched
+    settled = next(c for c in load_benchmarks() if c.case_id == "bench_transformer_2017")
+    assert build_benchmark_research_topic(settled) == settled.question
 
 
 async def test_judge_propagates_benchmark_version_and_historic_evals_stay_readable(tmp_path: Path) -> None:

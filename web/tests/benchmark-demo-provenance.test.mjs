@@ -6,6 +6,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import esbuild from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import {
+  buildExportableMarkdown,
+  isDemoFixtureReport,
+  isLegacyDemoFixtureReport,
+} from "../src/lib/report-layout.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(here, "..");
@@ -121,6 +126,43 @@ test("ReportViewer renders explicit synthetic example fixture provenance for dem
   assert.doesNotMatch(liveHtml, /Synthetic example fixture/);
   assert.doesNotMatch(liveHtml, /Example model labels \(synthetic\)/);
   assert.match(liveHtml, /Research report/);
+
+  // Legacy demo report (detected by run_id without fixture fields) renders legacy banner without fabricating version/date
+  const legacyDemoReport = makeReport({
+    run_id: "demo_solid_state_2026",
+    markdown: "# Solid-state battery progress\n\nLegacy saved body.\n",
+  });
+  assert.equal(isDemoFixtureReport(legacyDemoReport), true);
+  assert.equal(isLegacyDemoFixtureReport(legacyDemoReport), true);
+
+  const legacyDemoHtml = renderToStaticMarkup(
+    React.createElement(ReportViewer, {
+      report: legacyDemoReport,
+      selectedSourceId: null,
+      onOpenSource: () => {},
+      onRerun: () => {},
+      onToast: () => {},
+    })
+  );
+  assert.match(legacyDemoHtml, /Legacy synthetic example fixture/);
+  assert.doesNotMatch(legacyDemoHtml, /demo\.2026\.06\.v1/);
+  assert.doesNotMatch(legacyDemoHtml, /Snapshot as of/);
+
+  // Exported Markdown for legacy demo injects legacy disclosure without mutating stored markdown or inventing metadata
+  const exportedLegacyMd = buildExportableMarkdown(legacyDemoReport);
+  assert.match(exportedLegacyMd, /^# Solid-state battery progress\n\n> \*\*Example Fixture \(legacy\):\*\*/);
+  assert.doesNotMatch(exportedLegacyMd, /demo\.2026\.06\.v1/);
+  assert.equal(legacyDemoReport.markdown, "# Solid-state battery progress\n\nLegacy saved body.\n");
+
+  // Already-disclosed demo markdown is not duplicated, and non-demo markdown is returned verbatim
+  const alreadyDisclosed = makeReport({
+    run_id: "demo_solid_state_2026",
+    is_demo_fixture: true,
+    markdown: "# Title\n\n> **Example Fixture (`demo.2026.06.v1`):** Already disclosed.\n\nBody.\n",
+  });
+  assert.equal(buildExportableMarkdown(alreadyDisclosed), alreadyDisclosed.markdown);
+  const liveReport = makeReport({ markdown: "# Live Report\n\nBody.\n" });
+  assert.equal(buildExportableMarkdown(liveReport), liveReport.markdown);
 });
 
 test("EvalDashboard displays benchmark version/review policy and labels legacy vs versioned historic runs", async () => {
@@ -151,6 +193,8 @@ test("EvalDashboard displays benchmark version/review policy and labels legacy v
           suite_name: "default",
           benchmark_suite_version: "2026.06.v1",
           benchmark_as_of_date: "2026-06-01",
+          fixture_suite_version: "suite.v2",
+          fixture_total_cases: 2,
           average_composite_score: 88,
           average_fact_recall: 0.9,
           average_citation_integrity: 1.0,
@@ -200,16 +244,20 @@ test("EvalDashboard displays benchmark version/review policy and labels legacy v
   assert.match(html, /Time-sensitive/);
   assert.match(html, /2026\.06\.v1/);
   assert.match(html, /Review policy:/);
-  assert.match(html, /Benchmark 2026\.06\.v1/);
+  assert.match(html, /Evaluated 2026\.06\.v1/);
+  assert.match(html, /\(fixture suite\.v2\)/);
+  assert.match(html, /1 of 2 questions/);
   assert.match(html, /Legacy unversioned baseline/);
 });
 
-test("Packaged static frontend bundle includes demo fixture provenance and benchmark version UI", () => {
+test("Packaged static frontend bundle includes demo fixture provenance, legacy export disclosure, and benchmark version UI", () => {
   const assetsDir = path.join(repoDir, "src", "evidentia", "api", "static", "assets");
   const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
   const builtJs = jsFiles.map((f) => fs.readFileSync(path.join(assetsDir, f), "utf8")).join("\n");
 
   assert.match(builtJs, /Synthetic example fixture/);
+  assert.match(builtJs, /Legacy synthetic example fixture/);
+  assert.match(builtJs, /Example Fixture/);
   assert.match(builtJs, /Legacy unversioned baseline/);
   assert.match(builtJs, /Review policy:/);
 });
