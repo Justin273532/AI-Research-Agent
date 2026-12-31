@@ -198,6 +198,10 @@ class ResearchReport(BaseModel):
     steps: list[ResearchStep] = Field(default_factory=list)
     metrics: RunMetrics = Field(default_factory=RunMetrics)
     markdown: str = ""
+    is_demo_fixture: bool = False
+    fixture_version: str | None = None
+    fixture_as_of_date: str | None = None
+    fixture_notice: str | None = None
 
 
 # --- Evaluation Schemas ---
@@ -213,6 +217,10 @@ class BenchmarkCase(BaseModel):
     forbidden_myths: list[str] = Field(default_factory=list)
     expect_contradiction: bool = False
     expected_conflict_topic: str | None = None
+    ground_truth_version: str = "unversioned"
+    as_of_date: str | None = None
+    time_sensitive: bool = False
+    review_policy: str = ""
 
 
 class DeterministicEvalMetrics(BaseModel):
@@ -240,6 +248,8 @@ class CaseEvalResult(BaseModel):
     contradiction_match: bool = True
     composite_score: float = Field(ge=0.0, le=100.0)
     judge_notes: str = ""
+    benchmark_version: str | None = None
+    as_of_date: str | None = None
 
 
 class EvalSuiteReport(BaseModel):
@@ -248,6 +258,10 @@ class EvalSuiteReport(BaseModel):
     eval_id: str
     created_at: str = Field(default_factory=utc_now_iso)
     suite_name: str = "default"
+    benchmark_suite_version: str | None = None
+    benchmark_as_of_date: str | None = None
+    fixture_suite_version: str | None = None
+    fixture_total_cases: int | None = None
     average_composite_score: float = 0.0
     average_fact_recall: float = 0.0
     average_citation_integrity: float = 0.0

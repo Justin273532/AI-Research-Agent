@@ -520,3 +520,126 @@ def test_cli_inspect_preserves_full_long_statement_and_verification_note_and_exc
     assert statement_tail in flattened
     assert note_tail in flattened
     assert "Receipt source: excerpt only" in flattened
+
+
+def test_cli_inspect_discloses_new_and_legacy_demo_fixtures_without_mutating_sqlite(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evidentia.config import Settings
+    from evidentia.engine.synthesizer import render_report_markdown
+    from evidentia.storage.database import Database
+    from evidentia.storage.trace_store import TraceStore
+
+    db_path = tmp_path / "demo_provenance.db"
+    store = TraceStore(Database(db_path))
+
+    # 1. New versioned demo report
+    new_demo = build_demo_report()
+    store.save_report(new_demo)
+
+    # 2. Legacy pre-M3-11 demo report stored without fixture fields or disclosure in markdown
+    legacy_demo = build_demo_report().model_copy(
+        update={
+            "run_id": "demo_legacy_stored",
+            "is_demo_fixture": False,
+            "fixture_version": None,
+            "fixture_as_of_date": None,
+            "fixture_notice": None,
+            "markdown": "# Legacy Demo\n\nBody without disclosure.\n",
+        }
+    )
+    store.save_report(legacy_demo)
+
+    settings = Settings(_env_file=None, evidentia_db_path=str(db_path))
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    # Inspect new demo
+    out_new = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out_new, width=160, color_system=None))
+    res_new = CliRunner().invoke(cli.app, ["inspect", new_demo.run_id])
+    assert res_new.exit_code == 0, res_new.exception
+    rendered_new = out_new.getvalue()
+    assert "SYNTHETIC EXAMPLE FIXTURE" in rendered_new
+    assert "demo.2026.06.v1" in rendered_new
+    assert "2026-06-20" in rendered_new
+
+    # Inspect legacy demo: labeled legacy synthetic without fabricating version/date or mutating SQLite
+    out_legacy = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out_legacy, width=160, color_system=None))
+    res_legacy = CliRunner().invoke(cli.app, ["inspect", "demo_legacy_stored"])
+    assert res_legacy.exit_code == 0, res_legacy.exception
+    rendered_legacy = out_legacy.getvalue()
+    assert "LEGACY SYNTHETIC EXAMPLE FIXTURE" in rendered_legacy
+    assert "demo.2026.06.v1" not in rendered_legacy
+    assert "2026-06-20" not in rendered_legacy
+
+    # Re-rendering legacy demo Markdown emits legacy disclosure without fabricating version/date
+    re_md = render_report_markdown(legacy_demo)
+    assert "> **Example Fixture (legacy):**" in re_md
+    assert "demo.2026.06.v1" not in re_md
+
+    # Stored SQLite record remained untouched
+    reloaded = store.get_report("demo_legacy_stored")
+    assert reloaded is not None
+    assert reloaded.is_demo_fixture is False
+    assert reloaded.fixture_version is None
+    assert reloaded.markdown == "# Legacy Demo\n\nBody without disclosure.\n"
+
+
+def test_cli_eval_scorecard_displays_evaluated_benchmark_version_and_partial_subset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evidentia.config import Settings
+    from evidentia.models.schemas import CaseEvalResult, DeterministicEvalMetrics, EvalSuiteReport
+
+    settings = Settings(
+        _env_file=None,
+        evidentia_db_path=str(tmp_path / "eval_scorecard.db"),
+        gemini_api_key="dummy-key",
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli.ResearchPipeline, "from_settings", lambda _s: object())
+
+    async def fake_eval_suite(_pipeline, *, limit, depth, use_cache):
+        return EvalSuiteReport(
+            eval_id="eval_ver01",
+            suite_name="mixed",
+            benchmark_suite_version="v1",
+            benchmark_as_of_date="2026-05-01",
+            fixture_suite_version="suite.v2",
+            fixture_total_cases=2,
+            average_composite_score=91.0,
+            average_fact_recall=1.0,
+            average_citation_integrity=1.0,
+            contradiction_accuracy=1.0,
+            results=[
+                CaseEvalResult(
+                    case_id="case_v1",
+                    question="Question 1?",
+                    run_id="run_eval_1",
+                    deterministic=DeterministicEvalMetrics(
+                        citation_integrity_rate=1.0,
+                        section_source_coverage=1.0,
+                        quote_verification_rate=1.0,
+                    ),
+                    fact_recall=1.0,
+                    myth_avoidance=1.0,
+                    contradiction_match=True,
+                    composite_score=91.0,
+                    benchmark_version="v1",
+                    as_of_date="2026-05-01",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(cli, "run_eval_suite", fake_eval_suite)
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=180, color_system=None))
+    res = CliRunner().invoke(cli.app, ["eval", "--limit", "1", "--depth", "quick"])
+
+    assert res.exit_code == 0, res.exception
+    rendered = output.getvalue()
+    assert "Benchmark: v1 (as of 2026-05-01)" in rendered
+    assert "1/2 cases" in rendered
+    assert "fixture: suite.v2" in rendered
+    assert "v1 (2026-05-01)" in rendered

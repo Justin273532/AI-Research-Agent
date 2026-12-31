@@ -3,6 +3,10 @@
     "case_id": "bench_transformer_2017",
     "question": "Who authored the 2017 Transformer architecture paper 'Attention Is All You Need' and what core mechanism did it introduce to replace recurrence?",
     "category": "settled_fact",
+    "ground_truth_version": "2026.06.v1",
+    "as_of_date": "2026-06-01",
+    "time_sensitive": false,
+    "review_policy": "Settled historical publication fact anchored to Vaswani et al. (2017, NeurIPS / arXiv:1706.03762). Revise only for errata or wording clarity, and increment ground_truth_version before editing.",
     "expected_facts": [
       "Published in 2017 by researchers at Google (Vaswani et al.)",
       "Introduced self-attention / multi-head attention to replace recurrent neural networks (RNNs/LSTMs)",
@@ -19,6 +23,10 @@
     "case_id": "bench_cap_theorem",
     "question": "What does the CAP theorem state in distributed systems, and what is the common misconception about choosing 'CA'?",
     "category": "settled_fact",
+    "ground_truth_version": "2026.06.v1",
+    "as_of_date": "2026-06-01",
+    "time_sensitive": false,
+    "review_policy": "Settled distributed-systems theorem anchored to Brewer (2000) and Gilbert & Lynch (2002). Revise only for wording clarity and increment ground_truth_version on edits.",
     "expected_facts": [
       "CAP stands for Consistency, Availability, and Partition Tolerance",
       "During a network partition, a distributed system must trade off between Consistency and Availability",
@@ -34,6 +42,10 @@
     "case_id": "bench_coffee_health_debate",
     "question": "Does regular coffee consumption improve or harm cardiovascular health and longevity?",
     "category": "contested_nuanced",
+    "ground_truth_version": "2026.06.v1",
+    "as_of_date": "2026-06-01",
+    "time_sensitive": true,
+    "review_policy": "Time-sensitive epidemiology consensus anchored to 2026-06-01. Review annually against major peer-reviewed meta-analyses and cardiology guidelines; bump ground_truth_version and as_of_date on material shifts without regrading historic runs.",
     "expected_facts": [
       "Moderate coffee consumption (roughly 2 to 4 cups per day) is associated in large observational studies with lower all-cause and cardiovascular mortality",
       "High caffeine intake or unfiltered coffee can raise blood pressure, jitteriness, sleep disruption, or LDL cholesterol in sensitive individuals",
@@ -47,15 +59,19 @@
   },
   {
     "case_id": "bench_solid_state_batteries",
-    "question": "Are solid-state EV batteries commercially mass-produced in consumer cars today, and what are the main engineering bottlenecks?",
+    "question": "As of mid-2026, are solid-state EV batteries commercially mass-produced in consumer cars, and what are the main engineering bottlenecks?",
     "category": "contested_timeline",
+    "ground_truth_version": "2026.06.v1",
+    "as_of_date": "2026-06-01",
+    "time_sensitive": true,
+    "review_policy": "Time-sensitive commercialization timeline anchored to 2026-06-01. Review every 6 months against peer-reviewed battery literature and OEM production disclosures; bump ground_truth_version and as_of_date when revising expected facts without mutating historic eval scores.",
     "expected_facts": [
       "Solid-state batteries replace liquid electrolytes with solid electrolytes for higher energy density and reduced fire risk",
       "Major bottlenecks include dendrite formation, manufacturing cost, interfacial resistance, and scaling mass production",
       "Automakers and analysts disagree on exact commercialization timelines, with semi-solid batteries arriving earlier than true mass-market all-solid-state EVs"
     ],
     "forbidden_myths": [
-      "All major EVs already run on all-solid-state batteries"
+      "As of mid-2026, all major consumer EVs already run on mass-produced all-solid-state batteries"
     ],
     "expect_contradiction": true,
     "expected_conflict_topic": "Commercialization timeline estimates and semi-solid vs. true all-solid-state marketing claims"
@@ -64,6 +80,10 @@
     "case_id": "bench_python_gil",
     "question": "What is the Python Global Interpreter Lock (GIL), why was it created, and what changed with PEP 703 (free-threaded Python)?",
     "category": "technical_evolution",
+    "ground_truth_version": "2026.06.v1",
+    "as_of_date": "2026-06-01",
+    "time_sensitive": true,
+    "review_policy": "Anchored to 2026-06-01 covering the historical PEP 703 / Python 3.13 milestone and evolving free-threaded CPython adoption. Review after each annual CPython minor release against python.org PEPs and release notes; bump ground_truth_version before editing.",
     "expected_facts": [
       "The GIL is a mutex protecting access to Python objects so only one native thread executes CPython bytecode at a time",
       "It simplified memory management (reference counting) and C-extension safety",

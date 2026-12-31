@@ -28,7 +28,11 @@ import {
   sourceNumber,
 } from "../lib/labels";
 import {
+  buildExportableMarkdown,
   createReportSectionDisclosureState,
+  getDemoFixtureNotice,
+  isDemoFixtureReport,
+  isLegacyDemoFixtureReport,
   resolveReportOpenSections,
   toggleReportSectionDisclosure,
 } from "../lib/report-layout";
@@ -55,7 +59,7 @@ function slugify(text: string): string {
 }
 
 function downloadMarkdown(report: ResearchReport) {
-  const blob = new Blob([report.markdown || `# ${report.topic}\n\n${report.executive_summary}\n`], {
+  const blob = new Blob([buildExportableMarkdown(report)], {
     type: "text/markdown;charset=utf-8",
   });
   const url = URL.createObjectURL(blob);
@@ -243,16 +247,43 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
   const openConflicts = conflicts.filter((k) => !k.resolved).length;
   const overall = overallEvidence(report);
   const m = report.metrics;
+  const isDemoFixture = isDemoFixtureReport(report);
+  const isLegacyDemo = isLegacyDemoFixtureReport(report);
+  const demoDateLabel = report.fixture_as_of_date ? formatDateShort(report.fixture_as_of_date) : null;
+  const demoNoticeText = getDemoFixtureNotice(report);
 
   return (
     <article key={report.run_id} className="min-w-0 w-full max-w-[72ch] space-y-8" aria-labelledby="report-title">
       <header className="anim-item space-y-4 min-w-0">
         <p className="text-xs font-semibold uppercase tracking-wide break-words" style={{ color: "var(--text-subtle)" }}>
-          Research report · {formatDateShort(report.created_at)} · {depthLabel(report.depth)}
+          {isDemoFixture ? (isLegacyDemo ? "Legacy example fixture" : "Example fixture") : "Research report"} ·{" "}
+          {formatDateShort(report.created_at)} · {depthLabel(report.depth)}
         </p>
         <h1 id="report-title" className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight break-words">
           {report.topic}
         </h1>
+
+        {isDemoFixture && (
+          <div
+            role="note"
+            aria-label="Example fixture provenance"
+            className="rounded-xl border px-4 py-3 text-sm space-y-1.5"
+            style={{
+              background: "var(--caution-bg)",
+              borderColor: "var(--caution-border)",
+              color: "var(--caution-text)",
+            }}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge tone="caution">
+                {isLegacyDemo ? "Legacy synthetic example fixture" : "Synthetic example fixture"}
+              </Badge>
+              {report.fixture_version && <Badge tone="neutral">{report.fixture_version}</Badge>}
+              {demoDateLabel && <Badge tone="neutral">Snapshot as of {demoDateLabel}</Badge>}
+            </div>
+            <p className="text-xs leading-relaxed break-words">{demoNoticeText}</p>
+          </div>
+        )}
 
         <div
           className="rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5"
@@ -513,7 +544,9 @@ export function ReportViewer({ report, selectedSourceId, onOpenSource, onRerun, 
           ))}
           {m.providers_used.length > 0 && (
             <div className="col-span-2 sm:col-span-3">
-              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>Models</dt>
+              <dt className="text-xs" style={{ color: "var(--text-muted)" }}>
+                {isDemoFixture ? "Example model labels (synthetic)" : "Models"}
+              </dt>
               <dd className="font-semibold break-words">{m.providers_used.join(", ")}</dd>
             </div>
           )}

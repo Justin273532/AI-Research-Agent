@@ -20,6 +20,7 @@ import typer
 
 from evidentia.config import get_settings
 from evidentia.engine.pipeline import ResearchPipeline
+from evidentia.engine.synthesizer import get_demo_fixture_disclosure
 from evidentia.evals.runner import (
     MAX_EVAL_LIMIT,
     MIN_EVAL_LIMIT,
@@ -261,6 +262,25 @@ STAGE_STYLE = {
 }
 
 
+def _render_demo_fixture_panel(report: ResearchReport) -> None:
+    is_legacy_demo, disclosure = get_demo_fixture_disclosure(report)
+    if disclosure is None:
+        return
+    fixture_text = _strip_terminal_controls(disclosure)
+    meta_bits: list[str] = []
+    if report.fixture_version:
+        meta_bits.append(f"Version: {escape(_strip_terminal_controls(report.fixture_version))}")
+    if report.fixture_as_of_date:
+        meta_bits.append(f"As of: {escape(_strip_terminal_controls(report.fixture_as_of_date))}")
+    body = f"{escape(fixture_text)}\n[dim]{' | '.join(meta_bits)}[/dim]" if meta_bits else escape(fixture_text)
+    title = (
+        "LEGACY SYNTHETIC EXAMPLE FIXTURE (NOT A LIVE PROVIDER RUN)"
+        if is_legacy_demo
+        else "SYNTHETIC EXAMPLE FIXTURE (NOT A LIVE PROVIDER RUN)"
+    )
+    console.print(Panel(body, title=title, border_style="yellow"))
+
+
 def _render_report_to_console(report: ResearchReport) -> None:
     consensus_pct = int(round(report.overall_consensus * 100))
     consensus_color = "green" if consensus_pct >= 75 else "yellow" if consensus_pct >= 55 else "red"
@@ -276,6 +296,7 @@ def _render_report_to_console(report: ResearchReport) -> None:
         f"LLM Calls: {report.metrics.llm_calls}  |  Duration: {report.metrics.total_duration_ms / 1000:.1f}s"
     )
     console.print(Panel(header, title="EVIDENTIA RESEARCH DOSSIER", border_style="bright_blue"))
+    _render_demo_fixture_panel(report)
 
     console.print(Panel(Markdown(report.executive_summary), title="Executive Summary", border_style="cyan"))
 
@@ -556,6 +577,7 @@ def inspect(
             border_style="cyan",
         )
     )
+    _render_demo_fixture_panel(report)
 
     step_table = Table(title=f"Research Steps ({len(report.steps)})", box=box.ROUNDED)
     step_table.add_column("#", width=4, style="dim")
@@ -614,12 +636,18 @@ def run_eval(
         table = Table(title="Golden Benchmark Suite (Known-Answer Questions)", box=box.ROUNDED)
         table.add_column("Case ID", style="cyan")
         table.add_column("Category", style="magenta")
+        table.add_column("Version / As-Of", style="dim")
         table.add_column("Expect Conflict?", width=16)
         table.add_column("Question")
         for c in cases:
+            ver = c.ground_truth_version or "unversioned"
+            ver_text = f"{ver} ({c.as_of_date})" if c.as_of_date else ver
+            if c.time_sensitive:
+                ver_text += " [time-sensitive]"
             table.add_row(
                 escape(c.case_id),
                 escape(c.category),
+                escape(ver_text),
                 "YES" if c.expect_contradiction else "NO",
                 escape(c.question),
             )
@@ -645,11 +673,32 @@ def run_eval(
     except Exception as exc:
         _fail_cli("Evaluation", exc, settings)
 
+    if suite_report.benchmark_suite_version:
+        bench_summary = f"Benchmark: {suite_report.benchmark_suite_version}"
+        if suite_report.benchmark_as_of_date:
+            bench_summary += f" (as of {suite_report.benchmark_as_of_date})"
+    else:
+        bench_summary = "Legacy unversioned baseline"
+    if (
+        suite_report.fixture_total_cases is not None
+        and len(suite_report.results) < suite_report.fixture_total_cases
+    ):
+        bench_summary += f" · {len(suite_report.results)}/{suite_report.fixture_total_cases} cases"
+        if (
+            suite_report.fixture_suite_version
+            and suite_report.fixture_suite_version != suite_report.benchmark_suite_version
+        ):
+            bench_summary += f" (fixture: {suite_report.fixture_suite_version})"
+
     table = Table(
-        title=f"Evaluation Scorecard ({escape(suite_report.eval_id)}) — Avg Composite: {suite_report.average_composite_score}/100",
+        title=(
+            f"Evaluation Scorecard ({escape(suite_report.eval_id)}) — "
+            f"Avg Composite: {suite_report.average_composite_score}/100 — {escape(bench_summary)}"
+        ),
         box=box.ROUNDED,
     )
     table.add_column("Case ID", style="cyan")
+    table.add_column("Benchmark", style="dim")
     table.add_column("Score", justify="right", style="bold")
     table.add_column("Fact Recall", justify="right")
     table.add_column("Citations", justify="right")
@@ -659,8 +708,12 @@ def run_eval(
 
     for r in suite_report.results:
         score_color = "green" if r.composite_score >= 75 else "yellow" if r.composite_score >= 55 else "red"
+        case_ver = r.benchmark_version or "unversioned"
+        if r.as_of_date:
+            case_ver = f"{case_ver} ({r.as_of_date})"
         table.add_row(
             escape(r.case_id),
+            escape(case_ver),
             f"[{score_color}]{r.composite_score:.1f}[/{score_color}]",
             f"{int(r.fact_recall * 100)}%",
             f"{int(r.deterministic.citation_integrity_rate * 100)}%",
