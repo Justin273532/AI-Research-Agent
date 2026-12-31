@@ -183,3 +183,225 @@ def test_deterministic_eval_handles_indented_blockquoted_code_ref_links_and_esca
     metrics_escaped = evaluate_deterministic(report_escaped)
     assert sorted(metrics_escaped.invalid_citations) == ["S88", "S99"]
     assert metrics_escaped.citation_integrity_rate == round(1 / 3, 3)
+
+
+def test_default_benchmarks_declare_version_as_of_and_review_policy() -> None:
+    import re
+    from evidentia.evals.runner import load_benchmark_suite
+
+    cases, suite_version, suite_as_of = load_benchmark_suite()
+    assert len(cases) >= 5
+    assert suite_version == "2026.06.v1"
+    assert suite_as_of == "2026-06-01"
+
+    by_id = {c.case_id: c for c in cases}
+    for cid in ("bench_solid_state_batteries", "bench_python_gil", "bench_coffee_health_debate"):
+        assert by_id[cid].time_sensitive is True
+    for cid in ("bench_transformer_2017", "bench_cap_theorem"):
+        assert by_id[cid].time_sensitive is False
+
+    for case in cases:
+        assert case.ground_truth_version and case.ground_truth_version != "unversioned"
+        assert case.as_of_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", case.as_of_date)
+        assert case.review_policy.strip()
+        if case.time_sensitive:
+            assert not re.search(r"\btoday\b", case.question, flags=re.IGNORECASE), case.case_id
+
+
+def test_load_benchmark_suite_validates_time_sensitive_metadata_and_accepts_legacy_and_envelope(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    from evidentia.evals.runner import load_benchmark_suite
+
+    # 1. Legacy unversioned non-time-sensitive fixture continues to load cleanly
+    legacy_path = tmp_path / "legacy_bench.json"
+    legacy_path.write_text(
+        json.dumps([
+            {
+                "case_id": "legacy_1",
+                "question": "Settled question?",
+                "category": "settled_fact",
+                "expected_facts": ["Fact A"],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    legacy_cases, legacy_ver, legacy_date = load_benchmark_suite(legacy_path)
+    assert len(legacy_cases) == 1
+    assert legacy_cases[0].ground_truth_version == "unversioned"
+    assert legacy_ver is None and legacy_date is None
+
+    # 2. Envelope format with suite_version and as_of_date loads cleanly
+    env_path = tmp_path / "envelope_bench.json"
+    env_path.write_text(
+        json.dumps({
+            "suite_version": "2026.07.v2",
+            "as_of_date": "2026-07-15",
+            "cases": [
+                {
+                    "case_id": "env_1",
+                    "question": "As of July 2026, what is status X?",
+                    "category": "contested_timeline",
+                    "ground_truth_version": "2026.07.v2",
+                    "as_of_date": "2026-07-15",
+                    "time_sensitive": True,
+                    "review_policy": "Review semi-annually against primary disclosures.",
+                    "expected_facts": ["Fact X"],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    env_cases, env_ver, env_date = load_benchmark_suite(env_path)
+    assert len(env_cases) == 1
+    assert env_ver == "2026.07.v2"
+    assert env_date == "2026-07-15"
+
+    # 3. Time-sensitive case missing as_of_date, version, or review_policy, or with impossible date is rejected
+    bad_fixtures = [
+        {"case_id": "b1", "question": "Q?", "category": "c", "expected_facts": ["F"], "time_sensitive": True},
+        {
+            "case_id": "b2",
+            "question": "Q?",
+            "category": "c",
+            "expected_facts": ["F"],
+            "time_sensitive": True,
+            "as_of_date": "2026-06-01",
+            "review_policy": "Review annually.",
+        },
+        {
+            "case_id": "b3",
+            "question": "Q?",
+            "category": "c",
+            "expected_facts": ["F"],
+            "time_sensitive": True,
+            "as_of_date": "2026-06-01",
+            "ground_truth_version": "2026.06.v1",
+        },
+        {
+            "case_id": "b4",
+            "question": "Q?",
+            "category": "c",
+            "expected_facts": ["F"],
+            "as_of_date": "2026-02-31",
+        },
+    ]
+    for idx, bad in enumerate(bad_fixtures):
+        p = tmp_path / f"bad_{idx}.json"
+        p.write_text(json.dumps([bad]), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_benchmark_suite(p)
+
+
+async def test_judge_propagates_benchmark_version_and_historic_evals_stay_readable(tmp_path: Path) -> None:
+    from evidentia.evals.judge import evaluate_report_against_case
+    from evidentia.models.schemas import EvalSuiteReport
+    from evidentia.storage.database import Database
+    from evidentia.storage.trace_store import TraceStore
+
+    # 1. Historic unversioned EvalSuiteReport JSON stored in SQLite loads without migration
+    historic_payload = {
+        "eval_id": "eval_legacy01",
+        "created_at": "2026-01-10T10:00:00+00:00",
+        "suite_name": "default",
+        "average_composite_score": 82.5,
+        "average_fact_recall": 0.85,
+        "average_citation_integrity": 1.0,
+        "contradiction_accuracy": 1.0,
+        "results": [
+            {
+                "case_id": "bench_solid_state_batteries",
+                "question": "Historic question?",
+                "run_id": "run_old_1",
+                "deterministic": {
+                    "citation_integrity_rate": 1.0,
+                    "section_source_coverage": 1.0,
+                    "quote_verification_rate": 0.9,
+                    "invalid_citations": [],
+                    "uncited_sections": [],
+                },
+                "fact_recall": 0.85,
+                "matched_facts": ["Fact 1"],
+                "missing_facts": [],
+                "myth_avoidance": 1.0,
+                "triggered_myths": [],
+                "contradiction_match": True,
+                "composite_score": 82.5,
+                "judge_notes": "Historic run",
+            }
+        ],
+    }
+    historic_suite = EvalSuiteReport.model_validate(historic_payload)
+    store = TraceStore(Database(tmp_path / "historic_eval.db"))
+    store.save_eval_report(historic_suite)
+    loaded = store.list_eval_runs()
+    assert len(loaded) == 1
+    assert loaded[0].eval_id == "eval_legacy01"
+    assert loaded[0].benchmark_suite_version is None
+    assert loaded[0].results[0].benchmark_version is None
+
+    # 2. New evaluation against a versioned benchmark passes version/as-of to judge and stores it
+    cases = load_benchmarks()
+    target_case = next(c for c in cases if c.case_id == "bench_solid_state_batteries")
+    captured_prompts: list[str] = []
+
+    class _MockJudgeLLM(BaseLLMProvider):
+        name = "mock-judge"
+        model = "v1"
+
+        async def generate(self, system_prompt, user_prompt, *, json_mode=False, temperature=0.0):
+            captured_prompts.append(user_prompt)
+            payload = {
+                "matched_facts": target_case.expected_facts,
+                "missing_facts": [],
+                "triggered_myths": [],
+                "conflict_topic_matched": True,
+                "matched_conflict_ids": ["K1"],
+                "notes": "Verified versioned eval.",
+            }
+            return LLMResponse(text=json.dumps(payload), provider=self.name, model=self.model)
+
+    router = LLMRouter(deep_providers=[_MockJudgeLLM()], min_interval_seconds=0.0, retry_base_delay=0.0)
+    res = await evaluate_report_against_case(router, target_case, build_demo_report())
+    assert res.benchmark_version == "2026.06.v1"
+    assert res.as_of_date == "2026-06-01"
+    assert any("BENCHMARK GROUND-TRUTH VERSION: 2026.06.v1 (as of 2026-06-01)" in p for p in captured_prompts)
+
+
+def test_demo_fixture_provenance_is_explicit_fixed_timestamp_and_non_live() -> None:
+    from evidentia.api.demo_data import (
+        DEMO_FIXTURE_AS_OF_DATE,
+        DEMO_FIXTURE_CREATED_AT,
+        DEMO_FIXTURE_VERSION,
+    )
+    from evidentia.models.schemas import ResearchReport
+
+    demo1 = build_demo_report()
+    demo2 = build_demo_report()
+
+    # Deterministic fixed snapshot timestamp (never pretends it just ran live)
+    assert demo1.created_at == DEMO_FIXTURE_CREATED_AT
+    assert demo2.created_at == DEMO_FIXTURE_CREATED_AT
+    assert [s.timestamp for s in demo1.steps] == [s.timestamp for s in demo2.steps]
+
+    # Explicit synthetic fixture metadata (preserving historical provider IDs for judge tests)
+    assert demo1.is_demo_fixture is True
+    assert demo1.fixture_version == DEMO_FIXTURE_VERSION
+    assert demo1.fixture_as_of_date == DEMO_FIXTURE_AS_OF_DATE
+    assert demo1.fixture_notice and "Synthetic example fixture" in demo1.fixture_notice
+    assert "Not generated by a live AI" in demo1.fixture_notice
+    assert all(st.metadata.get("fixture") is True for st in demo1.steps)
+
+    # Exported Markdown carries explicit Example Fixture disclosure
+    assert f"> **Example Fixture (`{DEMO_FIXTURE_VERSION}`, as of `{DEMO_FIXTURE_AS_OF_DATE}`):**" in demo1.markdown
+    assert "Synthetic example fixture" in demo1.markdown
+
+    # Legacy real reports without fixture fields continue to deserialize with is_demo_fixture=False
+    real_report = ResearchReport.model_validate({
+        "run_id": "run_real_001",
+        "topic": "Real research run",
+        "executive_summary": "Summary [S1].",
+    })
+    assert real_report.is_demo_fixture is False
+    assert real_report.fixture_notice is None
