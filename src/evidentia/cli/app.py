@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Any, Optional
 
 from rich import box
@@ -32,10 +34,11 @@ from evidentia.security import (
     is_valid_identifier,
     normalize_local_bind_host,
     redact_secrets,
+    reject_symlink_path,
     sanitize_untrusted_text,
 )
 from evidentia.storage.cache import ResearchCache
-from evidentia.storage.database import Database
+from evidentia.storage.database import Database, validate_database_schema
 from evidentia.storage.trace_store import TraceStore
 
 app = typer.Typer(
@@ -49,10 +52,13 @@ app.add_typer(cache_app, name="cache")
 console = Console()
 
 def _validate_research_topic(value: str) -> str:
-    cleaned = _strip_terminal_controls(value, max_chars=600)
+    # Match API ResearchRequest bounds without silent truncation and preserve meaningful whitespace/newlines.
+    raw = value or ""
+    without_ansi = _ANSI_ESCAPE_RE.sub("", raw)
+    cleaned = sanitize_untrusted_text(without_ansi, max_chars=len(without_ansi)).strip()
     if len(cleaned) < 3:
         raise typer.BadParameter("Research topic must be at least 3 characters.")
-    if len(cleaned) > 500:
+    if len(raw) > 500 or len(cleaned) > 500:
         raise typer.BadParameter("Research topic must be at most 500 characters.")
     return cleaned
 
@@ -99,9 +105,10 @@ def _collect_secret_values(settings: Any) -> list[str]:
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 
 
-def _strip_terminal_controls(text: str, *, max_chars: int) -> str:
+def _strip_terminal_controls(text: str, *, max_chars: int | None = None) -> str:
     without_ansi = _ANSI_ESCAPE_RE.sub("", text or "")
-    return " ".join(sanitize_untrusted_text(without_ansi, max_chars=max_chars).split())
+    limit = len(without_ansi) if max_chars is None else max_chars
+    return " ".join(sanitize_untrusted_text(without_ansi, max_chars=limit).split())
 
 
 def _sanitize_cli_message(message: str, secrets: list[str] | None = None, *, max_chars: int = 500) -> str:
@@ -146,29 +153,78 @@ def _fail_cli(command_label: str, exc: Exception, settings: Any = None, *, code:
 
 
 def _check_database_readiness(db_path_raw: str | Path, secrets: list[str] | None = None) -> tuple[bool, str, str]:
-    """Verify SQLite storage can initialize and pass a read integrity check without altering saved rows.
+    """Verify persistent SQLite storage is usable, intact, and schema-compatible without modifying user data.
 
     Returns `(ready, display_path, note)`.
     """
     raw_str = str(db_path_raw) if db_path_raw is not None else ""
-    if not raw_str.strip():
+    stripped = raw_str.strip()
+    if not stripped:
         return False, "(unset)", "Database path is empty."
     if "\x00" in raw_str:
         return False, _sanitize_cli_message(raw_str, secrets), "Database path contains null byte."
+    if stripped == ":memory:" or stripped.lower().startswith("file::memory:"):
+        return (
+            False,
+            stripped,
+            "In-memory SQLite database does not persist across separate CLI connections; configure a file path.",
+        )
 
     db_path = Path(raw_str)
     try:
-        display_path = ":memory:" if raw_str == ":memory:" else str(db_path.resolve())
+        display_path = str(db_path.resolve())
     except OSError:
         display_path = raw_str
 
     try:
+        # For an existing non-empty file, validate integrity and required schema read-only FIRST
+        # so an incomplete/legacy or unrelated SQLite file is never modified during diagnostics.
+        existing_stat: os.stat_result | None = None
+        try:
+            existing_stat = os.lstat(db_path)
+        except FileNotFoundError:
+            existing_stat = None
+
+        if existing_stat is not None:
+            for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                reject_symlink_path(candidate, label="SQLite database file")
+            if not stat.S_ISREG(existing_stat.st_mode):
+                raise PermissionError(f"Refusing to use non-regular file for sensitive local data: {db_path}")
+            if existing_stat.st_size > 0:
+                ro_conn = sqlite3.connect(db_path, timeout=5.0)
+                try:
+                    ro_conn.execute("PRAGMA query_only=ON;")
+                    qc = ro_conn.execute("PRAGMA quick_check(1);").fetchone()
+                    if qc is None or str(qc[0]).lower() != "ok":
+                        reason = str(qc[0]) if qc is not None else "integrity check returned no result"
+                        return (
+                            False,
+                            display_path,
+                            f"SQLite integrity check failed: {_sanitize_cli_message(reason, secrets)}",
+                        )
+                    schema_issues = validate_database_schema(ro_conn)
+                    if schema_issues:
+                        return (
+                            False,
+                            display_path,
+                            f"Incompatible SQLite schema ({'; '.join(schema_issues[:4])})",
+                        )
+                finally:
+                    ro_conn.close()
+
         db = Database(db_path)
-        with db.connect() as conn:
+        with db.connect(read_transaction=True) as conn:
             row = conn.execute("PRAGMA quick_check(1);").fetchone()
-        if row is None or str(row[0]).lower() != "ok":
-            reason = str(row[0]) if row is not None else "integrity check returned no result"
-            return False, display_path, f"SQLite integrity check failed: {_sanitize_cli_message(reason, secrets)}"
+            if row is None or str(row[0]).lower() != "ok":
+                reason = str(row[0]) if row is not None else "integrity check returned no result"
+                return False, display_path, f"SQLite integrity check failed: {_sanitize_cli_message(reason, secrets)}"
+            schema_issues = validate_database_schema(conn)
+            if schema_issues:
+                return (
+                    False,
+                    display_path,
+                    f"Incompatible SQLite schema ({'; '.join(schema_issues[:4])})",
+                )
     except Exception as exc:
         return False, display_path, _sanitize_cli_message(str(exc), secrets, max_chars=260)
 
@@ -179,16 +235,16 @@ def _check_database_readiness(db_path_raw: str | Path, secrets: list[str] | None
 
 
 def _format_claim_receipt_cell(claim: AtomicClaim) -> str:
-    """Format an atomic claim, verbatim quote, and optional verification note safely for Rich."""
-    statement = _strip_terminal_controls(claim.statement, max_chars=400)
-    quote = _strip_terminal_controls(claim.verbatim_quote, max_chars=110)
+    """Format an atomic claim, verbatim quote, receipt provenance, and verification note intact for Rich."""
+    statement = _strip_terminal_controls(claim.statement)
+    quote = _strip_terminal_controls(claim.verbatim_quote)
     parts = [escape(statement)]
     if quote:
         parts.append(f'[dim]"{escape(quote)}"[/dim]')
-    note = _strip_terminal_controls(redact_secrets(claim.verification_note or ""), max_chars=240)
+    note = _strip_terminal_controls(redact_secrets(claim.verification_note or ""))
     if note:
         parts.append(f"[yellow]Verification note:[/yellow] {escape(note)}")
-    elif claim.quote_verified and claim.receipt_source == "excerpt":
+    if claim.quote_verified and claim.receipt_source == "excerpt":
         parts.append("[dim]Receipt source: excerpt only[/dim]")
     return "\n".join(parts)
 
