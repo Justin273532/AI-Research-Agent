@@ -39,6 +39,9 @@ function CaseResult({ r }: { r: CaseEvalResult }) {
             Facts found {pct(r.fact_recall)} · Citations valid {pct(r.deterministic.citation_integrity_rate)} · Quotes
             confirmed {pct(r.deterministic.quote_verification_rate)} · Disagreement check{" "}
             {r.contradiction_match ? "passed" : "missed"}
+            {r.benchmark_version
+              ? ` · Benchmark ${r.benchmark_version}${r.as_of_date ? ` (as of ${formatDateShort(r.as_of_date)})` : ""}`
+              : ""}
           </span>
         </span>
         <Badge tone={scoreTone(r.composite_score)}>{r.composite_score}</Badge>
@@ -166,7 +169,16 @@ export function EvalDashboard({
             <Card key={suite.eval_id} className="p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-sm font-semibold">{formatDateShort(suite.created_at)}</p>
+                  <p className="text-sm font-semibold">
+                    {formatDateShort(suite.created_at)}
+                    <span className="ml-2 text-xs font-normal" style={{ color: "var(--text-muted)" }}>
+                      {suite.benchmark_suite_version
+                        ? `Benchmark ${suite.benchmark_suite_version}${
+                            suite.benchmark_as_of_date ? ` · as of ${formatDateShort(suite.benchmark_as_of_date)}` : ""
+                          }`
+                        : "Legacy unversioned baseline"}
+                    </span>
+                  </p>
                   <p className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
                     {pluralize(suite.results.length, "question")} · Facts {pct(suite.average_fact_recall)} · Citations{" "}
                     {pct(suite.average_citation_integrity)} · Disagreements {pct(suite.contradiction_accuracy)}
@@ -194,15 +206,29 @@ export function EvalDashboard({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {benchmarks.map((b) => (
             <Card key={b.case_id} className="p-4 space-y-2 text-sm">
-              <Badge tone={b.expect_contradiction ? "caution" : "neutral"}>
-                {b.expect_contradiction ? "Should find a disagreement" : "Settled topic"}
-              </Badge>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge tone={b.expect_contradiction ? "caution" : "neutral"}>
+                  {b.expect_contradiction ? "Should find a disagreement" : "Settled topic"}
+                </Badge>
+                {b.time_sensitive && <Badge tone="neutral">Time-sensitive</Badge>}
+                {(b.ground_truth_version && b.ground_truth_version !== "unversioned") && (
+                  <Badge tone="neutral">
+                    {b.ground_truth_version}
+                    {b.as_of_date ? ` · as of ${formatDateShort(b.as_of_date)}` : ""}
+                  </Badge>
+                )}
+              </div>
               <p className="font-semibold">{b.question}</p>
               <ul className="list-disc pl-4 space-y-1 text-xs" style={{ color: "var(--text-muted)" }}>
                 {b.expected_facts.map((f, i) => (
                   <li key={i}>{f}</li>
                 ))}
               </ul>
+              {b.review_policy && (
+                <p className="text-xs pt-1 border-t" style={{ color: "var(--text-subtle)", borderColor: "var(--border)" }}>
+                  <strong>Review policy:</strong> {b.review_policy}
+                </p>
+              )}
             </Card>
           ))}
         </div>

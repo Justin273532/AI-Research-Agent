@@ -129,6 +129,10 @@ export interface ResearchReport {
   steps: ResearchStep[];
   metrics: RunMetrics;
   markdown: string;
+  is_demo_fixture?: boolean;
+  fixture_version?: string | null;
+  fixture_as_of_date?: string | null;
+  fixture_notice?: string | null;
 }
 
 export interface RunSummary {
@@ -187,6 +191,10 @@ export interface BenchmarkCase {
   forbidden_myths: string[];
   expect_contradiction: boolean;
   expected_conflict_topic: string | null;
+  ground_truth_version?: string;
+  as_of_date?: string | null;
+  time_sensitive?: boolean;
+  review_policy?: string;
 }
 
 export interface CaseEvalResult {
@@ -208,12 +216,16 @@ export interface CaseEvalResult {
   contradiction_match: boolean;
   composite_score: number;
   judge_notes: string;
+  benchmark_version?: string | null;
+  as_of_date?: string | null;
 }
 
 export interface EvalSuiteReport {
   eval_id: string;
   created_at: string;
   suite_name: string;
+  benchmark_suite_version?: string | null;
+  benchmark_as_of_date?: string | null;
   average_composite_score: number;
   average_fact_recall: number;
   average_citation_integrity: number;
