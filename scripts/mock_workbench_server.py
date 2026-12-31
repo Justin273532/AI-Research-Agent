@@ -552,7 +552,10 @@ class _GateController:
 
     def __init__(self) -> None:
         self.gates: dict[tuple[str, str], asyncio.Event] = {}
-        self.health_delay_ms: int = 0
+        self.health_hold_active: bool = False
+        self.health_release_event: asyncio.Event | None = None
+        self.health_in_flight: int = 0
+        self.health_completed_since_hold: int = 0
 
     def get_gate(self, run_id: str, stage: str = "continue") -> asyncio.Event:
         key = (run_id, stage)
@@ -564,6 +567,44 @@ class _GateController:
 
     def release(self, run_id: str, stage: str = "continue") -> None:
         self.get_gate(run_id, stage).set()
+
+    def arm_health_hold(self) -> None:
+        self.health_hold_active = True
+        self.health_release_event = asyncio.Event()
+        self.health_in_flight = 0
+        self.health_completed_since_hold = 0
+
+    def release_health_hold(self) -> None:
+        self.health_hold_active = False
+        if self.health_release_event is not None:
+            self.health_release_event.set()
+
+    def health_state(self) -> dict[str, Any]:
+        return {
+            "holding": self.health_hold_active,
+            "in_flight": self.health_in_flight,
+            "completed_since_hold": self.health_completed_since_hold,
+        }
+
+
+def validate_fresh_mock_db_path(db_path: Path) -> Path:
+    """Fail closed if `db_path` is in-memory, a symlink, or already exists on disk."""
+    raw = str(db_path).strip()
+    if not raw or raw == ":memory:":
+        raise ValueError("Mock workbench server requires a fresh file-backed temporary database path")
+    candidate = Path(db_path)
+    sidecars = (
+        candidate,
+        Path(f"{candidate}-wal"),
+        Path(f"{candidate}-shm"),
+        Path(f"{candidate}-journal"),
+    )
+    for path in sidecars:
+        if path.is_symlink() or path.exists():
+            raise FileExistsError(
+                f"Refusing to seed mock fixtures into existing database path: {path}"
+            )
+    return candidate
 
 
 class MockOfflinePipeline:
@@ -806,6 +847,8 @@ class MockOfflinePipeline:
 
 def configure_mock_server(db_path: Path):
     """Wire the real FastAPI app with offline settings, seeded fixtures, and mocked pipeline."""
+    db_path = validate_fresh_mock_db_path(db_path)
+
     for key in _PROVIDER_ENV_KEYS:
         os.environ.pop(key, None)
     os.environ["EVIDENTIA_DB_PATH"] = str(db_path)
@@ -833,11 +876,23 @@ def configure_mock_server(db_path: Path):
     store.save_report(build_wide_gate_report())
     store.save_report(build_secondary_gate_report())
 
-    # Optional test-only delay on /api/health to verify open CitationChip survives metadata load
+    # Deterministic barrier on /api/health so tests can prove metadata is still in-flight
     @server_mod.app.middleware("http")
-    async def _optional_health_delay(request, call_next):
-        if request.url.path == "/api/health" and controller.health_delay_ms > 0:
-            await asyncio.sleep(controller.health_delay_ms / 1000.0)
+    async def _deterministic_health_barrier(request, call_next):
+        if request.url.path == "/api/health" and controller.health_hold_active:
+            release_ev = controller.health_release_event
+            controller.health_in_flight += 1
+            try:
+                if release_ev is not None:
+                    try:
+                        await asyncio.wait_for(release_ev.wait(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        pass
+                response = await call_next(request)
+                controller.health_completed_since_hold += 1
+                return response
+            finally:
+                controller.health_in_flight = max(0, controller.health_in_flight - 1)
         return await call_next(request)
 
     @server_mod.app.post("/api/test-control/continue/{run_id}", include_in_schema=False)
@@ -850,10 +905,19 @@ def configure_mock_server(db_path: Path):
         controller.release(run_id, "finish")
         return {"run_id": run_id, "released": "finish"}
 
-    @server_mod.app.post("/api/test-control/health-delay", include_in_schema=False)
-    async def _set_health_delay(ms: int = 0) -> dict[str, int]:
-        controller.health_delay_ms = max(0, min(ms, 5000))
-        return {"health_delay_ms": controller.health_delay_ms}
+    @server_mod.app.post("/api/test-control/health-hold", include_in_schema=False)
+    async def _arm_health_hold() -> dict[str, Any]:
+        controller.arm_health_hold()
+        return controller.health_state()
+
+    @server_mod.app.get("/api/test-control/health-state", include_in_schema=False)
+    async def _get_health_state() -> dict[str, Any]:
+        return controller.health_state()
+
+    @server_mod.app.post("/api/test-control/health-release", include_in_schema=False)
+    async def _release_health_hold() -> dict[str, Any]:
+        controller.release_health_hold()
+        return controller.health_state()
 
     return server_mod.app, controller
 
@@ -894,7 +958,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run offline mocked Evidentia workbench server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--db-path", default="")
     args = parser.parse_args()
 
     if not is_loopback_host(args.host):
@@ -903,12 +966,8 @@ def main() -> int:
 
     install_loopback_only_network_guard()
 
-    temp_dir: Path | None = None
-    if args.db_path:
-        db_path = Path(args.db_path)
-    else:
-        temp_dir = Path(tempfile.mkdtemp(prefix="evidentia-browser-gate-"))
-        db_path = temp_dir / "gate.db"
+    temp_dir = Path(tempfile.mkdtemp(prefix="evidentia-browser-gate-"))
+    db_path = temp_dir / "gate.db"
 
     try:
         asyncio.run(_serve(args.host, args.port, db_path))
@@ -916,8 +975,7 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     finally:
-        if temp_dir is not None:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
