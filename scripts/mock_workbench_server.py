@@ -32,7 +32,7 @@ if str(_SRC_DIR) not in sys.path:
 from evidentia.cancellation import current_cancel_controller  # noqa: E402
 from evidentia.config import Settings  # noqa: E402
 from evidentia.engine.synthesizer import render_report_markdown  # noqa: E402
-from evidentia.models.events import ProgressEvent  # noqa: E402
+from evidentia.models.events import ProgressCounters, ProgressEvent  # noqa: E402
 from evidentia.models.schemas import (  # noqa: E402
     AtomicClaim,
     AuthorityTier,
@@ -551,18 +551,19 @@ class _GateController:
     """Synchronization hooks used exclusively by the offline browser regression runner."""
 
     def __init__(self) -> None:
-        self.continue_gates: dict[str, asyncio.Event] = {}
+        self.gates: dict[tuple[str, str], asyncio.Event] = {}
         self.health_delay_ms: int = 0
 
-    def get_gate(self, run_id: str) -> asyncio.Event:
-        gate = self.continue_gates.get(run_id)
+    def get_gate(self, run_id: str, stage: str = "continue") -> asyncio.Event:
+        key = (run_id, stage)
+        gate = self.gates.get(key)
         if gate is None:
             gate = asyncio.Event()
-            self.continue_gates[run_id] = gate
+            self.gates[key] = gate
         return gate
 
-    def release(self, run_id: str) -> None:
-        self.get_gate(run_id).set()
+    def release(self, run_id: str, stage: str = "continue") -> None:
+        self.get_gate(run_id, stage).set()
 
 
 class MockOfflinePipeline:
@@ -600,25 +601,23 @@ class MockOfflinePipeline:
                     event_type="stage_start",
                     stage="planner",
                     message="Planning offline cancellation check...",
-                    payload={"counters": {"searches": 0, "sources": 0, "claims": 0, "conflicts": 0}},
+                    counters=ProgressCounters(searches=0, sources=0, claims=0, conflicts=0),
                 )
             )
             await emit(
                 ProgressEvent(
                     run_id=rid,
-                    event_type="step_complete",
+                    event_type="step_logged",
                     stage="planner",
                     message="Planned 1 offline query",
-                    payload={
-                        "step": ResearchStep(
-                            step_index=1,
-                            stage="planner",
-                            action="Plan offline queries",
-                            output_summary="Planned 1 offline query",
-                            duration_ms=5,
-                        ).model_dump(),
-                        "counters": {"searches": 0, "sources": 0, "claims": 0, "conflicts": 0},
-                    },
+                    step=ResearchStep(
+                        step_index=1,
+                        stage="planner",
+                        action="Plan offline queries",
+                        output_summary="Planned 1 offline query",
+                        duration_ms=5,
+                    ),
+                    counters=ProgressCounters(searches=0, sources=0, claims=0, conflicts=0),
                 )
             )
             await emit(
@@ -627,7 +626,7 @@ class MockOfflinePipeline:
                     event_type="stage_start",
                     stage="search",
                     message="Waiting cooperatively for Stop button...",
-                    payload={"counters": {"searches": 1, "sources": 0, "claims": 0, "conflicts": 0}},
+                    counters=ProgressCounters(searches=1, sources=0, claims=0, conflicts=0),
                 )
             )
             # Wait cooperatively until cancelled by POST /api/research/{run_id}/cancel
@@ -643,25 +642,23 @@ class MockOfflinePipeline:
                 event_type="stage_start",
                 stage="planner",
                 message="Planning offline verification queries...",
-                payload={"counters": {"searches": 0, "sources": 0, "claims": 0, "conflicts": 0}},
+                counters=ProgressCounters(searches=0, sources=0, claims=0, conflicts=0),
             )
         )
         await emit(
             ProgressEvent(
                 run_id=rid,
-                event_type="step_complete",
+                event_type="step_logged",
                 stage="planner",
                 message="Planned 2 queries",
-                payload={
-                    "step": ResearchStep(
-                        step_index=1,
-                        stage="planner",
-                        action="Plan offline queries",
-                        output_summary="Planned 2 queries",
-                        duration_ms=6,
-                    ).model_dump(),
-                    "counters": {"searches": 0, "sources": 0, "claims": 0, "conflicts": 0},
-                },
+                step=ResearchStep(
+                    step_index=1,
+                    stage="planner",
+                    action="Plan offline queries",
+                    output_summary="Planned 2 queries",
+                    duration_ms=6,
+                ),
+                counters=ProgressCounters(searches=0, sources=0, claims=0, conflicts=0),
             )
         )
         await emit(
@@ -670,25 +667,23 @@ class MockOfflinePipeline:
                 event_type="stage_start",
                 stage="search",
                 message="Searching offline fixtures...",
-                payload={"counters": {"searches": 0, "sources": 0, "claims": 0, "conflicts": 0}},
+                counters=ProgressCounters(searches=0, sources=0, claims=0, conflicts=0),
             )
         )
         await emit(
             ProgressEvent(
                 run_id=rid,
-                event_type="step_complete",
+                event_type="step_logged",
                 stage="search",
                 message="Found 2 sources",
-                payload={
-                    "step": ResearchStep(
-                        step_index=2,
-                        stage="search",
-                        action="Run offline search",
-                        output_summary="Found 2 sources",
-                        duration_ms=10,
-                    ).model_dump(),
-                    "counters": {"searches": 2, "sources": 0, "claims": 0, "conflicts": 0},
-                },
+                step=ResearchStep(
+                    step_index=2,
+                    stage="search",
+                    action="Run offline search",
+                    output_summary="Found 2 sources",
+                    duration_ms=10,
+                ),
+                counters=ProgressCounters(searches=2, sources=0, claims=0, conflicts=0),
             )
         )
         await emit(
@@ -697,6 +692,7 @@ class MockOfflinePipeline:
                 event_type="conflicts_updated",
                 stage="graph",
                 message="Found 2 initial disagreements",
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=2),
                 payload={
                     "conflicts": [
                         {
@@ -712,7 +708,6 @@ class MockOfflinePipeline:
                             "resolved": False,
                         },
                     ],
-                    "counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 2},
                 },
             )
         )
@@ -730,25 +725,23 @@ class MockOfflinePipeline:
                 event_type="stage_start",
                 stage="extract",
                 message="Reading pages...",
-                payload={"counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 2}},
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=2),
             )
         )
         await emit(
             ProgressEvent(
                 run_id=rid,
-                event_type="step_complete",
+                event_type="step_logged",
                 stage="extract",
                 message="Read 2 pages",
-                payload={
-                    "step": ResearchStep(
-                        step_index=3,
-                        stage="extract",
-                        action="Read pages",
-                        output_summary="Read 2 pages",
-                        duration_ms=8,
-                    ).model_dump(),
-                    "counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 2},
-                },
+                step=ResearchStep(
+                    step_index=3,
+                    stage="extract",
+                    action="Read pages",
+                    output_summary="Read 2 pages",
+                    duration_ms=8,
+                ),
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=2),
             )
         )
         await emit(
@@ -757,6 +750,7 @@ class MockOfflinePipeline:
                 event_type="conflicts_updated",
                 stage="arbitrator",
                 message="Re-arbitrated disagreements atomically",
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=1),
                 payload={
                     "conflicts": [
                         {
@@ -766,26 +760,31 @@ class MockOfflinePipeline:
                             "resolved": True,
                         }
                     ],
-                    "counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 1},
                 },
             )
         )
+        if "SSE_RECONNECT_TEST" in topic:
+            finish_gate = self.controller.get_gate(rid, "finish")
+            try:
+                await asyncio.wait_for(finish_gate.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                pass
         await emit(
             ProgressEvent(
                 run_id=rid,
                 event_type="stage_start",
                 stage="synthesize",
                 message="Writing cited report...",
-                payload={"counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 1}},
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=1),
             )
         )
 
         report = build_completed_live_report(rid, topic, depth)
         if cancel_ctrl is not None:
             saved = await asyncio.to_thread(
-                self.store.save_report_if_not_cancelled,
+                self.store.save_report,
                 report,
-                cancel_ctrl,
+                commit_gate=cancel_ctrl.commit_transaction,
             )
             if not saved:
                 raise asyncio.CancelledError()
@@ -798,10 +797,8 @@ class MockOfflinePipeline:
                 event_type="run_complete",
                 stage="complete",
                 message=f"Research complete ({rid})",
-                payload={
-                    "run_id": rid,
-                    "counters": {"searches": 2, "sources": 2, "claims": 3, "conflicts": 1},
-                },
+                counters=ProgressCounters(searches=2, sources=2, claims=3, conflicts=1),
+                payload={"run_id": rid},
             )
         )
         return report
@@ -845,8 +842,13 @@ def configure_mock_server(db_path: Path):
 
     @server_mod.app.post("/api/test-control/continue/{run_id}", include_in_schema=False)
     async def _continue_run(run_id: str) -> dict[str, Any]:
-        controller.release(run_id)
-        return {"run_id": run_id, "released": True}
+        controller.release(run_id, "continue")
+        return {"run_id": run_id, "released": "continue"}
+
+    @server_mod.app.post("/api/test-control/finish/{run_id}", include_in_schema=False)
+    async def _finish_run(run_id: str) -> dict[str, Any]:
+        controller.release(run_id, "finish")
+        return {"run_id": run_id, "released": "finish"}
 
     @server_mod.app.post("/api/test-control/health-delay", include_in_schema=False)
     async def _set_health_delay(ms: int = 0) -> dict[str, int]:
