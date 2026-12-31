@@ -324,8 +324,16 @@ async def evaluate_report_against_case(
     )
     digest_envelope_chars = max_body_chars + max_conflicts_chars + 400
     digest = wrap_untrusted_content("untrusted_report", digest_text, max_chars=digest_envelope_chars)
+    version_line = (
+        f"BENCHMARK GROUND-TRUTH VERSION: {case.ground_truth_version}"
+        + (f" (as of {case.as_of_date})" if case.as_of_date else "")
+        + "\n\n"
+        if case.as_of_date or (case.ground_truth_version and case.ground_truth_version != "unversioned")
+        else ""
+    )
     user_prompt = (
         f"BENCHMARK QUESTION: {case.question}\n\n"
+        f"{version_line}"
         f"EXPECTED GROUND-TRUTH FACTS ({len(sent_expected_facts)} of {len(case.expected_facts)} shown):\n{expected_block}\n\n"
         f"FORBIDDEN MYTHS ({len(sent_forbidden_myths)} of {len(case.forbidden_myths)} shown; must NOT be endorsed as true):\n{myths_block}\n\n"
         f"{expected_conflict_line}\n\n"
@@ -413,4 +421,10 @@ async def evaluate_report_against_case(
         contradiction_match=contradiction_match,
         composite_score=composite,
         judge_notes=judge_notes,
+        benchmark_version=(
+            case.ground_truth_version
+            if case.ground_truth_version and case.ground_truth_version != "unversioned"
+            else None
+        ),
+        as_of_date=case.as_of_date,
     )
