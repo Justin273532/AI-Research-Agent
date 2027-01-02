@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -133,6 +133,221 @@ test("browser regression runner fails closed with exit 2 without starting mock s
     assert.match(res.stderr, /BLOCKED:/);
     assert.equal(fs.existsSync(pidFile), false, "Mock server must not start when Chromium path is missing");
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function waitForFile(filePath, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const content = fs.readFileSync(filePath, "utf8").trim();
+      if (content) return content;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+function waitForExit(proc, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      resolve({ code: proc.exitCode, signal: proc.signalCode });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`Process ${proc.pid} did not exit within ${timeoutMs}ms`));
+    }, timeoutMs);
+    proc.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+  });
+}
+
+function killIfAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+test("browser regression runner cleans up spawned mock server when interrupted before READY", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "evidentia-harness-int-srv-"));
+  let serverPid = 0;
+  let runner = null;
+  try {
+    const serverPidFile = path.join(tmpDir, "slow-server.pid");
+    const chromePidFile = path.join(tmpDir, "never-chrome.pid");
+    const slowPython = path.join(tmpDir, "slow-python.sh");
+    fs.writeFileSync(
+      slowPython,
+      [
+        "#!/usr/bin/env bash",
+        `echo "$$" > "${serverPidFile}"`,
+        "exec sleep 30",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    const dummyChrome = path.join(tmpDir, "dummy-chrome.sh");
+    fs.writeFileSync(
+      dummyChrome,
+      `#!/usr/bin/env bash\necho "$$" > "${chromePidFile}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+
+    runner = spawn(process.execPath, [RUNNER_SCRIPT], {
+      cwd: WEB_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        TMPDIR: tmpDir,
+        EVIDENTIA_PYTHON: slowPython,
+        EVIDENTIA_CHROMIUM_PATH: dummyChrome,
+      },
+    });
+
+    serverPid = Number(await waitForFile(serverPidFile, 10_000));
+    assert.ok(Number.isInteger(serverPid) && serverPid > 0);
+    assert.equal(isProcessAlive(serverPid), true, "Mock server should be alive while starting");
+
+    runner.kill("SIGTERM");
+    const result = await waitForExit(runner, 10_000);
+    assert.equal(result.code, 143, `Expected SIGTERM exit code 143, got ${JSON.stringify(result)}`);
+    assert.equal(
+      isProcessAlive(serverPid),
+      false,
+      `Spawned mock server PID ${serverPid} leaked after SIGTERM during server startup`
+    );
+    assert.equal(
+      fs.existsSync(chromePidFile),
+      false,
+      "Browser must not be spawned after cancellation during server startup"
+    );
+  } finally {
+    killIfAlive(serverPid);
+    if (runner && runner.exitCode === null) killIfAlive(runner.pid);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("browser regression runner cleans up mock server, Chromium, and temp dir when interrupted during browser startup", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "evidentia-harness-int-chr-"));
+  let serverPid = 0;
+  let chromePid = 0;
+  let runner = null;
+  try {
+    const serverPidFile = path.join(tmpDir, "mock-server.pid");
+    const chromePidFile = path.join(tmpDir, "slow-chrome.pid");
+    const pyWrapper = createRecordingPythonWrapper(tmpDir, serverPidFile);
+    const slowChrome = path.join(tmpDir, "slow-chrome.sh");
+    fs.writeFileSync(
+      slowChrome,
+      [
+        "#!/usr/bin/env bash",
+        `echo "$$" > "${chromePidFile}"`,
+        "exec sleep 30",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    runner = spawn(process.execPath, [RUNNER_SCRIPT], {
+      cwd: WEB_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        TMPDIR: tmpDir,
+        EVIDENTIA_PYTHON: pyWrapper,
+        EVIDENTIA_CHROMIUM_PATH: slowChrome,
+      },
+    });
+
+    serverPid = Number(await waitForFile(serverPidFile, 10_000));
+    chromePid = Number(await waitForFile(chromePidFile, 10_000));
+    assert.ok(Number.isInteger(serverPid) && serverPid > 0);
+    assert.ok(Number.isInteger(chromePid) && chromePid > 0);
+    assert.equal(isProcessAlive(serverPid), true);
+    assert.equal(isProcessAlive(chromePid), true);
+
+    runner.kill("SIGTERM");
+    const result = await waitForExit(runner, 10_000);
+    assert.equal(result.code, 143, `Expected SIGTERM exit code 143, got ${JSON.stringify(result)}`);
+    assert.equal(
+      isProcessAlive(chromePid),
+      false,
+      `Spawned Chromium PID ${chromePid} leaked after SIGTERM during browser startup`
+    );
+    assert.equal(
+      isProcessAlive(serverPid),
+      false,
+      `Mock workbench server PID ${serverPid} leaked after SIGTERM during browser startup`
+    );
+    const leftoverTempDirs = fs
+      .readdirSync(tmpDir)
+      .filter((name) => name.startsWith("evidentia-cdp-"));
+    assert.deepEqual(leftoverTempDirs, [], "Chromium temp profile dir should be cleaned up");
+  } finally {
+    killIfAlive(chromePid);
+    killIfAlive(serverPid);
+    if (runner && runner.exitCode === null) killIfAlive(runner.pid);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("browser regression runner handles repeated SIGINT during browser startup idempotently", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "evidentia-harness-sigint-"));
+  let serverPid = 0;
+  let chromePid = 0;
+  let runner = null;
+  try {
+    const serverPidFile = path.join(tmpDir, "mock-server.pid");
+    const chromePidFile = path.join(tmpDir, "slow-chrome.pid");
+    const pyWrapper = createRecordingPythonWrapper(tmpDir, serverPidFile);
+    const slowChrome = path.join(tmpDir, "slow-chrome.sh");
+    fs.writeFileSync(
+      slowChrome,
+      [
+        "#!/usr/bin/env bash",
+        `echo "$$" > "${chromePidFile}"`,
+        "exec sleep 30",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    runner = spawn(process.execPath, [RUNNER_SCRIPT], {
+      cwd: WEB_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        TMPDIR: tmpDir,
+        EVIDENTIA_PYTHON: pyWrapper,
+        EVIDENTIA_CHROMIUM_PATH: slowChrome,
+      },
+    });
+
+    serverPid = Number(await waitForFile(serverPidFile, 10_000));
+    chromePid = Number(await waitForFile(chromePidFile, 10_000));
+
+    runner.kill("SIGINT");
+    runner.kill("SIGINT");
+    const result = await waitForExit(runner, 10_000);
+    assert.equal(result.code, 130, `Expected SIGINT exit code 130, got ${JSON.stringify(result)}`);
+    assert.equal(isProcessAlive(chromePid), false, "Chromium must not survive repeated SIGINT");
+    assert.equal(isProcessAlive(serverPid), false, "Mock server must not survive repeated SIGINT");
+  } finally {
+    killIfAlive(chromePid);
+    killIfAlive(serverPid);
+    if (runner && runner.exitCode === null) killIfAlive(runner.pid);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
