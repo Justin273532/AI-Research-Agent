@@ -90,9 +90,16 @@ function findPythonBinary() {
   throw new Error("BLOCKED: No Python executable found to start mock_workbench_server.py");
 }
 
-async function terminateProcess(proc, graceMs = 3000) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-  await new Promise((resolve) => {
+const _terminatingProcs = new WeakMap();
+
+function terminateProcess(proc, graceMs = 3000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
+  }
+  const existing = _terminatingProcs.get(proc);
+  if (existing) return existing;
+
+  const promise = new Promise((resolve) => {
     let done = false;
     const finish = () => {
       if (done) return;
@@ -120,14 +127,97 @@ async function terminateProcess(proc, graceMs = 3000) {
     }, graceMs);
     const hardTimer = setTimeout(finish, graceMs + 2000);
   });
+  _terminatingProcs.set(proc, promise);
+  return promise;
 }
 
-async function startMockServer(pythonBin) {
+class CleanupRegistry {
+  constructor() {
+    this.abortController = new AbortController();
+    this.entries = [];
+    this.cleanupPromise = null;
+    this.cancelledReason = null;
+  }
+
+  get signal() {
+    return this.abortController.signal;
+  }
+
+  get isAborted() {
+    return this.abortController.signal.aborted;
+  }
+
+  throwIfAborted() {
+    if (this.isAborted) {
+      throw new Error(this.cancelledReason || "Browser regression runner cancelled");
+    }
+  }
+
+  /**
+   * Register resource ownership immediately upon creation/spawn.
+   * If cancellation or cleanup already started, cleans up immediately and throws.
+   */
+  register(label, fn) {
+    const entry = { label, fn, ran: false };
+    this.entries.push(entry);
+    if (this.isAborted || this.cleanupPromise) {
+      void this._runEntry(entry).catch(() => {});
+      this.throwIfAborted();
+      throw new Error(`Cleanup already started while registering ${label}`);
+    }
+    return entry;
+  }
+
+  async _runEntry(entry) {
+    if (entry.ran) return;
+    entry.ran = true;
+    await entry.fn();
+  }
+
+  abort(reason) {
+    if (!this.cancelledReason) {
+      this.cancelledReason = reason;
+    }
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort(new Error(reason));
+    }
+  }
+
+  /**
+   * Idempotently clean up all registered resources in LIFO order.
+   * Concurrent/repeated callers await the exact same cleanup promise.
+   */
+  cleanup() {
+    if (this.cleanupPromise) return this.cleanupPromise;
+    this.cleanupPromise = (async () => {
+      const errors = [];
+      while (true) {
+        const pending = this.entries.filter((e) => !e.ran).reverse();
+        if (pending.length === 0) break;
+        for (const entry of pending) {
+          try {
+            await this._runEntry(entry);
+          } catch (err) {
+            errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+      if (errors.length) {
+        console.error(`Cleanup warnings:\n  ${errors.join("\n  ")}`);
+      }
+    })();
+    return this.cleanupPromise;
+  }
+}
+
+async function startMockServer(pythonBin, registry) {
+  registry.throwIfAborted();
   const scriptPath = path.join(REPO_ROOT, "scripts", "mock_workbench_server.py");
   const proc = spawn(pythonBin, [scriptPath, "--host", "127.0.0.1", "--port", "0"], {
     cwd: REPO_ROOT,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  registry.register("mock-server", () => terminateProcess(proc));
 
   let stderr = "";
   proc.stderr.on("data", (chunk) => {
@@ -142,11 +232,21 @@ async function startMockServer(pythonBin) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        registry.signal.removeEventListener("abort", onAbort);
         fn(value);
+      };
+      const onAbort = () => {
+        settle(reject, new Error(registry.cancelledReason || "Mock workbench server startup cancelled"));
       };
       const timer = setTimeout(() => {
         settle(reject, new Error(`Mock workbench server timed out.\nstderr:\n${stderr}`));
       }, 15_000);
+
+      if (registry.isAborted) {
+        onAbort();
+        return;
+      }
+      registry.signal.addEventListener("abort", onAbort, { once: true });
 
       proc.stdout.on("data", (chunk) => {
         stdoutBuf += chunk.toString();
@@ -177,8 +277,13 @@ async function startMockServer(pythonBin) {
   }
 }
 
-async function launchChromium(chromeBin) {
+async function launchChromium(chromeBin, registry) {
+  registry.throwIfAborted();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "evidentia-cdp-"));
+  registry.register("chromium-tempdir", () => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
   const cfgDir = path.join(tempRoot, "cfg");
   const cacheDir = path.join(tempRoot, "cache");
   const dataDir = path.join(tempRoot, "data");
@@ -208,6 +313,7 @@ async function launchChromium(chromeBin) {
       "about:blank",
     ];
 
+    registry.throwIfAborted();
     proc = spawn(chromeBin, args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
@@ -217,6 +323,7 @@ async function launchChromium(chromeBin) {
         XDG_DATA_HOME: dataDir,
       },
     });
+    registry.register("chromium-process", () => terminateProcess(proc));
 
     let stderr = "";
     const devToolsUrl = await new Promise((resolve, reject) => {
@@ -225,11 +332,21 @@ async function launchChromium(chromeBin) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        registry.signal.removeEventListener("abort", onAbort);
         fn(value);
+      };
+      const onAbort = () => {
+        settle(reject, new Error(registry.cancelledReason || "Chromium startup cancelled"));
       };
       const timer = setTimeout(() => {
         settle(reject, new Error(`Chromium CDP failed to start within 15s.\nstderr:\n${stderr}`));
       }, 15_000);
+
+      if (registry.isAborted) {
+        onAbort();
+        return;
+      }
+      registry.signal.addEventListener("abort", onAbort, { once: true });
 
       proc.stderr.on("data", (chunk) => {
         stderr += chunk.toString();
@@ -249,9 +366,10 @@ async function launchChromium(chromeBin) {
       });
     });
 
+    registry.throwIfAborted();
     const debugPort = new URL(devToolsUrl).port;
     const targetsRes = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.any([AbortSignal.timeout(10_000), registry.signal]),
     });
     if (!targetsRes.ok) {
       throw new Error(`Chromium /json/list returned HTTP ${targetsRes.status}`);
@@ -262,7 +380,8 @@ async function launchChromium(chromeBin) {
       throw new Error(`No inspectable page target found from Chromium (${JSON.stringify(targets)})`);
     }
 
-    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl, 10_000);
+    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl, 10_000, registry.signal);
+    registry.register("cdp-websocket", () => cdp.close());
     return {
       cdp,
       async close() {
@@ -370,7 +489,10 @@ class CdpClient {
     });
   }
 
-  static async connect(wsUrl, timeoutMs = 10_000) {
+  static async connect(wsUrl, timeoutMs = 10_000, signal = null) {
+    if (signal?.aborted) {
+      throw new Error("CDP WebSocket connect cancelled");
+    }
     const ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
       let settled = false;
@@ -378,7 +500,16 @@ class CdpClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         fn(val);
+      };
+      const onAbort = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        done(reject, new Error("CDP WebSocket connect cancelled"));
       };
       const timer = setTimeout(() => {
         try {
@@ -388,6 +519,9 @@ class CdpClient {
         }
         done(reject, new Error(`CDP WebSocket connect timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       ws.addEventListener("open", () => done(resolve), { once: true });
       ws.addEventListener(
         "error",
@@ -640,44 +774,23 @@ async function main() {
   console.log(`  Chromium: ${chromeBin}`);
   console.log(`  Python:   ${pythonBin}`);
 
-  let server = null;
-  let browser = null;
-  let cleanupStarted = false;
-
-  const cleanup = async () => {
-    if (cleanupStarted) return;
-    cleanupStarted = true;
-    const errors = [];
-    if (browser) {
-      try {
-        await browser.close();
-      } catch (err) {
-        errors.push(`browser cleanup: ${err instanceof Error ? err.message : String(err)}`);
-      }
-      browser = null;
-    }
-    if (server) {
-      try {
-        await server.stop();
-      } catch (err) {
-        errors.push(`server cleanup: ${err instanceof Error ? err.message : String(err)}`);
-      }
-      server = null;
-    }
-    if (errors.length) {
-      console.error(`Cleanup warnings:\n  ${errors.join("\n  ")}`);
-    }
-  };
+  const registry = new CleanupRegistry();
+  let signalExitCode = null;
 
   const onSignal = (sig) => {
-    void cleanup().finally(() => process.exit(sig === "SIGINT" ? 130 : 143));
+    if (signalExitCode === null) {
+      signalExitCode = sig === "SIGINT" ? 130 : 143;
+      process.exitCode = signalExitCode;
+    }
+    registry.abort(`Received ${sig}`);
+    void registry.cleanup().finally(() => process.exit(signalExitCode));
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   try {
-    server = await startMockServer(pythonBin);
-    browser = await launchChromium(chromeBin);
+    const server = await startMockServer(pythonBin, registry);
+    const browser = await launchChromium(chromeBin, registry);
     const { cdp } = browser;
     const baseUrl = server.baseUrl;
     await cdp.setViewport(1280, 800, false);
@@ -1461,10 +1574,16 @@ async function main() {
     });
 
     console.log("\nAll 8 integrated Chromium browser regression flows PASSED.");
+  } catch (err) {
+    if (signalExitCode !== null) {
+      await registry.cleanup();
+      return;
+    }
+    throw err;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
-    await cleanup();
+    await registry.cleanup();
   }
 }
 
